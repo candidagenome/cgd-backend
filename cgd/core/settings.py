@@ -64,6 +64,13 @@ class Settings(BaseSettings):
         validation_alias="PANGENOME_DATA_DIR"
     )
 
+    # AI-predicted gene annotations for the locus Summary tab
+    # (defaults to <cgd_data_dir>/ai_annotations; see scripts/ai_annotations/load_ai_annotations.py)
+    ai_annotation_data_dir: str = Field(
+        default="",
+        validation_alias="AI_ANNOTATION_DATA_DIR"
+    )
+
     # Back-compat toggle for CGI-style dispatch endpoint
     allow_search_dispatch: bool = True
 

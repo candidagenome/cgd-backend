@@ -1,0 +1,62 @@
+"""Tests for AI-predicted gene annotations (cgd/api/services/ai_annotation_service.py)."""
+import json
+import os
+
+import pytest
+
+from cgd.api.services import ai_annotation_service as svc
+
+META = {"set_id": "demo_ai", "organism_abbrev": "C_auris_B8441", "method": "DemoAI", "generated": "2026-12",
+        "loaded": "2026-12-02", "gene_count": 1, "source_file": "demo.xlsx"}
+RECORD = {
+    "feature_name": "B9J08_000001", "accession": "KAK0000001.1", "confidence": 0.9,
+    "annotation": "Putative kinase; cytoplasmic protein.",
+    "claims": [{"number": 1, "type": "function", "confidence": 0.95, "statement": "Kinase domain",
+                "evidence": [{"type": "motif_match", "source": "HMMER/Pfam", "source_id": "PF00069",
+                              "description": "Protein kinase domain"}]}],
+}
+
+
+@pytest.fixture
+def data_dir(tmp_path, monkeypatch):
+    set_dir = tmp_path / "C_auris_B8441" / "demo_ai"
+    set_dir.mkdir(parents=True)
+    (set_dir / "set.json").write_text(json.dumps(META))
+    (set_dir / "annotations.json").write_text(json.dumps([RECORD]))
+    # a half-written reload must be ignored
+    (tmp_path / "C_auris_B8441" / "demo_ai.new").mkdir()
+    monkeypatch.setattr(svc.settings, "ai_annotation_data_dir", str(tmp_path))
+    monkeypatch.setattr(svc, "_sets", {})
+    return tmp_path
+
+
+def test_annotation_for_gene(data_dir):
+    [ann] = svc.get_for_feature("C_auris_B8441", "b9j08_000001")
+    assert ann.method == "DemoAI" and ann.generated == "2026-12" and ann.set_id == "demo_ai"
+    assert ann.annotation.startswith("Putative kinase") and ann.confidence == 0.9
+    assert ann.claims[0].evidence[0].source_id == "PF00069"
+
+
+def test_no_annotation(data_dir):
+    assert svc.get_for_feature("C_auris_B8441", "B9J08_999999") == []
+    assert svc.get_for_feature("C_albicans_SC5314", "B9J08_000001") == []  # other organism
+    assert svc.get_for_feature(None, "B9J08_000001") == []
+
+
+def test_missing_data_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(svc.settings, "ai_annotation_data_dir", str(tmp_path / "absent"))
+    assert svc.get_for_feature("C_auris_B8441", "B9J08_000001") == []
+
+
+def test_unreadable_set_is_skipped(data_dir):
+    (data_dir / "C_auris_B8441" / "demo_ai" / "annotations.json").write_text("{not json")
+    assert svc.get_for_feature("C_auris_B8441", "B9J08_000001") == []
+
+
+def test_reload_on_change(data_dir):
+    assert svc.get_for_feature("C_auris_B8441", "B9J08_000001")[0].confidence == 0.9
+    path = data_dir / "C_auris_B8441" / "demo_ai" / "annotations.json"
+    path.write_text(json.dumps([{**RECORD, "confidence": 0.5}]))
+    stat = path.stat()
+    os.utime(path, (stat.st_atime, stat.st_mtime + 5))
+    assert svc.get_for_feature("C_auris_B8441", "B9J08_000001")[0].confidence == 0.5

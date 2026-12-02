@@ -143,6 +143,7 @@ from cgd.schemas.homology_schema import (
     SequenceAlignmentOut,
     AlignmentSequenceOut,
 )
+from cgd.api.services import ai_annotation_service
 from cgd.core.settings import settings
 from cgd.models.locus_model import Feature
 from cgd.models.go_model import GoAnnotation, GoRef
@@ -1752,6 +1753,9 @@ def get_locus_by_organism(db: Session, name: str) -> LocusByOrganismResponse:
             headline_with_refs=headline_with_refs if headline_with_refs else None,
             name_description_with_refs=name_description_with_refs if name_description_with_refs else None,
             aliases_with_refs=aliases_with_refs_out,
+            ai_annotations=ai_annotation_service.get_for_feature(
+                getattr(f.organism, "organism_abbrev", None), f.feature_name
+            ),
             assembly_21_identifier=assembly_21_identifier,
             feature_qualifier=feature_qualifier,
             alleles=alleles,
