@@ -48,6 +48,11 @@ INDEX_MAPPING = {
                 "type": "text",
                 "fields": {"keyword": {"type": "keyword"}}
             },
+            # AI-predicted functions (ai_annotation_service), kept apart from the curated headline
+            "ai_annotation": {
+                "type": "text",
+                "fields": {"keyword": {"type": "keyword", "ignore_above": 32766}}
+            },
             "feature_no": {"type": "integer"},
 
             # GO term fields

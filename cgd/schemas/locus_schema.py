@@ -157,6 +157,36 @@ class FeatureOut(ORMSchema):
     name_description_with_refs: t.Optional[str] = None
     aliases_with_refs: list["AliasWithRefsOut"] = []
 
+    # AI-predicted annotations (shown apart from the curated description, marked as AI-generated)
+    ai_annotations: list["AiAnnotationOut"] = []
+
+
+# --- AI-predicted annotations (scripts/ai_annotations/load_ai_annotations.py) ---
+
+class AiEvidenceOut(BaseModel):
+    type: t.Optional[str] = None  # e.g. sequence_alignment, motif_match, literature
+    source: t.Optional[str] = None  # free text from the AI system, e.g. "MMseqs2 (Swiss-Prot)"
+    source_id: t.Optional[str] = None  # e.g. a UniProt accession, Pfam ID, GO ID or PubMed ID
+    description: t.Optional[str] = None
+
+
+class AiClaimOut(BaseModel):
+    number: t.Optional[int] = None
+    type: t.Optional[str] = None  # e.g. gene_identity, domain, function, localization
+    confidence: t.Optional[float] = None
+    statement: t.Optional[str] = None
+    evidence: list[AiEvidenceOut] = []
+
+
+class AiAnnotationOut(BaseModel):
+    set_id: str
+    method: str  # the AI system, e.g. Sequora
+    generated: t.Optional[str] = None  # when the predictions were made, e.g. 2026-12
+    accession: t.Optional[str] = None  # protein accession the prediction was made from
+    annotation: str
+    confidence: t.Optional[float] = None  # mean confidence over the claims
+    claims: list[AiClaimOut] = []
+
 
 class LocusByOrganismResponse(BaseModel):
     """

@@ -22,6 +22,7 @@ from cgd.models.models import (
     PhenoAnnotation, GoAnnotation, RefpropFeat, ExptProperty, ExptExptprop,
     RefLink, RefUrl, Url,
 )
+from cgd.api.services import ai_annotation_service
 from cgd.api.services.virulence_service import (
     get_antifungal_chemicals,
     antifungal_match_reason,
@@ -157,6 +158,9 @@ def _generate_gene_docs(db: Session) -> Generator[dict, None, None]:
 
         display_name = feat.gene_name or feat.feature_name
         organism_name = feat.organism.organism_name if feat.organism else None
+        ai_annotations = ai_annotation_service.get_for_feature(
+            feat.organism.organism_abbrev if feat.organism else None, feat.feature_name
+        )
 
         # Uppercase gene_name and feature_name for case-insensitive search
         # (ES search query converts search term to uppercase)
@@ -177,6 +181,7 @@ def _generate_gene_docs(db: Session) -> Generator[dict, None, None]:
                 "headline": feat.headline,
                 "name_description": feat.name_description,
                 "aliases": " ".join(aliases) if aliases else None,
+                "ai_annotation": " | ".join(a.annotation for a in ai_annotations) or None,
                 "organism": organism_name,
                 "link": f"/locus/{feat.feature_name}",  # Keep original case for URL
             }

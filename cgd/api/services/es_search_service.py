@@ -5,6 +5,7 @@ This provides fast text search as an alternative to the Oracle-based search_serv
 """
 from __future__ import annotations
 
+import html
 import logging
 import re
 from typing import Optional
@@ -937,6 +938,7 @@ TEXT_CATEGORY_TO_ES_TYPE = {
     "orthologs": "ortholog",
     "literature_topics": "literature_topic",
     "name_descriptions": "gene",  # Uses name_description field
+    "ai_predictions": "gene",  # Uses ai_annotation field (AI-predicted functions)
 }
 
 TEXT_CATEGORY_DISPLAY_NAMES = {
@@ -955,6 +957,7 @@ TEXT_CATEGORY_DISPLAY_NAMES = {
     "orthologs": "Orthologs/Best Hits",
     "literature_topics": "Literature Topics",
     "name_descriptions": "Name Descriptions",
+    "ai_predictions": "AI-Predicted Functions",
 }
 
 
@@ -1366,6 +1369,9 @@ def _parse_text_search_result(hit: dict, query: str, category: str) -> TextSearc
         match_context = None
         if category == "descriptions" and headline:
             match_context = _extract_highlight(highlights, "headline", headline)
+        elif category == "ai_predictions" and source.get("ai_annotation"):
+            # externally produced text, rendered as HTML: escape before marking matches
+            match_context = _highlight_text(html.escape(source["ai_annotation"]), html.escape(query))
 
         return TextSearchResult(
             category=category,
@@ -1706,6 +1712,7 @@ def _get_text_search_fields() -> list[str]:
         "aliases^2",
         "headline^2",
         "name_description",
+        "ai_annotation",
         "go_term^3",
         "goid^2",
         "observable^3",
@@ -2205,6 +2212,22 @@ def text_search(
             else:
                 results_by_category.pop("name_descriptions", None)
 
+        # Step 9b: AI-predicted functions, a category of their own so they are never
+        # mistaken for curated descriptions
+        if "gene" in type_counts:
+            ai_wildcard = _build_wildcard_query_for_match_mode("ai_annotation.keyword", query, match_mode)
+            ai_query = {
+                "query": {"bool": {"must": [{"term": {"type": "gene"}}, ai_wildcard]}},
+                "size": limit,
+            }
+            ai_response = es.search(index=INDEX_NAME, body=ai_query)
+            ai_count = ai_response["hits"]["total"]["value"]
+            if ai_count > 0:
+                counts_by_category["ai_predictions"] = ai_count
+                results_by_category["ai_predictions"] = [
+                    _parse_text_search_result(hit, query, "ai_predictions") for hit in ai_response["hits"]["hits"]
+                ]
+
         # Step 10: Override paragraphs count with wildcard query
         # NOTE: Oracle doesn't apply match_mode to paragraphs, so always use "exact" phrase matching
         if "paragraph" in type_counts:
@@ -2339,7 +2362,8 @@ def text_search(
                 results_by_category[cat] = _deduplicate_assembly_results(results_by_category[cat])
 
         # Sort gene-related categories by organism priority
-        for cat in ["genes", "descriptions", "paragraphs", "notes", "external_ids", "orthologs", "name_descriptions"]:
+        for cat in ["genes", "descriptions", "paragraphs", "notes", "external_ids", "orthologs", "name_descriptions",
+                    "ai_predictions"]:
             if cat in results_by_category and results_by_category[cat]:
                 results_by_category[cat].sort(
                     key=lambda r: (_get_organism_priority(r.organism), r.name or '')
@@ -2440,6 +2464,15 @@ def text_search_category(
                 "pre_tags": ["<mark>"],
                 "post_tags": ["</mark>"],
             },
+            "aggs": {
+                "by_organism": {"terms": {"field": "organism", "size": 20}}
+            },
+        }
+    elif category == "ai_predictions":
+        ai_wildcard = _build_wildcard_query_for_match_mode("ai_annotation.keyword", query, match_mode)
+        es_query = {
+            "query": {"bool": {"must": [{"term": {"type": "gene"}}, ai_wildcard]}},
+            "size": 10000,
             "aggs": {
                 "by_organism": {"terms": {"field": "organism", "size": 20}}
             },
@@ -2642,12 +2675,12 @@ def text_search_category(
         results = _deduplicate_assembly_results(results)
 
     # Sort genes/descriptions by organism priority
-    if category in ["genes", "descriptions"]:
+    if category in ["genes", "descriptions", "ai_predictions"]:
         results.sort(key=lambda r: (_get_organism_priority(r.organism), r.name or ''))
 
     # Get organism counts
     organism_counts: Optional[dict[str, int]] = None
-    if category in ["genes", "descriptions"]:
+    if category in ["genes", "descriptions", "ai_predictions"]:
         org_buckets = response.get("aggregations", {}).get("by_organism", {}).get("buckets", [])
         if org_buckets:
             organism_counts = {

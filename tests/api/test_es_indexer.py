@@ -32,9 +32,10 @@ from cgd.core.elasticsearch import INDEX_NAME
 class MockOrganism:
     """Mock Organism model."""
 
-    def __init__(self, organism_no: int, organism_name: str):
+    def __init__(self, organism_no: int, organism_name: str, organism_abbrev: str = "C_albicans_SC5314"):
         self.organism_no = organism_no
         self.organism_name = organism_name
+        self.organism_abbrev = organism_abbrev
 
 
 class MockAlias:
@@ -329,6 +330,30 @@ class TestGenerateGeneDocs:
         docs = list(_generate_gene_docs(mock_db))
 
         assert docs[0]["_source"]["name"] == "CAL0001"
+
+    def test_includes_ai_annotations(self, mock_db, sample_feature):
+        """Should index AI-predicted functions in their own field, never in the headline."""
+        mock_db.query.side_effect = [
+            MockQuery([]),  # A21 exclusion query
+            MockQuery([sample_feature]),  # Feature query
+        ]
+        predictions = [MagicMock(annotation="Putative adhesin."), MagicMock(annotation="Cell wall protein.")]
+        with patch("cgd.api.services.es_indexer.ai_annotation_service.get_for_feature",
+                   return_value=predictions) as get_for_feature:
+            source = list(_generate_gene_docs(mock_db))[0]["_source"]
+
+        get_for_feature.assert_called_once_with("C_albicans_SC5314", "CAL0001")
+        assert source["ai_annotation"] == "Putative adhesin. | Cell wall protein."
+        assert source["headline"] == "Cell surface adhesin"
+
+    def test_no_ai_annotations(self, mock_db, sample_feature):
+        """Genes without AI predictions have no ai_annotation value."""
+        mock_db.query.side_effect = [
+            MockQuery([]),  # A21 exclusion query
+            MockQuery([sample_feature]),  # Feature query
+        ]
+        with patch("cgd.api.services.es_indexer.ai_annotation_service.get_for_feature", return_value=[]):
+            assert list(_generate_gene_docs(mock_db))[0]["_source"]["ai_annotation"] is None
 
     def test_handles_no_organism(self, mock_db):
         """Should handle feature with no organism."""
