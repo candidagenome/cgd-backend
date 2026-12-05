@@ -422,6 +422,10 @@ def list_data_types():
                     DataType.GO: "GO annotations (GAF 2.2)",
                     DataType.PHENOTYPE: "Phenotype data (TSV)",
                     DataType.ORTHOLOG: "Ortholog data (TSV)",
+                    DataType.INTERACTION: "Interactions (TSV)",
+                    DataType.REGULATION: "Regulators of each gene (TSV)",
+                    DataType.LITERATURE: "Literature Guide papers and topics (TSV)",
+                    DataType.DOMAIN: "Protein domains (TSV)",
                 }.get(dt, ""),
                 "format": {
                     DataType.GENOMIC: "fasta",
@@ -432,6 +436,10 @@ def list_data_types():
                     DataType.GO: "gaf",
                     DataType.PHENOTYPE: "tsv",
                     DataType.ORTHOLOG: "tsv",
+                    DataType.INTERACTION: "tsv",
+                    DataType.REGULATION: "tsv",
+                    DataType.LITERATURE: "tsv",
+                    DataType.DOMAIN: "tsv",
                 }.get(dt, ""),
             }
             for dt in DataType

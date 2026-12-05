@@ -15,7 +15,9 @@ from sqlalchemy import func, or_
 from cgd.models.models import (
     Feature, Seq, FeatLocation, GoAnnotation,
     PhenoAnnotation, FeatHomology, FeatRelationship,
-    DbxrefFeat, Dbxref, Organism,
+    DbxrefFeat, Dbxref, Organism, FeatInteract, Interaction,
+    RefLink, Reference, RefProperty, RefpropFeat, Regulation,
+    ProteinInfo, ProteinDetail,
 )
 from cgd.schemas.batch_download_schema import (
     DataType,
@@ -29,6 +31,7 @@ from cgd.api.services.sequence_service import (
     get_sequence_by_coordinates,
     format_as_fasta,
 )
+from cgd.api.services.regulation_service import _load_gene_file as load_regulation_file
 from cgd.schemas.sequence_schema import SeqType
 from cgd.schemas.batch_download_schema import ChromosomalRegion
 
@@ -569,6 +572,170 @@ def generate_ortholog_tsv(
     return "\n".join(lines)
 
 
+def _cell(value) -> str:
+    """A TSV cell: no tabs or line breaks."""
+    return " ".join(str(value).split()) if value is not None else ""
+
+
+def _tsv(header: List[str], rows) -> str:
+    return "\n".join(["\t".join(header)] + ["\t".join(_cell(v) for v in row) for row in rows])
+
+
+def generate_interaction_tsv(
+    db: Session,
+    features: List[ResolvedFeature],
+) -> str:
+    """
+    Generate interactions (BioGRID and curated) in tab-delimited format.
+
+    One row per interaction, interactor and reference; experiment_type tells physical from genetic.
+    """
+    header = ["feature_name", "gene_name", "action", "interactor_feature_name", "interactor_gene_name",
+              "interactor_action", "experiment_type", "source", "pubmed", "citation"]
+    feat_map = {f.feature_no: f for f in features}
+    rows = []
+    for chunk in _chunk_list(list(feat_map)):
+        links = (
+            db.query(FeatInteract)
+            .options(joinedload(FeatInteract.interaction).joinedload(Interaction.feat_interact)
+                     .joinedload(FeatInteract.feature))
+            .filter(FeatInteract.feature_no.in_(chunk))
+            .all()
+        )
+        interaction_nos = list({fi.interaction_no for fi in links})
+        refs: Dict[int, List[Reference]] = {}
+        for ref_chunk in _chunk_list(interaction_nos):
+            for rl, ref in (
+                db.query(RefLink, Reference)
+                .join(Reference, Reference.reference_no == RefLink.reference_no)
+                .filter(RefLink.tab_name == "INTERACTION", RefLink.primary_key.in_(ref_chunk))
+            ):
+                refs.setdefault(rl.primary_key, []).append(ref)
+        for fi in links:
+            feat, interaction = feat_map[fi.feature_no], fi.interaction
+            references = refs.get(interaction.interaction_no) or [None]
+            for other in interaction.feat_interact:
+                if other.feature_no == fi.feature_no or other.feature is None:
+                    continue
+                for ref in references:
+                    rows.append([feat.feature_name, feat.gene_name, fi.action, other.feature.feature_name,
+                                 other.feature.gene_name, other.action, interaction.experiment_type,
+                                 interaction.source, ref.pubmed if ref else None, ref.citation if ref else None])
+    return _tsv(header, rows)
+
+
+def generate_regulation_tsv(
+    db: Session,
+    features: List[ResolvedFeature],
+) -> str:
+    """
+    Generate the documented regulators of each gene in tab-delimited format.
+
+    PathoYeastract evidence rows (as on the Regulation tab) plus CGD-curated and
+    phenotype-derived REGULATION rows; one row per evidence observation.
+    """
+    header = ["feature_name", "gene_name", "regulator_feature_name", "regulator_gene_name", "evidence_code",
+              "experiment", "association_type", "strain", "environmental_condition", "pubmed", "source"]
+    feature_nos = [f.feature_no for f in features]
+    organisms = {}
+    for chunk in _chunk_list(feature_nos):
+        for feature_no, abbrev in (
+            db.query(Feature.feature_no, Organism.organism_abbrev)
+            .join(Organism, Organism.organism_no == Feature.organism_no)
+            .filter(Feature.feature_no.in_(chunk))
+        ):
+            organisms[feature_no] = abbrev
+
+    regulator_genes: Dict[str, str] = {}
+    data_files = {}
+    for f in features:
+        data = load_regulation_file(organisms.get(f.feature_no, ""), f.feature_name) or {}
+        data_files[f.feature_no] = data
+        regulator_genes.update({r["tf_orf"]: None for r in data.get("regulators") or [] if r.get("tf_orf")})
+    for chunk in _chunk_list(list(regulator_genes)):
+        for name, gene in db.query(Feature.feature_name, Feature.gene_name).filter(Feature.feature_name.in_(chunk)):
+            regulator_genes[name] = gene
+
+    rows = []
+    for f in features:
+        for regulator in data_files[f.feature_no].get("regulators") or []:
+            tf_orf = regulator.get("tf_orf")
+            tf_name = regulator_genes.get(tf_orf) or regulator.get("tf_protein")
+            for e in regulator.get("evidence") or []:
+                rows.append([f.feature_name, f.gene_name, tf_orf, tf_name,
+                             e.get("evidence_code"), e.get("experiment"), e.get("association_type"), e.get("strain"),
+                             e.get("environmental_condition"), e.get("pubmed"), "PathoYeastract"])
+    feat_map = {f.feature_no: f for f in features}
+    for chunk in _chunk_list(feature_nos):
+        for row in (
+            db.query(Regulation)
+            .options(joinedload(Regulation.tf_feature), joinedload(Regulation.reference))
+            .filter(Regulation.target_feature_no.in_(chunk))
+        ):
+            f = feat_map[row.target_feature_no]
+            rows.append([f.feature_name, f.gene_name, row.tf_feature.feature_name, row.tf_feature.gene_name,
+                         row.evidence_code, row.experiment, row.association_type, row.strain_background,
+                         row.environmental_condition, row.reference.pubmed if row.reference else None,
+                         "CGD phenotype" if row.pheno_annotation_no else "CGD"])
+    return _tsv(header, rows)
+
+
+def generate_literature_tsv(
+    db: Session,
+    features: List[ResolvedFeature],
+) -> str:
+    """Generate the Literature Guide papers and topics of each gene in tab-delimited format."""
+    header = ["feature_name", "gene_name", "literature_topic", "pubmed", "year", "citation"]
+    feat_map = {f.feature_no: f for f in features}
+    rows = []
+    for chunk in _chunk_list(list(feat_map)):
+        rows.extend(
+            [feat_map[feature_no].feature_name, feat_map[feature_no].gene_name, topic, pubmed, year, citation]
+            for feature_no, topic, pubmed, year, citation in (
+                db.query(RefpropFeat.feature_no, RefProperty.property_value, Reference.pubmed,
+                         Reference.year, Reference.citation)
+                .join(RefProperty, RefProperty.ref_property_no == RefpropFeat.ref_property_no)
+                .join(Reference, Reference.reference_no == RefProperty.reference_no)
+                .filter(RefpropFeat.feature_no.in_(chunk))
+                .filter(RefProperty.property_type == "literature_topic")
+                .distinct()
+            )
+        )
+    rows.sort(key=lambda r: (r[0], -(r[4] or 0), r[2] or ""))
+    return _tsv(header, rows)
+
+
+def generate_domain_tsv(
+    db: Session,
+    features: List[ResolvedFeature],
+) -> str:
+    """Generate the protein domain matches (with their InterPro entries) of each gene in tab-delimited format."""
+    header = ["feature_name", "gene_name", "member_database", "member_accession", "start", "end",
+              "interpro_id", "interpro_description"]
+    feat_map = {f.feature_no: f for f in features}
+    rows = []
+    for chunk in _chunk_list(list(feat_map)):
+        details = (
+            db.query(ProteinInfo.feature_no, ProteinDetail)
+            .join(ProteinDetail, ProteinDetail.protein_info_no == ProteinInfo.protein_info_no)
+            .filter(ProteinInfo.feature_no.in_(chunk))
+            .filter(ProteinDetail.interpro_dbxref_id.isnot(None))
+            .all()
+        )
+        dbxref_nos = list({int(d.interpro_dbxref_id) for _, d in details if d.interpro_dbxref_id.isdigit()})
+        interpro = {}
+        for x_chunk in _chunk_list(dbxref_nos):
+            for dbxref in db.query(Dbxref).filter(Dbxref.dbxref_no.in_(x_chunk)):
+                interpro[str(dbxref.dbxref_no)] = dbxref
+        for feature_no, d in details:
+            f, entry = feat_map[feature_no], interpro.get(d.interpro_dbxref_id)
+            rows.append([f.feature_name, f.gene_name, d.protein_detail_type, d.protein_detail_value,
+                         d.start_coord, d.stop_coord, entry.dbxref_id if entry else None,
+                         entry.description if entry else None])
+    rows.sort(key=lambda r: (r[0], r[4] or 0, r[2] or ""))
+    return _tsv(header, rows)
+
+
 def tsv_to_csv(content: str) -> str:
     """
     Convert tab-delimited content to CSV with proper quoting.
@@ -612,6 +779,15 @@ def generate_region_fasta(
             lines.append(fasta)
 
     return "\n".join(lines)
+
+
+# Gene-based tables added for the Gene List Workbench: (generator, file name)
+EXTRA_TABLES = {
+    DataType.INTERACTION: (generate_interaction_tsv, "interactions"),
+    DataType.REGULATION: (generate_regulation_tsv, "regulation"),
+    DataType.LITERATURE: (generate_literature_tsv, "literature"),
+    DataType.DOMAIN: (generate_domain_tsv, "protein_domains"),
+}
 
 
 def process_batch_download(
@@ -709,6 +885,10 @@ def process_batch_download(
             if not has_regions:
                 content = generate_ortholog_tsv(db, features)
             filename_base = "orthologs"
+
+        elif data_type in EXTRA_TABLES and not has_regions:
+            generate, filename_base = EXTRA_TABLES[data_type]
+            content = generate(db, features)
 
         if content:
             # Determine extension; tabular types honor the requested format

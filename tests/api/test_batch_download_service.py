@@ -629,3 +629,28 @@ class TestProcessBatchDownload:
 
         filename, _ = results[DataType.GO]
         assert filename.endswith(".gaf")
+
+    def test_gene_list_tables(self, mock_db, sample_resolved_feature):
+        """Interaction, regulation, literature and domain tables are TSV files named by type."""
+        generator = MagicMock(return_value="feature_name\tgene_name\nC1_00010W_A\tALS1")
+        tables = {dt: (generator, name) for dt, name in [
+            (DataType.INTERACTION, "interactions"), (DataType.REGULATION, "regulation"),
+            (DataType.LITERATURE, "literature"), (DataType.DOMAIN, "protein_domains"),
+        ]}
+        request = BatchDownloadRequest(genes=["ALS1"], data_types=list(tables), compress=False)
+        with patch('cgd.api.services.batch_download_service.resolve_features',
+                   return_value=([sample_resolved_feature], [])), \
+                patch.dict('cgd.api.services.batch_download_service.EXTRA_TABLES', tables):
+            results, _, _ = process_batch_download(mock_db, request)
+
+        assert {dt: name for dt, (name, _) in results.items()} == {
+            DataType.INTERACTION: "interactions.tsv", DataType.REGULATION: "regulation.tsv",
+            DataType.LITERATURE: "literature.tsv", DataType.DOMAIN: "protein_domains.tsv",
+        }
+        assert generator.call_count == 4
+
+
+class TestTsvCells:
+    def test_cells_drop_tabs_and_line_breaks(self):
+        from cgd.api.services.batch_download_service import _tsv
+        assert _tsv(["a", "b"], [["x\ty", None], ["line\nbreak", 3]]) == "a\tb\nx y\t\nline break\t3"

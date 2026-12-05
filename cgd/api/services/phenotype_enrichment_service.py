@@ -301,6 +301,42 @@ def _get_valid_background_feature_nos(
     return valid_features
 
 
+GENE_LEVEL_FEATURE_TYPES = {
+    'ORF', 'tRNA', 'snoRNA', 'rRNA', 'snRNA', 'ncRNA',
+    'pseudogene', 'blocked_reading_frame',
+    'long_terminal_repeat', 'repeat_region', 'retrotransposon',
+    'DNA_transposon', 'centromere',
+}
+
+
+def build_background(
+    db: Session,
+    organism_no: int,
+    background_genes: Optional[list[str]] = None,
+) -> tuple[list[int], str, list[str]]:
+    """
+    The enrichment background: a custom gene list, or by default every
+    gene-level feature of the organism in the current assembly (deleted
+    features left out). Shared with the Gene List Workbench enrichments.
+
+    Returns (feature_nos, "custom" or "default", warnings).
+    """
+    valid_features = _get_valid_background_feature_nos(db, organism_no)
+    if background_genes:
+        feature_nos, not_found = _get_feature_nos_for_genes(db, background_genes, organism_no)
+        warnings = [f"{len(not_found)} background genes not found"] if not_found else []
+        return [f for f in feature_nos if f in valid_features], "custom", warnings
+
+    gene_level_features = set(
+        row.feature_no for row in
+        db.query(Feature.feature_no)
+        .filter(Feature.organism_no == organism_no)
+        .filter(Feature.feature_type.in_(GENE_LEVEL_FEATURE_TYPES))
+        .all()
+    )
+    return list(valid_features & gene_level_features), "default", []
+
+
 def _get_merged_phenotype_map(db: Session) -> dict[int, int]:
     """
     Map each phenotype_no to one representative phenotype_no per
@@ -508,39 +544,11 @@ def run_phenotype_enrichment(
 
     # Step 2: Build background set
     step_start = time.time()
-    background_type = "default"
-
-    valid_features = _get_valid_background_feature_nos(db, request.organism_no)
-    logger.info(f"Step 2a (valid features): {time.time() - step_start:.2f}s - {len(valid_features)} features")
-
-    step_start = time.time()
-    if request.background_genes:
-        background_type = "custom"
-        background_feature_nos, bg_not_found = _get_feature_nos_for_genes(
-            db, request.background_genes, request.organism_no
-        )
-        if bg_not_found:
-            warnings.append(f"{len(bg_not_found)} background genes not found")
-        background_feature_nos = [f for f in background_feature_nos if f in valid_features]
-    else:
-        # Default: all gene-level features in current assembly
-        GENE_LEVEL_FEATURE_TYPES = {
-            'ORF', 'tRNA', 'snoRNA', 'rRNA', 'snRNA', 'ncRNA',
-            'pseudogene', 'blocked_reading_frame',
-            'long_terminal_repeat', 'repeat_region', 'retrotransposon',
-            'DNA_transposon', 'centromere',
-        }
-
-        gene_level_features = set(
-            row.feature_no for row in
-            db.query(Feature.feature_no)
-            .filter(Feature.organism_no == request.organism_no)
-            .filter(Feature.feature_type.in_(GENE_LEVEL_FEATURE_TYPES))
-            .all()
-        )
-
-        background_feature_nos = list(valid_features & gene_level_features)
-    logger.info(f"Step 2b (background set): {time.time() - step_start:.2f}s - {len(background_feature_nos)} genes")
+    background_feature_nos, background_type, bg_warnings = build_background(
+        db, request.organism_no, request.background_genes
+    )
+    warnings.extend(bg_warnings)
+    logger.info(f"Step 2 (background set): {time.time() - step_start:.2f}s - {len(background_feature_nos)} genes")
 
     if not background_feature_nos:
         return PhenotypeEnrichmentResponse(
