@@ -143,31 +143,45 @@ def _pathoyeastract_targets(abbrev: str) -> dict[str, dict[str, set[str]]]:
     return _cached(("pathoyeastract", abbrev, mtime), build, seconds=86400)
 
 
+def regulation_pairs(db: Session, organism_no: int) -> dict[tuple[int, int], set[str]]:
+    """{(regulator feature_no, target feature_no): {"binding", "expression"}} for one organism.
+
+    PathoYeastract documented associations plus CGD REGULATION rows (curated
+    and phenotype-derived); cached for CACHE_SECONDS.
+    """
+
+    def build():
+        names = _names(db, organism_no)
+        pairs: dict[tuple[int, int], set[str]] = defaultdict(set)
+        for tf_orf, targets in _pathoyeastract_targets(_organism_abbrev(db, organism_no)).items():
+            tf_no = names.feature_no(tf_orf)
+            if tf_no is None:
+                continue
+            for target_orf, kinds in targets.items():
+                target_no = names.feature_no(target_orf)
+                if target_no is not None and kinds:
+                    pairs[(tf_no, target_no)] |= kinds
+        kind = {"Direct": "binding", "Indirect": "expression"}
+        for tf_no, target_no, evidence_code in (
+            db.query(Regulation.tf_feature_no, Regulation.target_feature_no, Regulation.evidence_code)
+            .join(Feature, Feature.feature_no == Regulation.tf_feature_no)
+            .filter(Feature.organism_no == organism_no)
+            .all()
+        ):
+            if evidence_code in kind:
+                pairs[(tf_no, target_no)].add(kind[evidence_code])
+        return dict(pairs)
+
+    return _cached(("regulation_pairs", organism_no), build)
+
+
 def _regulator_annotations(db: Session, organism_no: int,
                            evidence: RegulationEvidence) -> dict[int, set[int]]:
     """{target feature_no: {regulator feature_no}} for one organism and evidence kind."""
-    names = _names(db, organism_no)
     wanted = {"binding", "expression"} if evidence == RegulationEvidence.ANY else {evidence.value}
     annotations: dict[int, set[int]] = defaultdict(set)
-
-    for tf_orf, targets in _pathoyeastract_targets(_organism_abbrev(db, organism_no)).items():
-        tf_no = names.feature_no(tf_orf)
-        if tf_no is None:
-            continue
-        for target_orf, kinds in targets.items():
-            target_no = names.feature_no(target_orf)
-            if target_no is not None and kinds & wanted:
-                annotations[target_no].add(tf_no)
-
-    code = {"binding": "Direct", "expression": "Indirect"}
-    rows = (
-        db.query(Regulation.tf_feature_no, Regulation.target_feature_no, Regulation.evidence_code)
-        .join(Feature, Feature.feature_no == Regulation.tf_feature_no)
-        .filter(Feature.organism_no == organism_no)
-        .all()
-    )
-    for tf_no, target_no, evidence_code in rows:
-        if evidence_code in {code[k] for k in wanted}:
+    for (tf_no, target_no), kinds in regulation_pairs(db, organism_no).items():
+        if kinds & wanted:
             annotations[target_no].add(tf_no)
     return annotations
 
@@ -290,6 +304,18 @@ def _genes(db: Session, organism_no: int, feature_nos: set[int]) -> list[ListSou
     ]
 
 
+def resolve_list(db: Session, genes: list[str], organism_no: int) -> tuple[list[int], list[str]]:
+    """A pasted list's loci (feature_nos, in order, once each) and the entries not found.
+
+    C. albicans _B alleles are counted as their _A twin, the record annotations use.
+    """
+    feature_nos, not_found = pe._get_feature_nos_for_genes(db, genes, organism_no)
+    names = _names(db, organism_no)
+    return list(dict.fromkeys(
+        (names.feature_no(names.by_no[f][0]) or f) if f in names.by_no else f for f in feature_nos
+    )), not_found
+
+
 # --- Enrichment ---------------------------------------------------------------------------------------
 
 def _enrich(db: Session, request: GeneListEnrichmentRequest, category: str,
@@ -299,12 +325,8 @@ def _enrich(db: Session, request: GeneListEnrichmentRequest, category: str,
     base = {"category": category, "query_genes_submitted": len(request.genes),
             "p_value_cutoff": request.p_value_cutoff, "correction_method": request.correction_method.value}
 
-    query_nos, not_found = pe._get_feature_nos_for_genes(db, request.genes, request.organism_no)
+    query_nos, not_found = resolve_list(db, request.genes, request.organism_no)
     names = _names(db, request.organism_no)
-    # C. albicans _B alleles are annotated as their _A twin
-    query_nos = list(dict.fromkeys(
-        (names.feature_no(names.by_no[f][0]) or f) if f in names.by_no else f for f in query_nos
-    ))
     if not query_nos:
         return GeneListEnrichmentResponse(success=False, error="No valid genes found in the database",
                                           query_genes_not_found=not_found, **base)

@@ -813,6 +813,33 @@ def locus_features(db: Session, organism_no: int, feature_nos: set[int]) -> list
     )
 
 
+def negated_annotation_nos(db: Session, ann_nos: set[int]) -> set[int]:
+    """
+    The GO annotations among ann_nos that are negated: NOT is per reference,
+    and an annotation counts unless every one of its references is NOT.
+    """
+    not_counts = dict(
+        db.query(GoRef.go_annotation_no, func.count(GoRef.go_ref_no))
+        .join(GoQualifier, GoQualifier.go_ref_no == GoRef.go_ref_no)
+        .filter(GoQualifier.qualifier == "NOT")
+        .group_by(GoRef.go_annotation_no)
+        .all()
+    )
+    negated = set()
+    candidates = [a for a in not_counts if a in ann_nos]
+    for i in range(0, len(candidates), 999):
+        chunk = candidates[i:i + 999]
+        for ann_no, n_refs in (
+            db.query(GoRef.go_annotation_no, func.count(GoRef.go_ref_no))
+            .filter(GoRef.go_annotation_no.in_(chunk))
+            .group_by(GoRef.go_annotation_no)
+            .all()
+        ):
+            if n_refs == not_counts[ann_no]:
+                negated.add(ann_no)
+    return negated
+
+
 def get_go_term_genes(
     db: Session,
     goid_str: str,
@@ -860,27 +887,7 @@ def get_go_term_genes(
         query = query.filter(GoAnnotation.annotation_type != "computational")
     annotations = query.all()
 
-    # NOT is per reference; an annotation counts unless all its refs are NOT
-    ann_nos = {a for a, _ in annotations}
-    not_counts = dict(
-        db.query(GoRef.go_annotation_no, func.count(GoRef.go_ref_no))
-        .join(GoQualifier, GoQualifier.go_ref_no == GoRef.go_ref_no)
-        .filter(GoQualifier.qualifier == "NOT")
-        .group_by(GoRef.go_annotation_no)
-        .all()
-    )
-    negated = set()
-    candidates = [a for a in not_counts if a in ann_nos]
-    for i in range(0, len(candidates), 999):
-        chunk = candidates[i:i + 999]
-        for ann_no, n_refs in (
-            db.query(GoRef.go_annotation_no, func.count(GoRef.go_ref_no))
-            .filter(GoRef.go_annotation_no.in_(chunk))
-            .group_by(GoRef.go_annotation_no)
-            .all()
-        ):
-            if n_refs == not_counts[ann_no]:
-                negated.add(ann_no)
+    negated = negated_annotation_nos(db, {a for a, _ in annotations})
 
     feature_nos = {f for a, f in annotations if a not in negated}
     genes = [

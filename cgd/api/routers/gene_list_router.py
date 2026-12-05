@@ -7,13 +7,15 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
-from cgd.api.services import gene_list_service
+from cgd.api.services import gene_list_network_service, gene_list_service
 from cgd.db.deps import get_db
 from cgd.schemas.gene_list_schema import (
     GeneListEnrichmentRequest,
     GeneListEnrichmentResponse,
     ListSourceGenesResponse,
     ListSourceTermsResponse,
+    NetworkRequest,
+    NetworkResponse,
     RegulationEvidence,
 )
 
@@ -87,3 +89,23 @@ def paper_genes(
 ):
     """The Literature Guide genes of a paper (by PubMed ID) for one organism."""
     return gene_list_service.paper_genes(db, pmid, organism_no)
+
+
+@router.post("/network", response_model=NetworkResponse)
+def network(request: NetworkRequest, db: Session = Depends(get_db)):
+    """
+    How the genes of a list are connected: interactions, regulation,
+    co-expression, and shared GO terms, protein domains, phenotypes or papers.
+    """
+    return gene_list_network_service.get_network(db, request)
+
+
+@router.get("/coexpression/{gene}/genes", response_model=ListSourceGenesResponse)
+def coexpressed_genes(
+    gene: str,
+    organism_no: int = Query(..., description="Organism number"),
+    top: int = Query(25, ge=5, le=200, description="How many co-expressed genes"),
+    db: Session = Depends(get_db),
+):
+    """A gene and its top co-expressed genes across CGD's RNA-seq studies (best first)."""
+    return gene_list_network_service.coexpressed_genes(db, gene, organism_no, top)
