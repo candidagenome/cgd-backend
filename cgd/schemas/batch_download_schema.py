@@ -16,6 +16,10 @@ class DataType(str, Enum):
     GO = "go"
     PHENOTYPE = "phenotype"
     ORTHOLOG = "ortholog"
+    INTERACTION = "interaction"
+    REGULATION = "regulation"
+    LITERATURE = "literature"
+    DOMAIN = "domain"
 
 
 class TableFormat(str, Enum):

@@ -45,6 +45,7 @@ from cgd.api.routers.pangenome_router import router as pangenome_router
 from cgd.api.routers.crispr_router import router as crispr_router
 from cgd.api.routers.expression_router import router as expression_router
 from cgd.api.routers.phenotype_enrichment_router import router as phenotype_enrichment_router
+from cgd.api.routers.gene_list_router import router as gene_list_router
 from cgd.api.routers.ortholog_converter_router import router as ortholog_converter_router
 from cgd.api.routers.stats_router import router as stats_router
 from cgd.api.routers.gene_of_the_day_router import router as gene_of_the_day_router
@@ -158,6 +159,7 @@ def create_app() -> FastAPI:
     app.include_router(crispr_router)
     app.include_router(expression_router)
     app.include_router(phenotype_enrichment_router)
+    app.include_router(gene_list_router)
     app.include_router(ortholog_converter_router)
     app.include_router(stats_router)
     app.include_router(gene_of_the_day_router)
