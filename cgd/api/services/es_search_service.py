@@ -957,7 +957,7 @@ TEXT_CATEGORY_DISPLAY_NAMES = {
     "orthologs": "Orthologs/Best Hits",
     "literature_topics": "Literature Topics",
     "name_descriptions": "Name Descriptions",
-    "ai_predictions": "AI-Predicted Functions",
+    "ai_predictions": "AI-Derived Summaries",
 }
 
 

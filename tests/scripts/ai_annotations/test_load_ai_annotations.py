@@ -35,7 +35,7 @@ def test_write_downloads(tmp_path):
 
     notes, rows = read(tmp_path / "C_auris_B8441_demo_ai_ai_predicted_functions.tab")
     assert any("NOT curated" in n for n in notes) and any("DemoAI (2026-12)" in n for n in notes)
-    assert rows[0] == ["CGD systematic name", "NCBI accession", "AI-predicted function", "Mean confidence"]
+    assert rows[0] == ["CGD systematic name", "NCBI accession", "AI-derived summary", "Mean confidence"]
     # embedded tabs and newlines cannot break the columns
     assert rows[1] == ["B9J08_000001", "KAK0000001.1", "Putative kinase; cytoplasmic protein.", "0.9"]
     assert rows[2] == ["B9J08_000002", "", "Unknown function.", ""]
