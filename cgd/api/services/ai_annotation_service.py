@@ -4,7 +4,9 @@ AI-predicted gene annotations shown on the locus Summary tab beside the curated 
 Each set is a directory written by scripts/ai_annotations/load_ai_annotations.py under
 <AI_ANNOTATION_DATA_DIR>/<organism_abbrev>/<set_id>/ (set.json and annotations.json).
 Sets are read from disk and cached until their files change. A missing or unreadable
-set never breaks the locus page: the gene is shown without AI annotations.
+set never breaks the locus page: the gene is shown without AI annotations. A set whose
+set.json lists earlier sets under "supersedes" replaces their predictions for the genes
+in both.
 """
 from __future__ import annotations
 
@@ -45,7 +47,7 @@ def get_for_feature(organism_abbrev: str | None, feature_name: str | None) -> li
     root = _data_dir() / organism_abbrev
     if not root.is_dir():
         return []
-    found = []
+    found, superseded = [], set()
     for directory in sorted(root.iterdir()):
         if "." in directory.name or not (directory / "set.json").is_file():
             continue  # .new / .prev copies
@@ -57,8 +59,10 @@ def get_for_feature(organism_abbrev: str | None, feature_name: str | None) -> li
         record = data["by_feature"].get(feature_name.upper())
         if record:
             meta = data["meta"]
+            superseded.update(meta.get("supersedes") or [])
             found.append(AiAnnotationOut(
                 set_id=meta["set_id"], method=meta["method"], generated=meta.get("generated"),
                 **{k: record.get(k) for k in ("accession", "annotation", "confidence", "claims")},
             ))
+    found = [a for a in found if a.set_id not in superseded]
     return sorted(found, key=lambda a: a.generated or "", reverse=True)

@@ -60,3 +60,24 @@ def test_reload_on_change(data_dir):
     stat = path.stat()
     os.utime(path, (stat.st_atime, stat.st_mtime + 5))
     assert svc.get_for_feature("C_auris_B8441", "B9J08_000001")[0].confidence == 0.5
+
+
+def test_superseded_set_hidden_for_shared_genes(data_dir):
+    newer = data_dir / "C_auris_B8441" / "demo_ai_chr7"
+    newer.mkdir()
+    (newer / "set.json").write_text(json.dumps({**META, "set_id": "demo_ai_chr7", "supersedes": ["demo_ai"]}))
+    (newer / "annotations.json").write_text(json.dumps([
+        {**RECORD, "annotation": "Putative kinase (newer run)."},
+        {**RECORD, "feature_name": "B9J08_000002", "annotation": "Putative transporter."},
+    ]))
+    [ann] = svc.get_for_feature("C_auris_B8441", "B9J08_000001")
+    assert ann.set_id == "demo_ai_chr7" and ann.annotation.endswith("(newer run).")
+    assert [a.set_id for a in svc.get_for_feature("C_auris_B8441", "B9J08_000002")] == ["demo_ai_chr7"]
+
+
+def test_superseded_set_kept_for_other_genes(data_dir):
+    newer = data_dir / "C_auris_B8441" / "demo_ai_chr7"
+    newer.mkdir()
+    (newer / "set.json").write_text(json.dumps({**META, "set_id": "demo_ai_chr7", "supersedes": ["demo_ai"]}))
+    (newer / "annotations.json").write_text(json.dumps([{**RECORD, "feature_name": "B9J08_000002"}]))
+    assert [a.set_id for a in svc.get_for_feature("C_auris_B8441", "B9J08_000001")] == ["demo_ai"]

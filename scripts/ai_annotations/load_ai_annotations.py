@@ -214,6 +214,9 @@ def main() -> None:
     parser.add_argument("--method", required=True, help="name of the AI system, e.g. Sequora")
     parser.add_argument("--generated", required=True, help="when the predictions were made, e.g. 2026-12")
     parser.add_argument("--source", required=True, type=Path, help="the delivered .xlsx workbook")
+    parser.add_argument("--supersedes", action="append", default=[], metavar="SET_ID",
+                        help="an earlier set of the same organism whose predictions this set replaces for "
+                             "the genes in both (repeatable); the earlier set's download files are kept")
     parser.add_argument("--download-dir", type=Path,
                         help="where to write the download files (default: the organism's chromosomal feature "
                              "file directory; skipped if it does not exist)")
@@ -225,6 +228,8 @@ def main() -> None:
         "generated": args.generated, "loaded": date.today().isoformat(), "gene_count": len(records),
         "source_file": args.source.name,
     }
+    if args.supersedes:
+        meta["supersedes"] = args.supersedes
 
     final = data_root() / args.organism / args.set_id
     staging = final.with_name(f"{args.set_id}.new")
