@@ -3086,10 +3086,12 @@ def get_locus_protein_details(db: Session, name: str) -> ProteinDetailsResponse:
         .options(
             joinedload(Feature.organism),
             joinedload(Feature.protein_info).joinedload(ProteinInfo.protein_detail),
-            joinedload(Feature.feat_alias).joinedload(FeatAlias.alias),
-            joinedload(Feature.feat_url).joinedload(FeatUrl.url).joinedload(Url.web_display),
-            joinedload(Feature.feat_homology).joinedload(FeatHomology.homology_group),
-            joinedload(Feature.seq),
+            # Collections load in separate queries: joining them all multiplied the rows, and with
+            # them the sequence CLOB fetches, holding a DB connection 20-60 s per request (2026-12-09)
+            selectinload(Feature.feat_alias).joinedload(FeatAlias.alias),
+            selectinload(Feature.feat_url).joinedload(FeatUrl.url).joinedload(Url.web_display),
+            selectinload(Feature.feat_homology).joinedload(FeatHomology.homology_group),
+            selectinload(Feature.seq),
         )
         .filter(
             or_(
