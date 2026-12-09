@@ -4,6 +4,7 @@ Phenotype Service - Business logic for phenotype search and observable tree endp
 from __future__ import annotations
 
 import logging
+from html import unescape
 from datetime import datetime, timedelta
 from typing import Optional
 from collections import defaultdict
@@ -43,6 +44,20 @@ from cgd.models.models import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+# Experiment property types shown in phenotype search results, and the type they are shown as
+DETAIL_DISPLAY_TYPES = {
+    'Condition': 'Condition',
+    'Chemical_pending': 'Chemical',
+    'chebi_ontology': 'Chemical',
+    'Details': 'Details',
+    'Reporter': 'Reporter',
+    'Numerical_value': 'Details',
+    'Allele': 'Allele',
+    'virulence_model': 'Virulence model',
+    'strain_name': 'Strain name',
+}
 
 
 def _build_citation_links_for_phenotype(ref, ref_urls=None) -> list[CitationLinkForPhenotype]:
@@ -310,17 +325,12 @@ def search_phenotypes(
             )
             expt_props.extend(chunk_results)
         for exp_no, prop_type, prop_value in expt_props:
+            # Some older values store characters as HTML codes (e.g. &#916; for a delta)
+            prop_value = unescape(prop_value or '') or None
             if prop_type == 'strain_background':
                 strain_map[exp_no] = prop_value
-            elif prop_type in ('Condition', 'Chemical_pending', 'chebi_ontology', 'Details',
-                               'Reporter', 'Numerical_value', 'Allele'):
-                # Map internal types to display types
-                display_type = prop_type
-                if prop_type == 'Chemical_pending' or prop_type == 'chebi_ontology':
-                    display_type = 'Chemical'
-                elif prop_type == 'Numerical_value':
-                    display_type = 'Details'
-                details_map[exp_no].append((display_type, prop_value))
+            elif prop_type in DETAIL_DISPLAY_TYPES:
+                details_map[exp_no].append((DETAIL_DISPLAY_TYPES[prop_type], prop_value))
 
     # Build results
     results = []
@@ -366,7 +376,7 @@ def search_phenotypes(
             qualifier=phenotype.qualifier,
             experiment_type=phenotype.experiment_type,
             mutant_type=phenotype.mutant_type,
-            experiment_comment=experiment.experiment_comment if experiment else None,
+            experiment_comment=(unescape(experiment.experiment_comment or '') or None) if experiment else None,
             strain=strain,
             details=details,
             references=references,

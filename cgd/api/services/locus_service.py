@@ -4,6 +4,7 @@ import json
 import logging
 import urllib.request
 import urllib.error
+from html import unescape
 from typing import Optional
 from pathlib import Path
 from sqlalchemy.orm import Session, joinedload, selectinload
@@ -2107,7 +2108,8 @@ def get_locus_phenotype_details(db: Session, name: str) -> PhenotypeDetailsRespo
             details_list = []
 
             if experiment:
-                experiment_comment = experiment.experiment_comment
+                # Some older values store characters as HTML codes (e.g. &#916; for a delta)
+                experiment_comment = unescape(experiment.experiment_comment or '') or None
                 # Get experiment properties via expt_exptprop junction table
                 expt_props = (
                     db.query(ExptProperty)
@@ -2118,25 +2120,20 @@ def get_locus_phenotype_details(db: Session, name: str) -> PhenotypeDetailsRespo
                 for prop in expt_props:
                     prop_type = prop.property_type
                     if prop_type == 'strain_background':
-                        strain = prop.property_value
-                    elif prop_type == 'Allele':
-                        alleles_list.append(ExperimentProperty(
-                            property_type=prop_type,
-                            property_value=prop.property_value,
-                            property_description=prop.property_description,
-                        ))
+                        strain = unescape(prop.property_value or '') or None
+                        continue
+                    shown = ExperimentProperty(
+                        property_type=prop_type,
+                        property_value=unescape(prop.property_value or '') or None,
+                        property_description=unescape(prop.property_description or '') or None,
+                    )
+                    if prop_type == 'Allele':
+                        alleles_list.append(shown)
                     elif prop_type in ('Chemical_pending', 'chebi_ontology'):
-                        chemicals_list.append(ExperimentProperty(
-                            property_type=prop_type,
-                            property_value=prop.property_value,
-                            property_description=prop.property_description,
-                        ))
-                    elif prop_type in ('Condition', 'Details', 'Reporter', 'Numerical_value'):
-                        details_list.append(ExperimentProperty(
-                            property_type=prop_type,
-                            property_value=prop.property_value,
-                            property_description=prop.property_description,
-                        ))
+                        chemicals_list.append(shown)
+                    elif prop_type in ('Condition', 'Details', 'Reporter', 'Numerical_value',
+                                       'virulence_model', 'strain_name'):
+                        details_list.append(shown)
 
             # Use raw experiment_type and mutant_type values (matching Perl behavior)
             # Frontend handles grouping into "Classical Genetics" / "Large-scale Survey" categories
