@@ -49,6 +49,7 @@ from cgd.api.routers.gene_list_router import router as gene_list_router
 from cgd.api.routers.ortholog_converter_router import router as ortholog_converter_router
 from cgd.api.routers.stats_router import router as stats_router
 from cgd.api.routers.gene_of_the_day_router import router as gene_of_the_day_router
+from cgd.api.routers.sgd_router import router as sgd_router
 
 # Import curation routers (require authentication)
 from cgd.api.routers.curation import (
@@ -163,6 +164,7 @@ def create_app() -> FastAPI:
     app.include_router(ortholog_converter_router)
     app.include_router(stats_router)
     app.include_router(gene_of_the_day_router)
+    app.include_router(sgd_router)
 
     # Curation routers (require authentication)
     app.include_router(todo_list_router)
