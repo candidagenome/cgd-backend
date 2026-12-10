@@ -101,6 +101,15 @@ class ExternalOrthologOut(BaseModel):
     species_name: t.Optional[str] = None  # Display name like "S. cerevisiae"
 
 
+class SgdOrthologOut(BaseModel):
+    """The S. cerevisiae S288C (SGD) ortholog used for CGD's S. cerevisiae pages."""
+    sgdid: str
+    gene_name: t.Optional[str] = None
+    # Candida ortholog the SGD link was taken from, when this feature has no
+    # SGD dbxref of its own (e.g. C. tropicalis genes); None when direct.
+    inferred_from: t.Optional[str] = None
+
+
 # --- Basic Feature Info (updated with aliases and links) ---
 
 class FeatureOut(ORMSchema):
@@ -131,6 +140,7 @@ class FeatureOut(ORMSchema):
     ortholog_cluster_url: t.Optional[str] = None  # URL to CGOB ortholog cluster viewer
     candida_orthologs: list[CandidaOrthologOut] = []
     external_orthologs: list[ExternalOrthologOut] = []
+    sgd_ortholog: t.Optional[SgdOrthologOut] = None
     curated_family: t.Optional[str] = None  # curated gene-family cluster label
     curated_family_note: t.Optional[str] = None  # curator note on the family
     cug_codons: t.Optional[int] = None  # Number of CUG codons
