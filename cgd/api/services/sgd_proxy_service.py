@@ -239,10 +239,16 @@ def autocomplete_loci(query: str, limit: int = 10) -> list[dict]:
     base = settings.sgd_backend_url.rstrip('/')
     body = _fetch(f"{base}/autocomplete_results", params={'q': query},
                   timeout=SGD_SEARCH_TIMEOUT)
+    # SGD's autocomplete matches loosely ("act1" also returns ACK1, ACS1, ...);
+    # keep genes whose standard or systematic name starts with the query.
+    prefix = query.strip().upper()
     out = []
     for r in json.loads(body).get('results') or []:
         href = r.get('href') or ''
         if r.get('category') != 'locus' or not href.startswith('/locus/'):
+            continue
+        names = [n.strip().upper() for n in (r.get('name') or '').split(' / ')]
+        if prefix and not any(n.startswith(prefix) for n in names):
             continue
         sgdid = href.rsplit('/', 1)[-1]
         out.append({
