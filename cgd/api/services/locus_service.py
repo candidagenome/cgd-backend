@@ -26,6 +26,7 @@ from cgd.schemas.locus_schema import (
     AlleleSubfeatureOut,
     CandidaOrthologOut,
     ExternalOrthologOut,
+    SgdOrthologOut,
     OtherStrainNameOut,
     SequenceDetailsResponse,
     SequenceDetailsForOrganism,
@@ -218,6 +219,45 @@ NON_CGD_ORTHOLOG_SOURCES = {
     'AspGD': 'A. nidulans',
     'BROAD_NEUROSPORA': 'N. crassa',
 }
+
+
+def _sgd_ortholog_for(
+    db: Session,
+    external_orthologs: list,
+    candida_orthologs: list,
+    ortholog_feature_nos: set,
+) -> Optional[SgdOrthologOut]:
+    """S. cerevisiae (SGD) ortholog of a feature, for CGD's S. cerevisiae pages.
+
+    Uses the feature's own SGD dbxref when it has one. Otherwise (e.g. C.
+    tropicalis genes, which carry no SGD dbxrefs) it takes the SGD dbxref of
+    one of its Candida orthologs, preferring C. albicans, then the CGD species
+    order of candida_orthologs.
+    """
+    direct = next((eo for eo in external_orthologs if eo.source == 'SGD' and eo.dbxref_id), None)
+    if direct:
+        return SgdOrthologOut(sgdid=direct.dbxref_id, gene_name=direct.description)
+    if not ortholog_feature_nos:
+        return None
+
+    rows = (
+        db.query(Feature.feature_name, Dbxref.dbxref_id, Dbxref.description)
+        .join(DbxrefFeat, DbxrefFeat.feature_no == Feature.feature_no)
+        .join(Dbxref, Dbxref.dbxref_no == DbxrefFeat.dbxref_no)
+        .filter(Feature.feature_no.in_(list(ortholog_feature_nos)), Dbxref.source == 'SGD')
+        .all()
+    )
+    if not rows:
+        return None
+    organism_of = {o.feature_name: o.organism_name for o in candida_orthologs}
+    order = {o.feature_name: i for i, o in enumerate(candida_orthologs)}
+
+    def rank(row):
+        is_albicans = (organism_of.get(row.feature_name) or '').startswith('Candida albicans')
+        return (0 if is_albicans else 1, order.get(row.feature_name, len(order)))
+
+    best = min(rows, key=rank)
+    return SgdOrthologOut(sgdid=best.dbxref_id, gene_name=best.description, inferred_from=best.feature_name)
 
 
 def _build_citation_links_for_locus(ref, ref_urls=None) -> list[CitationLinkForLocus]:
@@ -1662,6 +1702,8 @@ def get_locus_by_organism(db: Session, name: str) -> LocusByOrganismResponse:
                     species_name=NON_CGD_ORTHOLOG_SOURCES.get(dbxref.source),
                 ))
 
+        sgd_ortholog_out = _sgd_ortholog_for(db, external_orthologs, candida_orthologs, seen_orthologs)
+
         # Build ortholog cluster URL from SGD ortholog (for CGOB viewer)
         # Use gene name (description) instead of SGD ID (dbxref_id)
         ortholog_cluster_url = None
@@ -1763,6 +1805,7 @@ def get_locus_by_organism(db: Session, name: str) -> LocusByOrganismResponse:
             other_strain_names=other_strain_names,
             candida_orthologs=candida_orthologs,
             external_orthologs=external_orthologs,
+            sgd_ortholog=sgd_ortholog_out,
             curated_family=curated_family,
             curated_family_note=curated_family_note,
             ortholog_cluster_url=ortholog_cluster_url,
