@@ -156,6 +156,19 @@ class TestSearch:
             'organism': svc.SGD_ORGANISM_NAME, 'link': '/sc/locus/S000001855',
         }]
 
+    def test_autocomplete_drops_loose_matches(self):
+        body = {'results': [
+            {'name': 'ACT1 / YFL039C', 'href': '/locus/S000001855', 'category': 'locus'},
+            {'name': 'ACK1 / YDL203C', 'href': '/locus/S000002362', 'category': 'locus'},
+            {'name': 'YFL032W', 'href': '/locus/S000001862', 'category': 'locus'},
+        ]}
+        with patch.object(svc.httpx, 'get', return_value=_response(body=json.dumps(body).encode())):
+            assert [r['sgdid'] for r in svc.autocomplete_loci('act1')] == ['S000001855']
+        svc._cache.clear()
+        with patch.object(svc.httpx, 'get', return_value=_response(body=json.dumps(body).encode())):
+            # systematic-name prefixes match too
+            assert [r['sgdid'] for r in svc.autocomplete_loci('yfl03')] == ['S000001855', 'S000001862']
+
 
 class TestByteLRUCache:
     def test_evicts_oldest_when_over_budget(self):
