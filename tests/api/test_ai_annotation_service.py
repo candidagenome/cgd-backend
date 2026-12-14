@@ -27,6 +27,7 @@ def data_dir(tmp_path, monkeypatch):
     (tmp_path / "C_auris_B8441" / "demo_ai.new").mkdir()
     monkeypatch.setattr(svc.settings, "ai_annotation_data_dir", str(tmp_path))
     monkeypatch.setattr(svc, "_sets", {})
+    monkeypatch.setattr(svc, "_genes", {})
     return tmp_path
 
 
@@ -81,3 +82,61 @@ def test_superseded_set_kept_for_other_genes(data_dir):
     (newer / "set.json").write_text(json.dumps({**META, "set_id": "demo_ai_chr7", "supersedes": ["demo_ai"]}))
     (newer / "annotations.json").write_text(json.dumps([{**RECORD, "feature_name": "B9J08_000002"}]))
     assert [a.set_id for a in svc.get_for_feature("C_auris_B8441", "B9J08_000001")] == ["demo_ai"]
+
+
+class FakeResult:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def all(self):
+        return self.rows
+
+
+class FakeDb:
+    """Answers each execute() with the next canned rows."""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+
+    def execute(self, _statement):
+        return FakeResult(self.answers.pop(0))
+
+
+def test_list_sets(data_dir):
+    [demo] = svc.list_sets(FakeDb([("C_auris_B8441", "Candida auris B8441")]))
+    assert demo.set_id == "demo_ai" and demo.organism_name == "Candida auris B8441"
+    assert (demo.gene_count, demo.claim_count, demo.evidence_count) == (1, 1, 1)
+    assert demo.downloads[0].url == ("/download/chromosomal_feature_files/C_auris_B8441/"
+                                     "C_auris_B8441_demo_ai_ai_predicted_functions.tab")
+
+
+def test_list_sets_marks_superseded(data_dir):
+    newer = data_dir / "C_auris_B8441" / "newer_ai"
+    newer.mkdir()
+    (newer / "set.json").write_text(json.dumps({**META, "set_id": "newer_ai", "loaded": "2026-12-08",
+                                                "supersedes": ["demo_ai"]}))
+    (newer / "annotations.json").write_text(json.dumps([RECORD]))
+    sets = svc.list_sets(FakeDb([]))
+    assert [s.set_id for s in sets] == ["newer_ai", "demo_ai"]
+    assert sets[1].superseded_by == ["newer_ai"] and sets[0].supersedes == ["demo_ai"]
+
+
+def test_list_genes(data_dir):
+    [gene] = svc.list_genes(FakeDb([("B9J08_000001", "KIN1", "Putative kinase")]), "demo_ai")
+    assert gene.gene_name == "KIN1" and gene.curated_description == "Putative kinase"
+    assert gene.annotation.startswith("Putative kinase") and gene.claim_count == 1
+
+
+def test_list_genes_cached(data_dir):
+    first = svc.list_genes(FakeDb([("B9J08_000001", "KIN1", None)]), "demo_ai")
+    assert svc.list_genes(FakeDb(), "demo_ai") is first  # no second query
+
+
+def test_list_genes_unknown_set(data_dir):
+    with pytest.raises(svc.AiAnnotationSetNotFound):
+        svc.list_genes(FakeDb([]), "nope")
+
+
+def test_no_sets(tmp_path, monkeypatch):
+    monkeypatch.setattr(svc.settings, "ai_annotation_data_dir", str(tmp_path / "absent"))
+    assert svc.list_sets(FakeDb()) == []
