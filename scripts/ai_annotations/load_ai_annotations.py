@@ -137,13 +137,15 @@ def write_downloads(directory: Path, meta: dict, records: list[dict]) -> None:
     ]
     write_tab(
         directory / f"{prefix}_ai_predicted_functions.tab",
-        notes + ["Mean confidence is the average confidence of the claims behind the summary (0-1).", ""],
+        notes + ["Mean confidence is the average confidence of the claims behind the summary,",
+                 "from 0 to 1; higher is better.", ""],
         ["CGD systematic name", "NCBI accession", "AI-derived summary", "Mean confidence"],
         [[r["feature_name"], r["accession"], r["annotation"], r["confidence"]] for r in records],
     )
     write_tab(
         directory / f"{prefix}_ai_predicted_function_evidence.tab",
-        notes + ["One row per evidence item cited for each claim behind a summary.", ""],
+        notes + ["One row per evidence item cited for each claim behind a summary.",
+                 "Claim confidence runs from 0 to 1; higher is better.", ""],
         ["CGD systematic name", "Claim #", "Claim type", "Claim confidence", "Claim",
          "Evidence type", "Evidence source", "Evidence source ID", "Evidence description"],
         [[r["feature_name"], c["number"], c["type"], c["confidence"], c["statement"],
