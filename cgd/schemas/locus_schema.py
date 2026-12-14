@@ -181,6 +181,7 @@ class AiClaimOut(BaseModel):
 class AiAnnotationOut(BaseModel):
     set_id: str
     method: str  # the AI system, e.g. Sequora
+    method_url: t.Optional[str] = None  # its public page, e.g. https://sequora.bio/
     generated: t.Optional[str] = None  # when the predictions were made, e.g. 2026-12
     accession: t.Optional[str] = None  # protein accession the prediction was made from
     annotation: str

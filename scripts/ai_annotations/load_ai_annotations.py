@@ -34,7 +34,8 @@ that the content is AI-generated and not curated:
 Usage:
     python scripts/ai_annotations/load_ai_annotations.py \\
         --set-id sequora_cauris_2026 --organism C_auris_B8441 \\
-        --method Sequora --generated 2026-12 --source Cauris_hiqual_full.xlsx
+        --method Sequora --method-url https://sequora.bio/ --generated 2026-12 \\
+        --source Cauris_species_full.xlsx
 """
 from __future__ import annotations
 
@@ -214,6 +215,8 @@ def main() -> None:
     parser.add_argument("--method", required=True, help="name of the AI system, e.g. Sequora")
     parser.add_argument("--generated", required=True, help="when the predictions were made, e.g. 2026-12")
     parser.add_argument("--source", required=True, type=Path, help="the delivered .xlsx workbook")
+    parser.add_argument("--method-url", help="public page of the AI system or its publication, linked from "
+                                             "its name on CGD pages, e.g. https://sequora.bio/")
     parser.add_argument("--supersedes", action="append", default=[], metavar="SET_ID",
                         help="an earlier set of the same organism whose predictions this set replaces for "
                              "the genes in both (repeatable); the earlier set's download files are kept")
@@ -228,6 +231,8 @@ def main() -> None:
         "generated": args.generated, "loaded": date.today().isoformat(), "gene_count": len(records),
         "source_file": args.source.name,
     }
+    if args.method_url:
+        meta["method_url"] = args.method_url
     if args.supersedes:
         meta["supersedes"] = args.supersedes
 

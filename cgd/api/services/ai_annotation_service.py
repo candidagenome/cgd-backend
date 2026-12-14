@@ -39,7 +39,8 @@ def _data_dir() -> Path:
 
 
 def _load(directory: Path) -> dict:
-    mtime = (directory / "annotations.json").stat().st_mtime
+    # either file may change: set.json alone when a set's metadata (e.g. its method_url) is edited
+    mtime = max((directory / name).stat().st_mtime for name in ("annotations.json", "set.json"))
     cached = _sets.get(directory)
     if cached and cached["mtime"] == mtime:
         return cached
@@ -80,7 +81,8 @@ def get_for_feature(organism_abbrev: str | None, feature_name: str | None) -> li
             meta = data["meta"]
             superseded.update(meta.get("supersedes") or [])
             found.append(AiAnnotationOut(
-                set_id=meta["set_id"], method=meta["method"], generated=meta.get("generated"),
+                set_id=meta["set_id"], method=meta["method"], method_url=meta.get("method_url"),
+                generated=meta.get("generated"),
                 **{k: record.get(k) for k in ("accession", "annotation", "confidence", "claims")},
             ))
     found = [a for a in found if a.set_id not in superseded]
@@ -128,7 +130,8 @@ def list_sets(db: Session) -> list[AiAnnotationSet]:
             superseded_by.setdefault(old, []).append(d["meta"]["set_id"])
     sets = [
         AiAnnotationSet(
-            set_id=d["meta"]["set_id"], method=d["meta"]["method"], generated=d["meta"].get("generated"),
+            set_id=d["meta"]["set_id"], method=d["meta"]["method"], method_url=d["meta"].get("method_url"),
+            generated=d["meta"].get("generated"),
             loaded=d["meta"].get("loaded"), organism_abbrev=d["meta"]["organism_abbrev"],
             organism_name=names.get(d["meta"]["organism_abbrev"]), gene_count=len(d["by_feature"]),
             claim_count=d["claims"], evidence_count=d["evidence"],

@@ -14,6 +14,7 @@ class AiAnnotationDownload(BaseModel):
 class AiAnnotationSet(BaseModel):
     set_id: str
     method: str  # the AI system, e.g. Sequora
+    method_url: Optional[str] = None  # its public page, e.g. https://sequora.bio/
     generated: Optional[str] = None  # when the predictions were made, e.g. 2026-12
     loaded: Optional[str] = None  # when the set was loaded into CGD
     organism_abbrev: str

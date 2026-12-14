@@ -140,3 +140,13 @@ def test_list_genes_unknown_set(data_dir):
 def test_no_sets(tmp_path, monkeypatch):
     monkeypatch.setattr(svc.settings, "ai_annotation_data_dir", str(tmp_path / "absent"))
     assert svc.list_sets(FakeDb()) == []
+
+
+def test_method_url(data_dir):
+    assert svc.get_for_feature("C_auris_B8441", "B9J08_000001")[0].method_url is None
+    set_json = data_dir / "C_auris_B8441" / "demo_ai" / "set.json"
+    set_json.write_text(json.dumps({**META, "method_url": "https://example.org/"}))
+    stat = set_json.stat()
+    os.utime(set_json, (stat.st_atime, stat.st_mtime + 5))  # picked up without a restart
+    assert svc.get_for_feature("C_auris_B8441", "B9J08_000001")[0].method_url == "https://example.org/"
+    assert svc.list_sets(FakeDb([]))[0].method_url == "https://example.org/"
