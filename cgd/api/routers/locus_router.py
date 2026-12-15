@@ -352,7 +352,9 @@ def ortholog_organisms(name: str):
 
         results = es_search_service.get_ortholog_organisms(es, name)
         organisms = [
-            OrthologOrganismOut(organism=r["organism"], feature_name=r["feature_name"])
+            OrthologOrganismOut(
+                organism=r["organism"], feature_name=r["feature_name"], gene_name=r.get("gene_name")
+            )
             for r in results
         ]
         return OrthologOrganismsResponse(organisms=organisms)

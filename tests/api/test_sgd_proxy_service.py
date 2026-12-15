@@ -85,6 +85,30 @@ class TestGetLocusData:
                 svc.get_locus_data('ACT1', 'go_details')
         assert exc.value.status_code == 502
 
+    @pytest.mark.parametrize('failure', [
+        {'side_effect': httpx.ConnectError('down')},
+        {'return_value': _response(status=503)},
+    ])
+    def test_serves_expired_copy_when_sgd_fails(self, failure):
+        with patch.object(svc.time, 'monotonic', return_value=1000.0), \
+                patch.object(svc.httpx, 'get', return_value=_response(body=b'[{"id": 1}]')):
+            svc.get_locus_data('ACT1', 'go_details')
+        later = 1000.0 + svc.CACHE_TTL_SECONDS + 1
+        with patch.object(svc.time, 'monotonic', return_value=later), \
+                patch.object(svc.httpx, 'get', **failure) as get:
+            assert svc.get_locus_data('ACT1', 'go_details') == b'[{"id": 1}]'
+        get.assert_called_once()
+
+    def test_refreshes_expired_copy_when_sgd_answers(self):
+        with patch.object(svc.time, 'monotonic', return_value=1000.0), \
+                patch.object(svc.httpx, 'get', return_value=_response(body=b'"old"')):
+            svc.get_locus_data('ACT1', 'go_details')
+        later = 1000.0 + svc.CACHE_TTL_SECONDS + 1
+        with patch.object(svc.time, 'monotonic', return_value=later), \
+                patch.object(svc.httpx, 'get', return_value=_response(body=b'"new"')):
+            assert svc.get_locus_data('ACT1', 'go_details') == b'"new"'
+            assert svc.get_locus_data('ACT1', 'go_details') == b'"new"'
+
 
 class TestExpression:
     def test_resolves_name_to_sgdid_then_reads_s3(self):
@@ -193,3 +217,4 @@ class TestByteLRUCache:
             cache.put('k', b'v')
         with patch.object(svc.time, 'monotonic', return_value=1011.0):
             assert cache.get('k') is None
+            assert cache.get('k', allow_stale=True) == b'v'

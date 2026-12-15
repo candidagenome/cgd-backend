@@ -466,6 +466,7 @@ class OrthologOrganismOut(BaseModel):
     """An organism that has an ortholog for a given gene"""
     organism: str  # Full organism name (e.g., "Candida glabrata CBS138")
     feature_name: str  # Feature name for navigation (e.g., "CAGL0K12694g")
+    gene_name: t.Optional[str] = None  # Standard gene name, when the gene has one (e.g., "ACT1")
 
 
 class OrthologOrganismsResponse(BaseModel):

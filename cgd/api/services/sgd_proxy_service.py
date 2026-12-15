@@ -59,7 +59,10 @@ SGD_EXPRESSION_KINDS = {
 _IDENTIFIER_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.\-()\']{0,63}$')
 _SGDID_RE = re.compile(r'^S\d{9}$')
 
-SGD_TIMEOUT = httpx.Timeout(45.0, connect=5.0)
+# The slowest SGD endpoints take ~10 s for heavily studied genes (ACT1
+# literature_details); a longer wait would only tie up API worker threads
+# while SGD is down.
+SGD_TIMEOUT = httpx.Timeout(25.0, connect=5.0)
 SGD_SEARCH_TIMEOUT = httpx.Timeout(6.0, connect=3.0)
 # SGD's WAF blocks some default library user agents (e.g. Python-urllib).
 SGD_HEADERS = {'User-Agent': 'CGD-Backend/1.0 (+https://www.candidagenome.org)'}
@@ -79,7 +82,11 @@ class SgdProxyError(Exception):
 
 
 class _ByteLRUCache:
-    """Thread-safe LRU of raw response bodies, bounded by total size and age."""
+    """Thread-safe LRU of raw response bodies, bounded by total size and age.
+
+    Expired entries stay (until evicted by size) so they can still be served,
+    with ``allow_stale``, when SGD cannot be reached.
+    """
 
     def __init__(self, max_bytes: int, ttl: float):
         self.max_bytes = max_bytes
@@ -88,14 +95,13 @@ class _ByteLRUCache:
         self._size = 0
         self._lock = threading.Lock()
 
-    def get(self, key: str) -> Optional[bytes]:
+    def get(self, key: str, allow_stale: bool = False) -> Optional[bytes]:
         with self._lock:
             item = self._data.get(key)
             if item is None:
                 return None
             stored_at, body = item
-            if time.monotonic() - stored_at > self.ttl:
-                self._remove(key)
+            if not allow_stale and time.monotonic() - stored_at > self.ttl:
                 return None
             self._data.move_to_end(key)
             return body
@@ -130,7 +136,11 @@ def is_valid_identifier(identifier: str) -> bool:
 
 def _fetch(url: str, params: Optional[dict] = None, timeout=SGD_TIMEOUT,
            use_cache: bool = True) -> bytes:
-    """GET ``url`` and return the raw JSON body, served from cache when fresh."""
+    """GET ``url`` and return the raw JSON body, served from cache when fresh.
+
+    When SGD is unreachable or fails (5xx etc.), an expired cached copy is
+    returned rather than an error.
+    """
     key = url if not params else f"{url}?{httpx.QueryParams(params)}"
     if use_cache:
         cached = _cache.get(key)
@@ -142,12 +152,18 @@ def _fetch(url: str, params: Optional[dict] = None, timeout=SGD_TIMEOUT,
                          follow_redirects=True)
     except httpx.RequestError as exc:
         logger.warning("SGD request %s failed: %s", key, exc)
+        stale = _cache.get(key, allow_stale=True) if use_cache else None
+        if stale is not None:
+            return stale
         raise SgdProxyError("SGD is not reachable right now") from exc
 
     if resp.status_code == 404:
         raise SgdProxyError("Not found at SGD", status_code=404, upstream_status=404)
     if resp.status_code != 200:
         logger.warning("SGD request %s returned status %s", key, resp.status_code)
+        stale = _cache.get(key, allow_stale=True) if use_cache else None
+        if stale is not None:
+            return stale
         raise SgdProxyError(f"SGD returned status {resp.status_code}",
                             upstream_status=resp.status_code)
 
