@@ -7,6 +7,7 @@ import csv
 import io
 import logging
 import traceback
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -26,6 +27,14 @@ from cgd.schemas.go_term_finder_schema import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/go-term-finder", tags=["go-term-finder"])
+
+
+# Download column for the corrected p-value, by correction method
+CORRECTED_P_HEADERS = {
+    "bonferroni": "Bonferroni-corrected P-value",
+    "simulation": "Simulation-corrected P-value",
+    "none": "Corrected P-value",
+}
 
 
 @router.get("/config", response_model=GoTermFinderConfigResponse)
@@ -70,8 +79,8 @@ def run_analysis(
     """
     Run GO Term Finder enrichment analysis.
 
-    Performs hypergeometric test for GO term enrichment with optional
-    multiple testing correction (Bonferroni or Benjamini-Hochberg FDR).
+    Uses GO-TermFinder (Python port of Perl GO::TermFinder): a hypergeometric
+    test per GO aspect, with Bonferroni (default) or simulation correction.
 
     Args:
         request: Analysis parameters including:
@@ -145,7 +154,7 @@ def download_results(
             "Background %",
             "Fold Enrichment",
             "P-value",
-            "FDR",
+            CORRECTED_P_HEADERS.get(result.result.correction_method, "Corrected P-value"),
             "Genes",
         ])
 
@@ -204,7 +213,9 @@ def download_results(
 @router.post("/graph", response_model=GoEnrichmentGraphResponse)
 def get_enrichment_graph(
     request: GoTermFinderRequest,
-    max_terms: int = Query(5, ge=3, le=50, description="Maximum enriched terms to show in graph"),
+    max_terms: Optional[int] = Query(
+        None, ge=1, description="Draw only this many of the most significant terms (default: all)"
+    ),
     db: Session = Depends(get_db),
 ):
     """
@@ -212,7 +223,7 @@ def get_enrichment_graph(
 
     Args:
         request: Same analysis parameters as /analyze endpoint
-        max_terms: Maximum number of enriched terms to include (default 10)
+        max_terms: Draw only this many of the most significant terms (default: all)
 
     Returns:
         GoEnrichmentGraphResponse with nodes and edges for Cytoscape.js
