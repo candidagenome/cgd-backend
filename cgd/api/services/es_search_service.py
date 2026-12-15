@@ -2718,7 +2718,7 @@ def get_ortholog_organisms(
         gene_name_or_feature: Gene name or feature name to search for
 
     Returns:
-        List of dicts with {organism, feature_name} for each ortholog organism
+        List of dicts with {organism, feature_name, gene_name} for each ortholog organism
     """
     query_upper = gene_name_or_feature.upper()
 
@@ -2750,7 +2750,7 @@ def get_ortholog_organisms(
                     "feature_info": {
                         "top_hits": {
                             "size": 1,
-                            "_source": ["feature_name", "organism"],
+                            "_source": ["feature_name", "gene_name", "organism"],
                         }
                     }
                 }
@@ -2774,6 +2774,7 @@ def get_ortholog_organisms(
                     results.append({
                         "organism": organism,
                         "feature_name": feature_name,
+                        "gene_name": source.get("gene_name"),
                     })
 
         # Sort by organism priority
