@@ -18,10 +18,12 @@ class GoOntology(str, Enum):
 
 
 class MultipleCorrectionMethod(str, Enum):
-    """Multiple testing correction methods."""
+    """Multiple testing correction methods (GO-TermFinder's)."""
     BONFERRONI = "bonferroni"
-    BENJAMINI_HOCHBERG = "bh"
+    SIMULATION = "simulation"
     NONE = "none"
+    # No longer offered; still accepted from older clients and run as Bonferroni
+    BENJAMINI_HOCHBERG = "bh"
 
 
 class GoTermFinderRequest(BaseModel):
@@ -48,13 +50,13 @@ class GoTermFinderRequest(BaseModel):
         description="P-value cutoff for significance"
     )
     correction_method: MultipleCorrectionMethod = Field(
-        default=MultipleCorrectionMethod.BENJAMINI_HOCHBERG,
+        default=MultipleCorrectionMethod.BONFERRONI,
         description="Multiple testing correction method"
     )
     min_genes_in_term: int = Field(
-        default=1,
+        default=2,
         ge=1,
-        description="Minimum number of query genes annotated to a term"
+        description="Minimum number of query genes annotated to a term; GO-TermFinder tests terms with at least 2"
     )
 
 
@@ -155,8 +157,8 @@ class GoTermFinderConfigResponse(BaseModel):
     annotation_types: list[AnnotationTypeOption] = []
     default_p_value_cutoff: float = 0.01
     correction_methods: list[dict] = [
-        {"value": "bh", "label": "Benjamini-Hochberg (FDR)"},
         {"value": "bonferroni", "label": "Bonferroni"},
+        {"value": "simulation", "label": "Simulation (1,000 random gene lists)"},
         {"value": "none", "label": "None"},
     ]
 

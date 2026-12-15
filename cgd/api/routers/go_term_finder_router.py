@@ -28,6 +28,14 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/go-term-finder", tags=["go-term-finder"])
 
 
+# Download column for the corrected p-value, by correction method
+CORRECTED_P_HEADERS = {
+    "bonferroni": "Bonferroni-corrected P-value",
+    "simulation": "Simulation-corrected P-value",
+    "none": "Corrected P-value",
+}
+
+
 @router.get("/config", response_model=GoTermFinderConfigResponse)
 def get_config(db: Session = Depends(get_db)):
     """
@@ -70,8 +78,8 @@ def run_analysis(
     """
     Run GO Term Finder enrichment analysis.
 
-    Performs hypergeometric test for GO term enrichment with optional
-    multiple testing correction (Bonferroni or Benjamini-Hochberg FDR).
+    Uses GO-TermFinder (Python port of Perl GO::TermFinder): a hypergeometric
+    test per GO aspect, with Bonferroni (default) or simulation correction.
 
     Args:
         request: Analysis parameters including:
@@ -145,7 +153,7 @@ def download_results(
             "Background %",
             "Fold Enrichment",
             "P-value",
-            "FDR",
+            CORRECTED_P_HEADERS.get(result.result.correction_method, "Corrected P-value"),
             "Genes",
         ])
 

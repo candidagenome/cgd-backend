@@ -1,8 +1,10 @@
 """
 GO Term Finder Service - Gene Ontology enrichment analysis.
 
-Performs hypergeometric test for GO term enrichment with optional
-multiple testing correction (Bonferroni or Benjamini-Hochberg FDR).
+Enrichment is computed by GO-TermFinder (the go-termfinder-python package,
+a port of Perl GO::TermFinder 0.90): a hypergeometric test per GO aspect,
+with Bonferroni or simulation-based correction. The ontology and the gene
+annotations come from the CGD database.
 """
 from __future__ import annotations
 
@@ -13,9 +15,9 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-from scipy.stats import hypergeom
-from sqlalchemy import and_, func, or_
-from sqlalchemy.orm import Session, joinedload
+from go_termfinder import UNANNOTATED_GO_ID, Annotations, Ontology, Term, TermFinder
+from sqlalchemy import and_, exists, func, or_
+from sqlalchemy.orm import Session, aliased, joinedload
 
 from cgd.models.models import (
     Alias,
@@ -29,6 +31,8 @@ from cgd.models.models import (
     Go,
     GoAnnotation,
     GoPath,
+    GoQualifier,
+    GoRef,
     Organism,
     Seq,
 )
@@ -314,8 +318,25 @@ def _build_annotation_filters(
     evidence_codes: Optional[list[str]],
     annotation_types: Optional[list[str]],
 ):
-    """Build SQLAlchemy filter conditions for annotations."""
-    filters = []
+    """
+    Build SQLAlchemy filter conditions for annotations.
+
+    NOT annotations are always excluded. NOT is a qualifier on an annotation's
+    references, and the GAF has one line per reference, so (as when
+    GO-TermFinder reads a GAF) an annotation counts if any of its references
+    is not NOT. Annotations without references (InterProScan IEA) count.
+    """
+    ref = aliased(GoRef)
+    positive_ref = aliased(GoRef)
+    has_ref = exists().where(ref.go_annotation_no == GoAnnotation.go_annotation_no)
+    has_positive_ref = exists().where(and_(
+        positive_ref.go_annotation_no == GoAnnotation.go_annotation_no,
+        ~exists().where(and_(
+            GoQualifier.go_ref_no == positive_ref.go_ref_no,
+            GoQualifier.qualifier == "NOT",
+        )),
+    ))
+    filters = [or_(~has_ref, has_positive_ref)]
 
     if evidence_codes:
         filters.append(GoAnnotation.go_evidence.in_(evidence_codes))
@@ -580,259 +601,140 @@ def _get_valid_background_feature_nos(
     return valid_features
 
 
-def _get_go_annotations_with_ancestors(
-    db: Session,
-    feature_nos: list[int],
-    ontology: GoOntology,
-    evidence_codes: Optional[list[str]] = None,
-    annotation_types: Optional[list[str]] = None,
-) -> tuple[dict[int, set[int]], dict[int, set[int]]]:
-    """
-    Get GO annotations for features, including inherited ancestor terms.
-
-    A gene annotated to a child term is implicitly annotated to all ancestors.
-
-    Returns:
-        Tuple of (full_annotations, direct_annotations) where:
-        - full_annotations: dict mapping feature_no -> set of go_no values (direct + ancestors)
-        - direct_annotations: dict mapping feature_no -> set of go_no values (direct only)
-    """
-    if not feature_nos:
-        return {}, {}
-
-    # Build annotation filters
-    ann_filters = _build_annotation_filters(evidence_codes, annotation_types)
-
-    # Aspect map for ontology filter (database stores single letters)
-    aspect_map = {
-        GoOntology.PROCESS: "P",
-        GoOntology.FUNCTION: "F",
-        GoOntology.COMPONENT: "C",
-    }
-
-    # Query direct annotations in batches (Oracle IN clause limit is 1000)
-    direct_annotation_rows = []
-    for chunk in _chunk_list(feature_nos):
-        query = (
-            db.query(GoAnnotation.feature_no, GoAnnotation.go_no)
-            .join(Go, Go.go_no == GoAnnotation.go_no)
-            .filter(GoAnnotation.feature_no.in_(chunk))
-        )
-
-        # Apply ontology filter
-        if ontology != GoOntology.ALL:
-            query = query.filter(Go.go_aspect == aspect_map.get(ontology, ontology.value))
-
-        # Apply annotation filters
-        for f in ann_filters:
-            query = query.filter(f)
-
-        direct_annotation_rows.extend(query.all())
-
-    # Build feature -> go_no set mapping for direct annotations
-    direct_annotations: dict[int, set[int]] = defaultdict(set)
-    all_go_nos = set()
-
-    for feature_no, go_no in direct_annotation_rows:
-        direct_annotations[feature_no].add(go_no)
-        all_go_nos.add(go_no)
-
-    if not all_go_nos:
-        return dict(direct_annotations), dict(direct_annotations)
-
-    # Query ancestors for all direct annotations (also in batches)
-    ancestor_paths = []
-    for chunk in _chunk_list(list(all_go_nos)):
-        ancestor_query = (
-            db.query(GoPath.child_go_no, GoPath.ancestor_go_no)
-            .filter(GoPath.child_go_no.in_(chunk))
-        )
-
-        # Filter ancestors by ontology if needed
-        if ontology != GoOntology.ALL:
-            ancestor_query = (
-                ancestor_query
-                .join(Go, Go.go_no == GoPath.ancestor_go_no)
-                .filter(Go.go_aspect == aspect_map.get(ontology, ontology.value))
-            )
-
-        ancestor_paths.extend(ancestor_query.all())
-
-    # Build child_go_no -> set of ancestor_go_no mapping
-    child_to_ancestors: dict[int, set[int]] = defaultdict(set)
-    for child_go_no, ancestor_go_no in ancestor_paths:
-        child_to_ancestors[child_go_no].add(ancestor_go_no)
-
-    # Build full annotations (direct + ancestors)
-    full_annotations: dict[int, set[int]] = defaultdict(set)
-    for feature_no, go_nos in direct_annotations.items():
-        full_annotations[feature_no].update(go_nos)
-        for go_no in go_nos:
-            full_annotations[feature_no].update(child_to_ancestors.get(go_no, set()))
-
-    return dict(full_annotations), dict(direct_annotations)
+ASPECTS = ("P", "F", "C")
+ASPECT_ROOT_GOIDS = {"P": 8150, "F": 3674, "C": 5575}
 
 
-# Aspect node go_nos (root terms for each ontology)
-# These get special handling: only direct annotations are counted
-ASPECT_NODE_GO_NOS = {
-    24318,  # biological_process (GO:0008150)
-    32814,  # molecular_function (GO:0003674)
-    39472,  # cellular_component (GO:0005575)
+# GO-TermFinder evaluates terms annotating at least this many query genes.
+MIN_GENES_TESTED = 2
+
+# Fixed seed so simulation correction gives the same answer for the same query.
+SIMULATION_SEED = 0
+
+CORRECTION_ARGS = {
+    MultipleCorrectionMethod.BONFERRONI: "bonferroni",
+    MultipleCorrectionMethod.SIMULATION: "simulation",
+    MultipleCorrectionMethod.NONE: "none",
 }
 
+ONTOLOGY_CACHE_SECONDS = 3600
+# aspect -> (built_at, Ontology, GO ID string -> go_no)
+_ontology_cache: dict[str, tuple[float, Ontology, dict[str, int]]] = {}
 
-def _calculate_enrichment(
-    query_annotations: dict[int, set[int]],
-    background_annotations: dict[int, set[int]],
-    query_direct_annotations: dict[int, set[int]],
-    background_direct_annotations: dict[int, set[int]],
-    query_size: int,
-    background_size: int,
-    p_value_cutoff: float,
-    min_genes_in_term: int,
-) -> list[tuple[int, int, int, int, int, float]]:
+
+def _build_ontology(
+    aspect: str,
+    term_rows: list[tuple[int, int, str]],
+    ancestor_rows: list[tuple[int, int]],
+) -> tuple[Ontology, dict[str, int]]:
     """
-    Calculate enrichment using hypergeometric test.
+    Build a GO-TermFinder Ontology for one aspect.
 
-    P(X >= k) = 1 - P(X <= k-1) = hypergeom.sf(k-1, N, K, n)
+    term_rows are (go_no, goid, go_term) for the aspect; ancestor_rows are
+    (child_go_no, ancestor_go_no) pairs from GO_PATH, all generations. Each
+    term gets its full ancestor set as parents: the result is the same as
+    with direct parents, and it does not depend on every intermediate term
+    being present in the GO table. Terms without the aspect's root among
+    their ancestors (e.g. obsolete terms kept for old annotations) are left
+    out; annotations to them are ignored.
 
-    Where:
-    - N = background set size (total genes in background)
-    - K = genes in background annotated to term
-    - n = query set size (ALL query genes, including those without GO annotations)
-    - k = genes in query annotated to term
-
-    For aspect nodes (biological_process, molecular_function, cellular_component),
-    only direct annotations are counted to prevent generic terms from dominating.
-    This matches the Perl goTermFinder behavior.
-
-    Returns list of (go_no, k, n, K, N, p_value) tuples for significant terms.
+    Returns the Ontology and a GO ID ("GO:0008150") -> go_no map.
     """
-    # Calculate N and n
-    # N = total background genes
-    # n = ALL query genes (including those without GO annotations) - matches Perl behavior
-    N = background_size
-    n = query_size
+    goid_of = {go_no: _format_goid(goid) for go_no, goid, _ in term_rows}
+    name_of = {go_no: name for go_no, _, name in term_rows}
+    root = next((go_no for go_no, goid, _ in term_rows if goid == ASPECT_ROOT_GOIDS[aspect]), None)
+    if root is None:
+        raise ValueError(f"GO root for aspect {aspect} is missing")
 
-    if N == 0 or n == 0:
-        return []
+    ancestors: dict[int, set[int]] = defaultdict(set)
+    for child, ancestor in ancestor_rows:
+        if child in goid_of and ancestor in goid_of and child != ancestor:
+            ancestors[child].add(ancestor)
+    kept = {root} | {go_no for go_no in goid_of if root in ancestors[go_no]}
 
-    # Count genes per GO term in query and background (full annotations)
-    query_term_counts: dict[int, set[int]] = defaultdict(set)  # go_no -> set of feature_nos
-    background_term_counts: dict[int, set[int]] = defaultdict(set)
-
-    for feature_no, go_nos in query_annotations.items():
-        for go_no in go_nos:
-            query_term_counts[go_no].add(feature_no)
-
-    for feature_no, go_nos in background_annotations.items():
-        for go_no in go_nos:
-            background_term_counts[go_no].add(feature_no)
-
-    # Count genes per GO term using DIRECT annotations only (for aspect nodes)
-    query_direct_term_counts: dict[int, set[int]] = defaultdict(set)
-    background_direct_term_counts: dict[int, set[int]] = defaultdict(set)
-
-    for feature_no, go_nos in query_direct_annotations.items():
-        for go_no in go_nos:
-            query_direct_term_counts[go_no].add(feature_no)
-
-    for feature_no, go_nos in background_direct_annotations.items():
-        for go_no in go_nos:
-            background_direct_term_counts[go_no].add(feature_no)
-
-    # Calculate p-values for each term
-    results = []
-    for go_no, query_features in query_term_counts.items():
-        # For aspect nodes, use direct annotation counts only
-        # This prevents generic terms like "biological_process" from dominating
-        if go_no in ASPECT_NODE_GO_NOS:
-            k = len(query_direct_term_counts.get(go_no, set()))
-            K = len(background_direct_term_counts.get(go_no, set()))
-        else:
-            k = len(query_features)  # Genes in query with this term
-            K = len(background_term_counts.get(go_no, set()))  # Genes in background with this term
-
-        if k < min_genes_in_term:
-            continue
-
-        if K == 0:
-            continue
-
-        # Hypergeometric test: P(X >= k)
-        # hypergeom.sf(k-1, N, K, n) gives P(X >= k)
-        p_value = hypergeom.sf(k - 1, N, K, n)
-
-        if p_value <= p_value_cutoff:
-            results.append((go_no, k, n, K, N, p_value))
-
-    return results
+    terms = {
+        goid_of[go_no]: Term(
+            goid_of[go_no],
+            name_of[go_no],
+            tuple(sorted(goid_of[a] for a in ancestors[go_no] if a in kept)) if go_no != root else (),
+        )
+        for go_no in kept
+    }
+    ontology = Ontology(aspect, terms, {})
+    return ontology, {goid_of[go_no]: go_no for go_no in kept}
 
 
-def _apply_multiple_testing_correction(
-    results: list[tuple[int, int, int, int, int, float]],
-    method: MultipleCorrectionMethod,
-    p_value_cutoff: float,
-) -> list[tuple[int, int, int, int, int, float, Optional[float]]]:
+def _get_ontology(db: Session, aspect: str) -> tuple[Ontology, dict[str, int]]:
+    """The aspect's Ontology from the GO and GO_PATH tables, cached for an hour."""
+    cached = _ontology_cache.get(aspect)
+    if cached and time.time() - cached[0] < ONTOLOGY_CACHE_SECONDS:
+        return cached[1], cached[2]
+    term_rows = (
+        db.query(Go.go_no, Go.goid, Go.go_term)
+        .filter(Go.go_aspect == aspect)
+        .all()
+    )
+    ancestor_rows = (
+        db.query(GoPath.child_go_no, GoPath.ancestor_go_no)
+        .join(Go, Go.go_no == GoPath.child_go_no)
+        .filter(Go.go_aspect == aspect)
+        .distinct()
+        .all()
+    )
+    ontology, go_nos = _build_ontology(aspect, term_rows, ancestor_rows)
+    _ontology_cache[aspect] = (time.time(), ontology, go_nos)
+    return ontology, go_nos
+
+
+def _get_direct_annotations(
+    db: Session,
+    feature_nos: list[int],
+    aspects: tuple[str, ...],
+    evidence_codes: Optional[list[str]] = None,
+    annotation_types: Optional[list[str]] = None,
+) -> dict[str, dict[int, set[str]]]:
     """
-    Apply multiple testing correction and the p-value cutoff.
-
-    `results` must hold every term that was tested (not only nominally
-    significant ones): the number of tests is len(results).
-
-    Returns list of (go_no, k, n, K, N, p_value, fdr) tuples.
+    Direct GO annotations of features: aspect -> feature_no -> GO IDs
+    ("GO:0006412"). GO-TermFinder adds the ancestors itself.
     """
-    if not results:
-        return []
+    ann_filters = _build_annotation_filters(evidence_codes, annotation_types)
+    direct: dict[str, dict[int, set[str]]] = {aspect: defaultdict(set) for aspect in aspects}
+    for chunk in _chunk_list(feature_nos):
+        query = (
+            db.query(GoAnnotation.feature_no, Go.goid, Go.go_aspect)
+            .join(Go, Go.go_no == GoAnnotation.go_no)
+            .filter(GoAnnotation.feature_no.in_(chunk))
+            .filter(Go.go_aspect.in_(aspects))
+        )
+        for f in ann_filters:
+            query = query.filter(f)
+        for feature_no, goid, aspect in query.all():
+            direct[aspect][feature_no].add(_format_goid(goid))
+    return direct
 
-    if method == MultipleCorrectionMethod.NONE:
-        return [
-            (go_no, k, n, K, N, p_val, None)
-            for go_no, k, n, K, N, p_val in results
-            if p_val <= p_value_cutoff
-        ]
 
-    n_tests = len(results)
+def _enrich_aspect(
+    ontology: Ontology,
+    direct: dict[int, set[str]],
+    query_feature_nos: list[int],
+    background_feature_nos: list[int],
+    correction: str,
+):
+    """
+    Run GO-TermFinder for one aspect.
 
-    if method == MultipleCorrectionMethod.BONFERRONI:
-        # Bonferroni: multiply p-values by number of tests
-        corrected = []
-        for go_no, k, n, K, N, p_val in results:
-            corrected_p = min(p_val * n_tests, 1.0)
-            if corrected_p <= p_value_cutoff:
-                corrected.append((go_no, k, n, K, N, p_val, corrected_p))
-        return corrected
-
-    elif method == MultipleCorrectionMethod.BENJAMINI_HOCHBERG:
-        # Benjamini-Hochberg FDR
-        # 1. Sort by p-value
-        sorted_results = sorted(results, key=lambda x: x[5])
-
-        # 2. Calculate FDR for each rank
-        fdr_values = []
-        for i, (go_no, k, n, K, N, p_val) in enumerate(sorted_results):
-            rank = i + 1
-            fdr = (p_val * n_tests) / rank
-            fdr_values.append((go_no, k, n, K, N, p_val, fdr))
-
-        # 3. Enforce monotonicity (FDR can only decrease as rank increases)
-        for i in range(len(fdr_values) - 2, -1, -1):
-            go_no, k, n, K, N, p_val, fdr = fdr_values[i]
-            next_fdr = fdr_values[i + 1][6]
-            if fdr > next_fdr:
-                fdr_values[i] = (go_no, k, n, K, N, p_val, next_fdr)
-
-        # 4. Cap FDR at 1.0 and filter by cutoff
-        corrected = []
-        for go_no, k, n, K, N, p_val, fdr in fdr_values:
-            fdr = min(fdr, 1.0)
-            if fdr <= p_value_cutoff:
-                corrected.append((go_no, k, n, K, N, p_val, fdr))
-
-        return corrected
-
-    return [(go_no, k, n, K, N, p_val, None) for go_no, k, n, K, N, p_val in results]
+    The background (population) is every background feature, annotated or
+    not; query features must be in it. Returns (results, query size,
+    background size); results include the unannotated pseudo-term.
+    """
+    annotations = Annotations.from_mapping(
+        {str(f): {ontology.aspect: goids} for f, goids in direct.items()}
+    )
+    finder = TermFinder(ontology, annotations, population=[str(f) for f in background_feature_nos])
+    results = finder.find_terms(
+        [str(f) for f in query_feature_nos], correction=correction, seed=SIMULATION_SEED
+    )
+    return results, finder.query_size, finder.total_num_genes
 
 
 def run_go_term_finder(
@@ -929,30 +831,52 @@ def run_go_term_finder(
             warnings=warnings,
         )
 
-    # Step 3: Get GO annotations with ancestors
-    step_start = time.time()
-    query_annotations, query_direct_annotations = _get_go_annotations_with_ancestors(
-        db,
-        query_feature_nos,
-        request.ontology,
-        request.evidence_codes,
-        request.annotation_types,
-    )
-    logger.info(f"Step 3a (query GO annotations): {time.time() - step_start:.2f}s")
+    # Step 3: Run GO-TermFinder for each requested aspect
+    aspects = ASPECTS if request.ontology == GoOntology.ALL else (request.ontology.value,)
+    correction = CORRECTION_ARGS.get(request.correction_method)
+    if correction is None:
+        # "bh" (Benjamini-Hochberg) was CGD's own default before GO-TermFinder
+        correction = "bonferroni"
+        warnings.append("Benjamini-Hochberg correction is no longer offered; Bonferroni correction was used")
+    min_genes = max(MIN_GENES_TESTED, request.min_genes_in_term)
 
     step_start = time.time()
-    background_annotations, background_direct_annotations = _get_go_annotations_with_ancestors(
-        db,
-        background_feature_nos,
-        request.ontology,
-        request.evidence_codes,
-        request.annotation_types,
+    direct = _get_direct_annotations(
+        db, background_feature_nos, aspects, request.evidence_codes, request.annotation_types
     )
-    logger.info(f"Step 3b (background GO annotations): {time.time() - step_start:.2f}s")
+    logger.info(f"Step 3a (background GO annotations): {time.time() - step_start:.2f}s")
 
-    # Filter to genes with GO annotations
-    query_genes_with_go = [f for f in query_feature_nos if f in query_annotations]
+    step_start = time.time()
+    query_genes_with_go_set: set[int] = set()
+    # (aspect, go_no, k, n, K, N, p_value, corrected p_value, query feature_nos)
+    significant = []
+    for aspect in aspects:
+        ontology, go_nos_by_goid = _get_ontology(db, aspect)
+        aspect_direct = {
+            f: {g for g in goids if ontology.term(g) is not None}
+            for f, goids in direct[aspect].items()
+        }
+        aspect_direct = {f: goids for f, goids in aspect_direct.items() if goids}
+        query_genes_with_go_set.update(f for f in query_feature_nos if f in aspect_direct)
 
+        results, n, N = _enrich_aspect(
+            ontology, aspect_direct, query_feature_nos, background_feature_nos, correction
+        )
+        for r in results:
+            # The unannotated pseudo-term counts as a test (as in Perl) but is not shown
+            if r.go_id == UNANNOTATED_GO_ID or r.query_count < min_genes:
+                continue
+            value = r.corrected_p_value if r.corrected_p_value is not None else r.p_value
+            if value > request.p_value_cutoff:
+                continue
+            go_no = go_nos_by_goid.get(ontology.term(r.go_id).go_id)
+            significant.append((
+                aspect, go_no, r.query_count, n, r.background_count, N,
+                r.p_value, r.corrected_p_value, [int(f) for f in r.annotated_genes],
+            ))
+    logger.info(f"Step 3b (GO-TermFinder): {time.time() - step_start:.2f}s - {len(significant)} terms")
+
+    query_genes_with_go = [f for f in query_feature_nos if f in query_genes_with_go_set]
     if not query_genes_with_go:
         return GoTermFinderResponse(
             success=False,
@@ -960,36 +884,11 @@ def run_go_term_finder(
             warnings=warnings,
         )
 
-    # Step 4: Calculate enrichment
-    step_start = time.time()
-    enrichment_results = _calculate_enrichment(
-        {f: query_annotations[f] for f in query_genes_with_go},
-        background_annotations,
-        {f: query_direct_annotations.get(f, set()) for f in query_genes_with_go},
-        background_direct_annotations,
-        len(query_feature_nos),  # ALL query genes (including those without GO annotations) - matches Perl
-        len(background_feature_nos),  # Total background size
-        # Keep every tested term: the cutoff is applied after multiple-testing
-        # correction, which must count all tests, not only nominally significant ones
-        1.0,
-        request.min_genes_in_term,
-    )
-    logger.info(f"Step 4 (calculate enrichment): {time.time() - step_start:.2f}s - {len(enrichment_results)} terms")
-
-    # Step 5: Apply multiple testing correction
-    step_start = time.time()
-    corrected_results = _apply_multiple_testing_correction(
-        enrichment_results,
-        request.correction_method,
-        request.p_value_cutoff,
-    )
-    logger.info(f"Step 5 (multiple testing correction): {time.time() - step_start:.2f}s - {len(corrected_results)} terms")
-
-    if not corrected_results:
+    if not significant:
         # Build result with no enriched terms
         result = GoTermFinderResult(
             query_genes_submitted=len(request.genes),
-            query_genes_found=len(query_feature_nos) + len(not_found_genes) - len(not_found_genes),
+            query_genes_found=len(query_feature_nos),
             query_genes_with_go=len(query_genes_with_go),
             query_genes_not_found=not_found_genes,
             background_size=len(background_feature_nos),
@@ -998,7 +897,7 @@ def run_go_term_finder(
             evidence_codes_used=request.evidence_codes or [],
             annotation_types_used=request.annotation_types or [],
             p_value_cutoff=request.p_value_cutoff,
-            correction_method=request.correction_method.value,
+            correction_method=correction,
             process_terms=[],
             function_terms=[],
             component_terms=[],
@@ -1010,9 +909,9 @@ def run_go_term_finder(
             warnings=warnings + ["No significantly enriched GO terms found"],
         )
 
-    # Step 6: Build enriched term objects
+    # Step 4: Build enriched term objects
     step_start = time.time()
-    go_nos = [r[0] for r in corrected_results]
+    go_nos = [row[1] for row in significant]
     go_nos_set = set(go_nos)
     go_records = []
     for chunk in _chunk_list(go_nos):
@@ -1025,9 +924,7 @@ def run_go_term_finder(
         feature_records.extend(db.query(Feature).filter(Feature.feature_no.in_(chunk)).all())
     feature_no_to_feature = {f.feature_no: f for f in feature_records}
 
-    # Build gene-to-evidence mapping for enriched terms
-    # Query all GO annotations for query genes, then filter to enriched terms in Python
-    # This is faster than O(features × go_terms) queries
+    # Evidence codes of each query gene's direct annotations to the enriched terms
     ann_filters = _build_annotation_filters(request.evidence_codes, request.annotation_types)
     gene_evidence_results = []
     for feature_chunk in _chunk_list(query_genes_with_go):
@@ -1041,45 +938,37 @@ def run_go_term_finder(
         )
         for f in ann_filters:
             query = query.filter(f)
-        # Filter to enriched terms in Python (faster than nested DB queries)
         for row in query.all():
             if row.go_no in go_nos_set:
                 gene_evidence_results.append(row)
-    logger.info(f"Step 6a (fetch GO/feature info): {time.time() - step_start:.2f}s")
+    logger.info(f"Step 4a (fetch GO/feature info): {time.time() - step_start:.2f}s")
 
-    # Build mapping: go_no -> feature_no -> evidence_codes
     go_to_gene_evidence: dict[int, dict[int, set[str]]] = defaultdict(lambda: defaultdict(set))
     for feature_no, go_no, evidence in gene_evidence_results:
         go_to_gene_evidence[go_no][feature_no].add(evidence)
 
-    # Build EnrichedGoTerm objects
     process_terms = []
     function_terms = []
     component_terms = []
 
-    for go_no, k, n, K, N, p_val, fdr in corrected_results:
+    for aspect_code, go_no, k, n, K, N, p_val, corrected_p, hit_feature_nos in significant:
         go = go_no_to_go.get(go_no)
         if not go:
             continue
 
-        aspect_code = go.go_aspect[0].upper() if go.go_aspect else "P"
         aspect_name = ASPECT_NAMES.get(aspect_code, go.go_aspect)
 
-        # Build gene hits
         gene_hits = []
-        for feature_no, go_nos in query_annotations.items():
-            if go_no in go_nos:
-                feature = feature_no_to_feature.get(feature_no)
-                if feature:
-                    evidence_codes = list(go_to_gene_evidence.get(go_no, {}).get(feature_no, []))
-                    gene_hits.append(GeneHit(
-                        feature_no=feature_no,
-                        systematic_name=feature.feature_name,
-                        gene_name=feature.gene_name,
-                        evidence_codes=evidence_codes,
-                    ))
+        for feature_no in sorted(hit_feature_nos):
+            feature = feature_no_to_feature.get(feature_no)
+            if feature:
+                gene_hits.append(GeneHit(
+                    feature_no=feature_no,
+                    systematic_name=feature.feature_name,
+                    gene_name=feature.gene_name,
+                    evidence_codes=sorted(go_to_gene_evidence.get(go_no, {}).get(feature_no, [])),
+                ))
 
-        # Calculate frequencies
         query_frequency = (k / n) * 100 if n > 0 else 0.0
         background_frequency = (K / N) * 100 if N > 0 else 0.0
         fold_enrichment = (k / n) / (K / N) if K > 0 and N > 0 and n > 0 else 0.0
@@ -1098,7 +987,8 @@ def run_go_term_finder(
             background_frequency=round(background_frequency, 4),
             fold_enrichment=round(fold_enrichment, 2),
             p_value=p_val,
-            fdr=fdr,
+            # Corrected p-value (Bonferroni or simulation); None without correction
+            fdr=corrected_p,
             genes=gene_hits,
         )
 
@@ -1125,7 +1015,7 @@ def run_go_term_finder(
         evidence_codes_used=request.evidence_codes or [],
         annotation_types_used=request.annotation_types or [],
         p_value_cutoff=request.p_value_cutoff,
-        correction_method=request.correction_method.value,
+        correction_method=correction,
         process_terms=process_terms,
         function_terms=function_terms,
         component_terms=component_terms,
