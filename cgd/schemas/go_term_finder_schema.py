@@ -197,6 +197,7 @@ class GoEnrichmentGraphNode(BaseModel):
     query_count: int
     is_enriched: bool  # Whether this term is in the enriched results
     genes: list[dict] = []  # List of genes annotated to this term
+    graph_genes: list[dict] = []  # Genes drawn with this term: those in no deeper enriched term
 
 
 class GoEnrichmentGraphEdge(BaseModel):
@@ -210,3 +211,5 @@ class GoEnrichmentGraphResponse(BaseModel):
     """GO enrichment hierarchy graph for visualization."""
     nodes: list[GoEnrichmentGraphNode] = []
     edges: list[GoEnrichmentGraphEdge] = []
+    total_enriched: int = 0  # Enriched terms (2+ genes) that passed the cutoff
+    shown_enriched: int = 0  # Enriched terms drawn

@@ -21,7 +21,9 @@ from scipy.stats import hypergeom
 
 from go_termfinder import UNANNOTATED_GO_ID
 
-from cgd.api.services.go_term_finder_service import _build_ontology, _enrich_aspect
+from cgd.api.services import go_term_finder_service
+from cgd.api.services.go_term_finder_service import _build_ontology, _enrich_aspect, build_enrichment_graph
+from cgd.schemas.go_term_finder_schema import EnrichedGoTerm, GeneHit
 
 GOIDS = {
     "root": 8150, "nitrogen": 6807, "amino_acid": 6520, "sulfur_aa": 96,
@@ -162,3 +164,73 @@ class TestCorrection:
         for go_id, r in first.items():
             assert 0.0 < r.corrected_p_value <= 1.0
             assert r.corrected_p_value == second[go_id].corrected_p_value
+
+
+def enriched_term(name, genes, p_value):
+    return EnrichedGoTerm(
+        go_no=GO_NOS[name], goid=goid(name), go_term=name, go_aspect="P", aspect_name="Biological Process",
+        query_count=len(genes), query_total=10, background_count=20, background_total=100,
+        query_frequency=0.0, background_frequency=0.0, fold_enrichment=1.0, p_value=p_value,
+        genes=[GeneHit(feature_no=f, systematic_name=f"orf{f}", gene_name=f"GEN{f}") for f in genes],
+    )
+
+
+ENRICHED = [
+    enriched_term("methionine", range(1, 9), 1e-10),
+    enriched_term("sulfur_aa", range(1, 9), 1e-9),
+    enriched_term("amino_acid", range(1, 9), 1e-7),
+    enriched_term("nitrogen", range(1, 9), 1e-5),
+    enriched_term("metabolic", [9, 10], 1e-3),
+    enriched_term("cellular", [9, 10], 1e-2),
+]
+
+
+@pytest.fixture
+def graph_for(monkeypatch):
+    """build_enrichment_graph against a synthetic ontology, without a database."""
+    def build(terms=ENRICHED, term_rows=TERM_ROWS, **kwargs):
+        cache = _build_ontology("P", term_rows, PARENT_ROWS)
+        monkeypatch.setattr(go_term_finder_service, "_get_ontology", lambda db, aspect: cache)
+        monkeypatch.setattr(go_term_finder_service, "_relationship_types", lambda db, go_nos: {})
+        graph = build_enrichment_graph(None, terms, **kwargs)
+        return graph, {n.goid: n for n in graph.nodes}, {(e.source, e.target) for e in graph.edges}
+    return build
+
+
+class TestEnrichmentGraph:
+    def test_draws_every_enriched_term_with_its_ancestors(self, graph_for):
+        graph, nodes, edges = graph_for()
+        assert (graph.total_enriched, graph.shown_enriched) == (6, 6)
+        assert set(nodes) == {goid(name) for name in GOIDS}
+        assert not nodes[goid("root")].is_enriched
+        assert edges == {
+            (goid("root"), goid("nitrogen")), (goid("nitrogen"), goid("amino_acid")),
+            (goid("amino_acid"), goid("sulfur_aa")), (goid("sulfur_aa"), goid("methionine")),
+            (goid("root"), goid("cellular")), (goid("cellular"), goid("metabolic")),
+        }
+
+    def test_genes_drawn_with_their_deepest_enriched_terms(self, graph_for):
+        _, nodes, _ = graph_for()
+        assert [g["gene_name"] for g in nodes[goid("methionine")].graph_genes] == [f"GEN{f}" for f in range(1, 9)]
+        assert nodes[goid("amino_acid")].graph_genes == []
+        assert len(nodes[goid("amino_acid")].genes) == 8
+        assert [g["gene_name"] for g in nodes[goid("metabolic")].graph_genes] == ["GEN9", "GEN10"]
+        assert nodes[goid("cellular")].graph_genes == []
+
+    def test_term_missing_from_go_table_does_not_break_the_tree(self, graph_for):
+        # Without sulfur amino acid metabolism in GO, methionine hangs from amino acid metabolism
+        rows = [row for row in TERM_ROWS if row[1] != GOIDS["sulfur_aa"]]
+        terms = [t for t in ENRICHED if t.goid != goid("sulfur_aa")]
+        _, nodes, edges = graph_for(terms=terms, term_rows=rows)
+        assert goid("sulfur_aa") not in nodes
+        assert (goid("amino_acid"), goid("methionine")) in edges
+
+    def test_max_terms_keeps_the_most_significant(self, graph_for):
+        graph, nodes, _ = graph_for(max_terms=2)
+        assert (graph.total_enriched, graph.shown_enriched) == (6, 2)
+        assert nodes[goid("methionine")].is_enriched and nodes[goid("sulfur_aa")].is_enriched
+        assert not nodes[goid("amino_acid")].is_enriched
+
+    def test_single_gene_terms_are_not_drawn(self, graph_for):
+        graph, nodes, _ = graph_for(terms=[enriched_term("metabolic", [9], 1e-3)])
+        assert (graph.total_enriched, graph.nodes, graph.edges) == (0, [], [])

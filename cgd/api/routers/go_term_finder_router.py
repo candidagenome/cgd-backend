@@ -7,6 +7,7 @@ import csv
 import io
 import logging
 import traceback
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -212,7 +213,9 @@ def download_results(
 @router.post("/graph", response_model=GoEnrichmentGraphResponse)
 def get_enrichment_graph(
     request: GoTermFinderRequest,
-    max_terms: int = Query(5, ge=3, le=50, description="Maximum enriched terms to show in graph"),
+    max_terms: Optional[int] = Query(
+        None, ge=1, description="Draw only this many of the most significant terms (default: all)"
+    ),
     db: Session = Depends(get_db),
 ):
     """
@@ -220,7 +223,7 @@ def get_enrichment_graph(
 
     Args:
         request: Same analysis parameters as /analyze endpoint
-        max_terms: Maximum number of enriched terms to include (default 10)
+        max_terms: Draw only this many of the most significant terms (default: all)
 
     Returns:
         GoEnrichmentGraphResponse with nodes and edges for Cytoscape.js

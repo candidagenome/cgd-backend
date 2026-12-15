@@ -1032,183 +1032,134 @@ def run_go_term_finder(
     )
 
 
-def build_enrichment_graph(
-    db: Session,
-    enriched_terms: list[EnrichedGoTerm],
-    max_terms: int = 5,
-) -> GoEnrichmentGraphResponse:
+def _graph_parents(ontology: Ontology, go_id: str, included: set[str]) -> set[str]:
     """
-    Build GO hierarchy graph for enriched terms visualization.
-
-    Builds a tree structure from the root term down to the enriched terms,
-    including intermediate ancestor terms that connect them.
-
-    Args:
-        db: Database session
-        enriched_terms: List of enriched GO terms
-        max_terms: Maximum number of enriched terms to include (default 10)
-
-    Returns:
-        GoEnrichmentGraphResponse with nodes and edges
+    The closest ancestors of a term among the graph's terms: its included
+    ancestors minus those that are ancestors of another included ancestor.
+    Built from the full ancestor sets, so a term missing from the GO table
+    does not cut a branch off the graph.
     """
-    if not enriched_terms:
-        return GoEnrichmentGraphResponse(nodes=[], edges=[])
+    shown = ontology.ancestors(go_id) & included
+    hidden = set()
+    for ancestor in shown:
+        hidden |= ontology.ancestors(ancestor)
+    return shown - hidden
 
-    # Filter to terms with >1 gene, sort by p-value, and take top max_terms
-    terms_with_genes = [t for t in enriched_terms if t.query_count > 1]
-    terms_sorted = sorted(terms_with_genes, key=lambda t: (t.p_value, -t.query_count))
-    terms_to_use = terms_sorted[:max_terms]
-    if not terms_to_use:
-        return GoEnrichmentGraphResponse(nodes=[], edges=[])
 
-    enriched_go_nos = {t.go_no for t in terms_to_use}
-    enriched_by_go_no = {t.go_no: t for t in terms_to_use}
-
-    # Get the aspect for these terms (should all be the same since we filter by ontology)
-    aspect = terms_to_use[0].go_aspect if terms_to_use else "P"
-
-    # Find the root term for this aspect
-    root_terms = {
-        "P": "biological_process",
-        "F": "molecular_function",
-        "C": "cellular_component",
-    }
-    root_term_name = root_terms.get(aspect, "biological_process")
-
-    # Get the root GO term
-    root_go = (
-        db.query(Go)
-        .filter(Go.go_term == root_term_name)
-        .first()
-    )
-
-    # Find all paths from enriched terms to root, keeping intermediate nodes
-    # Get all ancestors of enriched terms with generation info
-    all_ancestor_paths = []
-    for chunk in _chunk_list(list(enriched_go_nos)):
-        paths = (
-            db.query(GoPath)
+def _relationship_types(db: Session, go_nos: list[int]) -> dict[tuple[int, int], str]:
+    """(child go_no, parent go_no) -> "is_a"/"part_of" for direct GO_PATH edges among go_nos."""
+    wanted = set(go_nos)
+    types = {}
+    for chunk in _chunk_list(go_nos):
+        rows = (
+            db.query(GoPath.child_go_no, GoPath.ancestor_go_no, GoPath.relationship_type)
             .filter(GoPath.child_go_no.in_(chunk))
-            .all()
-        )
-        all_ancestor_paths.extend(paths)
-
-    # Build set of all ancestor go_nos we need
-    ancestor_go_nos = set()
-    for path in all_ancestor_paths:
-        ancestor_go_nos.add(path.ancestor_go_no)
-
-    # Add root if found
-    if root_go:
-        ancestor_go_nos.add(root_go.go_no)
-
-    # Query all ancestor GO terms
-    all_go_nos = enriched_go_nos | ancestor_go_nos
-    go_records = []
-    for chunk in _chunk_list(list(all_go_nos)):
-        records = db.query(Go).filter(Go.go_no.in_(chunk)).all()
-        go_records.extend(records)
-
-    go_by_no = {go.go_no: go for go in go_records}
-
-    # Find direct (generation=1) relationships between all nodes
-    direct_paths = []
-    for chunk in _chunk_list(list(all_go_nos)):
-        paths = (
-            db.query(GoPath)
-            .filter(GoPath.child_go_no.in_(chunk))
-            .filter(GoPath.ancestor_go_no.in_(all_go_nos))
             .filter(GoPath.generation == 1)
             .all()
         )
-        direct_paths.extend(paths)
+        for child, parent, rel_type in rows:
+            if parent in wanted and rel_type:
+                types[(child, parent)] = rel_type.replace(" ", "_")
+    return types
 
-    # Build a set of nodes that are on paths between enriched terms
-    # Start with enriched terms and work up to find connecting ancestors
-    nodes_to_include = set(enriched_go_nos)
 
-    # Add root
-    if root_go:
-        nodes_to_include.add(root_go.go_no)
+def _gene_dict(gene: GeneHit) -> dict:
+    return {"gene_name": gene.gene_name, "systematic_name": gene.systematic_name}
 
-    # For each enriched term, find ancestors that connect to other enriched terms or root
-    # Build parent-child map
-    child_to_parents: dict[int, set[int]] = defaultdict(set)
-    for path in direct_paths:
-        child_to_parents[path.child_go_no].add(path.ancestor_go_no)
 
-    # BFS from each enriched term to find common ancestors
-    def find_path_to_root(start_go_no: int) -> set[int]:
-        """Find all ancestors on path to root."""
-        visited = set()
-        queue = [start_go_no]
-        while queue:
-            current = queue.pop(0)
-            if current in visited:
-                continue
-            visited.add(current)
-            for parent in child_to_parents.get(current, []):
-                if parent in all_go_nos:
-                    queue.append(parent)
-        return visited
+def _aspect_graph(
+    db: Session,
+    aspect: str,
+    terms: list[EnrichedGoTerm],
+) -> tuple[list[GoEnrichmentGraphNode], list[GoEnrichmentGraphEdge]]:
+    """Nodes and edges for one aspect: the enriched terms and every ancestor up to the root."""
+    ontology, go_nos = _get_ontology(db, aspect)
+    enriched = {t.goid: t for t in terms if ontology.term(t.goid)}
+    included = {ontology.root_id} | set(enriched)
+    for go_id in enriched:
+        included |= ontology.ancestors(go_id)
 
-    # Find paths from all enriched terms to root
-    for go_no in enriched_go_nos:
-        path_nodes = find_path_to_root(go_no)
-        nodes_to_include.update(path_nodes)
+    parents = {go_id: _graph_parents(ontology, go_id, included) for go_id in included}
+    rel_types = _relationship_types(db, [go_nos[go_id] for go_id in included])
 
-    # Limit nodes if too many (keep enriched terms, root, and closest ancestors)
-    if len(nodes_to_include) > max_terms * 5:
-        # Keep enriched terms and root, then add closest ancestors
-        essential = enriched_go_nos.copy()
-        if root_go:
-            essential.add(root_go.go_no)
-        nodes_to_include = essential
+    # Each gene goes with the deepest enriched terms it belongs to, not with
+    # every enriched ancestor of those terms as well
+    deeper: dict[str, set[str]] = defaultdict(set)
+    for go_id in enriched:
+        for ancestor in ontology.ancestors(go_id) & set(enriched):
+            deeper[ancestor].add(go_id)
 
-    # Build nodes
     nodes = []
-    for go_no in nodes_to_include:
-        go = go_by_no.get(go_no)
-        if not go:
-            continue
-
-        enriched_term = enriched_by_go_no.get(go_no)
-        is_enriched = enriched_term is not None
-
-        # Get genes for enriched terms
-        genes = []
-        if enriched_term and enriched_term.genes:
-            genes = [
-                {"gene_name": g.gene_name, "systematic_name": g.systematic_name}
-                for g in enriched_term.genes
-            ]
-
+    for go_id in sorted(included):
+        term = enriched.get(go_id)
+        graph_genes = []
+        if term:
+            below = {g.feature_no for d in deeper[go_id] for g in enriched[d].genes}
+            graph_genes = [_gene_dict(g) for g in term.genes if g.feature_no not in below]
         nodes.append(GoEnrichmentGraphNode(
-            goid=_format_goid(go.goid),
-            go_term=go.go_term,
+            goid=go_id,
+            go_term=term.go_term if term else ontology.term(go_id).name,
             go_aspect=aspect,
-            p_value=enriched_term.p_value if enriched_term else 1.0,
-            fdr=enriched_term.fdr if enriched_term else None,
-            query_count=enriched_term.query_count if enriched_term else 0,
-            is_enriched=is_enriched,
-            genes=genes,
+            p_value=term.p_value if term else 1.0,
+            fdr=term.fdr if term else None,
+            query_count=term.query_count if term else 0,
+            is_enriched=term is not None,
+            genes=[_gene_dict(g) for g in term.genes] if term else [],
+            graph_genes=graph_genes,
         ))
 
-    # Build edges (only between nodes we're including)
-    edges = []
-    node_go_nos = nodes_to_include
-    for path in direct_paths:
-        if path.ancestor_go_no in node_go_nos and path.child_go_no in node_go_nos:
-            ancestor_go = go_by_no.get(path.ancestor_go_no)
-            child_go = go_by_no.get(path.child_go_no)
-            if ancestor_go and child_go:
-                rel_type = "is_a"
-                if path.relationship_type:
-                    rel_type = path.relationship_type.replace(" ", "_")
-                edges.append(GoEnrichmentGraphEdge(
-                    source=_format_goid(ancestor_go.goid),
-                    target=_format_goid(child_go.goid),
-                    relationship_type=rel_type,
-                ))
+    edges = [
+        GoEnrichmentGraphEdge(
+            source=parent,
+            target=go_id,
+            relationship_type=rel_types.get((go_nos[go_id], go_nos[parent]), "is_a"),
+        )
+        for go_id in sorted(included)
+        for parent in sorted(parents[go_id])
+    ]
+    return nodes, edges
 
-    return GoEnrichmentGraphResponse(nodes=nodes, edges=edges)
+
+def build_enrichment_graph(
+    db: Session,
+    enriched_terms: list[EnrichedGoTerm],
+    max_terms: Optional[int] = None,
+) -> GoEnrichmentGraphResponse:
+    """
+    Build the GO hierarchy graph of the enriched terms, as GO::View draws it.
+
+    Every enriched term with two or more query genes is drawn with all its
+    ancestors up to the aspect root; each aspect is a separate tree. Each
+    term is linked to its closest ancestors in the graph.
+
+    Args:
+        db: Database session
+        enriched_terms: Enriched GO terms that passed the cutoff
+        max_terms: Draw only this many of the most significant terms (default: all)
+
+    Returns:
+        GoEnrichmentGraphResponse with nodes, edges, and how many enriched terms are drawn
+    """
+    terms = sorted(
+        (t for t in enriched_terms if t.query_count > 1),
+        key=lambda t: (t.p_value, -t.query_count),
+    )
+    total = len(terms)
+    if max_terms:
+        terms = terms[:max_terms]
+
+    nodes: list[GoEnrichmentGraphNode] = []
+    edges: list[GoEnrichmentGraphEdge] = []
+    for aspect in ASPECTS:
+        aspect_terms = [t for t in terms if t.go_aspect == aspect]
+        if aspect_terms:
+            aspect_nodes, aspect_edges = _aspect_graph(db, aspect, aspect_terms)
+            nodes.extend(aspect_nodes)
+            edges.extend(aspect_edges)
+
+    return GoEnrichmentGraphResponse(
+        nodes=nodes,
+        edges=edges,
+        total_enriched=total,
+        shown_enriched=sum(1 for n in nodes if n.is_enriched),
+    )
