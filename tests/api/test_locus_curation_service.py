@@ -36,8 +36,10 @@ class MockFeature:
         created_by: str = None,
         feat_alias: list = None,
         feat_url: list = None,
+        organism_no: int = 3,
     ):
         self.feature_no = feature_no
+        self.organism_no = organism_no
         self.feature_name = feature_name
         self.gene_name = gene_name
         self.name_description = name_description
@@ -379,6 +381,7 @@ class TestUpdateFeature:
         mock_db.query.return_value = MockQuery([sample_features[0]])
 
         service = LocusCurationService(mock_db)
+        service.find_gene_name_conflicts = MagicMock(return_value=[])
         result = service.update_feature(1, "curator1", gene_name="ACT1_NEW")
 
         assert result is True
@@ -424,6 +427,42 @@ class TestUpdateFeature:
         service.update_feature(1, "curator1", gene_name="")
 
         assert sample_features[0].gene_name is None
+
+    def test_rejects_gene_name_of_another_locus(self, mock_db, sample_features):
+        """Should refuse a gene name that another locus already has."""
+        organism = MagicMock(organism_name="Candida albicans SC5314")
+        mock_db.query.side_effect = [MockQuery([sample_features[0]]), MockQuery([organism])]
+        service = LocusCurationService(mock_db)
+        service.find_gene_name_conflicts = MagicMock(return_value=[sample_features[1]])
+
+        with pytest.raises(LocusCurationError) as exc_info:
+            service.update_feature(1, "curator1", gene_name=" efg1 ")
+
+        assert "already the primary name of orf19.2 in Candida albicans SC5314" in str(exc_info.value)
+        service.find_gene_name_conflicts.assert_called_once_with(" efg1 ", 3, 1)
+        assert sample_features[0].gene_name == "ACT1"
+        mock_db.commit.assert_not_called()
+
+    def test_unchanged_gene_name_is_not_checked(self, mock_db, sample_features):
+        """Saving other fields keeps working for loci that already share a name."""
+        mock_db.query.return_value = MockQuery([sample_features[0]])
+        service = LocusCurationService(mock_db)
+        service.find_gene_name_conflicts = MagicMock(return_value=[sample_features[1]])
+
+        service.update_feature(1, "curator1", gene_name="act1", headline="New headline")
+
+        service.find_gene_name_conflicts.assert_not_called()
+        assert sample_features[0].headline == "New headline"
+
+    def test_gene_name_is_trimmed(self, mock_db, sample_features):
+        """Should store the gene name without surrounding spaces."""
+        mock_db.query.return_value = MockQuery([sample_features[0]])
+        service = LocusCurationService(mock_db)
+        service.find_gene_name_conflicts = MagicMock(return_value=[])
+
+        service.update_feature(1, "curator1", gene_name=" ACT2 ")
+
+        assert sample_features[0].gene_name == "ACT2"
 
 
 class TestAddAlias:
