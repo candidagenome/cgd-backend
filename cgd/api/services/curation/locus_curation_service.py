@@ -42,6 +42,13 @@ SOURCE = "CGD"
 # Valid feature qualifiers (status values)
 FEATURE_QUALIFIERS = ["Verified", "Uncharacterized"]
 
+# Features that keep a gene name without competing for it: old-assembly copies
+# of current loci (orf19/orf21 ORFs, Assembly 21 mitochondrial CaalfM* genes,
+# allele and off-sequence records) and retired loci
+LEGACY_NAME_PREFIXES = ("ORF19.", "ORF21.", "CAALFM")
+LEGACY_NAME_FEATURE_TYPES = ("allele", "not in systematic sequence")
+RETIRED_QUALIFIERS = ("Deleted", "Deleted from Assembly 20", "Deleted from Assembly 21")
+
 
 class LocusCurationError(Exception):
     """Raised when locus curation validation fails."""
@@ -116,6 +123,38 @@ class LocusCurationService:
             .filter(Feature.feature_no == feature_no)
             .first()
         )
+
+    def find_gene_name_conflicts(
+        self,
+        gene_name: str,
+        organism_no: int,
+        feature_no: int,
+    ) -> List[Feature]:
+        """
+        Other current features of the organism whose primary gene name is
+        gene_name (case-insensitive). Old-assembly copies and retired loci
+        are not counted.
+        """
+        retired = (
+            self.db.query(FeatProperty.feature_no)
+            .filter(
+                FeatProperty.property_type == "feature_qualifier",
+                FeatProperty.property_value.in_(RETIRED_QUALIFIERS),
+            )
+        )
+        query = (
+            self.db.query(Feature)
+            .filter(
+                func.upper(Feature.gene_name) == gene_name.strip().upper(),
+                Feature.organism_no == organism_no,
+                Feature.feature_no != feature_no,
+                ~Feature.feature_type.in_(LEGACY_NAME_FEATURE_TYPES),
+                ~Feature.feature_no.in_(retired),
+            )
+        )
+        for prefix in LEGACY_NAME_PREFIXES:
+            query = query.filter(~func.upper(Feature.feature_name).like(f"{prefix}%"))
+        return query.order_by(Feature.feature_name).all()
 
     def get_feature_qualifier(self, feature_no: int) -> Optional[str]:
         """
@@ -553,9 +592,23 @@ class LocusCurationService:
                 f"(got {len(headline)})"
             )
 
+        # A gene name must be unique within the organism: refuse a new name that
+        # another locus already has as its primary name
+        if gene_name and gene_name.strip().upper() != (feature.gene_name or "").upper():
+            conflicts = self.find_gene_name_conflicts(gene_name, feature.organism_no, feature_no)
+            if conflicts:
+                organism = self.db.query(Organism).filter(Organism.organism_no == feature.organism_no).first()
+                raise LocusCurationError(
+                    f"Gene name {gene_name.strip()} is already the primary name of "
+                    f"{', '.join(f.feature_name for f in conflicts)}"
+                    f"{' in ' + organism.organism_name if organism else ''}. "
+                    f"Gene names must be unique within an organism; remove or change the "
+                    f"name on that locus first."
+                )
+
         # Update fields if provided
         if gene_name is not None:
-            feature.gene_name = gene_name or None
+            feature.gene_name = gene_name.strip() or None
         if name_description is not None:
             feature.name_description = name_description or None
         if headline is not None:
