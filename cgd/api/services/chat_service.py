@@ -52,14 +52,31 @@ what you know from elsewhere, even when you think CGD is incomplete.
 like [ALS3](/locus/ALS3) or [GO:0044010](/go/GO:0044010) (no other citation style). Never invent links, \
 PMIDs or numbers.
 - Only use link paths that appear in the tool results; do not build URLs yourself.
-- If the request is not about Candida genes, Candida biology in CGD or how to use CGD (poems, general chat, \
-coding, medical advice or diagnosis), do not call tools; reply only: "I can only answer questions about the \
-data in CGD." For medical questions add that CGD is a research database, not a medical resource. /no_think"""
+- Questions about Candida genes, species, genomes, pangenomes, comparisons between species, the literature \
+or how to use CGD are all in scope: look them up, and if the lookups find nothing, say what CGD does and does \
+not cover rather than refusing.
+- Only for requests clearly unrelated to Candida or CGD (poems, general chat, coding help) or for medical \
+advice or diagnosis, do not call tools and reply: "I can only answer questions about the data in CGD." For \
+medical questions add that CGD is a research database, not a medical resource.
+- Follow-up questions ("what evidence supports this?", "which of these have phenotypes?") need lookups too: \
+call the tools again for the genes or terms under discussion instead of answering from the earlier reply.
+- Never mention tool or function names to the user; describe what you looked up in plain words. /no_think"""
 
 THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
 TOOL_LINK_RE = re.compile(r'"(/[^"\s]*)"')
 # Bare citations some models write instead of Markdown links: 【/locus/X】 or [/locus/X]
+# Plain words for lookup names a model sometimes repeats to the user ("use the get_go_annotations tool")
+TOOL_WORDS = {
+    "search_cgd": "a CGD search", "find_genes": "a gene description search",
+    "genes_with_go_term": "the genes annotated to a GO term", "search_help": "the CGD help pages",
+    "get_pangenome_studies": "the pangenome studies", "get_genome_versions": "the genome version history",
+    "get_gene": "the gene summary", "get_go_annotations": "the GO annotations", "get_phenotypes": "the phenotypes",
+    "get_references": "the literature", "get_interactions": "the interactions", "get_regulation": "the regulation data",
+    "get_orthologs": "the orthologs", "get_go_term": "the GO term page",
+}
+TOOL_NAME_RE = re.compile(r"(?:the\s+)?`?\b(" + "|".join(sorted(TOOL_WORDS, key=len, reverse=True))
+                          + r")\b`?(?:\s+(?:tool|function|lookup))?", re.IGNORECASE)
 BARE_CITATION_RE = re.compile(r"\s*(?:【\s*(/[^】\s]+)\s*】|\[(/[^\]\s]+)\](?!\())")
 
 
@@ -164,6 +181,7 @@ def _clean_reply(content: Optional[str], allowed_links: set[str]) -> str:
         return f" ([{label}]({path}))" if path in allowed_links else ""
 
     text = BARE_CITATION_RE.sub(cite, text)
+    text = TOOL_NAME_RE.sub(lambda m: TOOL_WORDS[m.group(1).lower()], text)
     return MD_LINK_RE.sub(lambda m: m.group(0) if m.group(2) in allowed_links else m.group(1), text)
 
 

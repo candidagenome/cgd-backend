@@ -254,3 +254,41 @@ class TestCaching:
         chat_tools.run_tool(None, "get_go_term", {"goid": "GO:1"})
         chat_tools.run_tool(None, "get_go_term", {"goid": "GO:1"})
         assert len(calls) == 2
+
+
+class TestNewLookups:
+    def test_tool_names_in_replies_become_plain_words(self):
+        reply = chat_service._clean_reply("Use the `get_go_annotations` tool, then get_orthologs.", set())
+        assert reply == "Use the GO annotations, then the orthologs."
+        assert set(chat_service.TOOL_WORDS) == set(chat_tools.TOOLS)
+
+    def test_pangenome_studies_filtered_by_species(self, monkeypatch):
+        studies = {"studies": [
+            {"study_id": "ryan2025", "section": "pangenome", "species": "Candida parapsilosis",
+             "isolate_count": 376, "counts": {"genes": 5914, "core": 5846, "duplicated": None}},
+            {"study_id": "xu2025", "section": "pangenome", "species": "Candida auris", "counts": {}},
+            {"study_id": "bergin2024", "section": "strain_variation", "species": "Candida parapsilosis",
+             "counts": {}},
+        ]}
+        monkeypatch.setattr(chat_tools.pangenome_service, "list_studies", lambda db: studies)
+        out = chat_tools.get_pangenome_studies(None, "C. parapsilosis")["studies"]
+        assert [s["link"] for s in out] == ["/pangenome/ryan2025", "/strain-variation/bergin2024"]
+        assert out[0]["gene_counts"] == {"genes": 5914, "core": 5846}
+
+    def test_genome_versions_keep_sequence_releases(self, monkeypatch):
+        config = {"seq_sources": [{"seq_source": "C_albicans_SC5314"}, {"seq_source": "C_auris_B8441"}]}
+        versions = [{"genome_version": f"s02-m01-r{n:02d}", "date_created": "2026-01-01"} for n in range(12, 0, -1)]
+        versions.append({"genome_version": "s01-m01-r01", "date_created": "2019-08-20", "description": "Initial"})
+        seen = {}
+
+        def history(db, seq_source, page, page_size):
+            seen["source"] = seq_source
+            return {"strain_display_name": "Candida auris B8441", "total_count": len(versions), "versions": versions}
+
+        monkeypatch.setattr(chat_tools.genome_version_service, "get_genome_version_config", lambda db: config)
+        monkeypatch.setattr(chat_tools.genome_version_service, "get_genome_version_history", history)
+        out = chat_tools.get_genome_versions(None, "C. auris", limit=3)
+        assert seen["source"] == "C_auris_B8441"
+        assert [v["version"] for v in out["latest"]] == ["s02-m01-r12", "s02-m01-r11", "s02-m01-r10"]
+        assert [v["version"] for v in out["earlier_sequence_releases"]] == ["s02-m01-r01", "s01-m01-r01"]
+        assert "error" in chat_tools.get_genome_versions(None, "pombe")

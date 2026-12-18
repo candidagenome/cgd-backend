@@ -20,7 +20,9 @@ from typing import Any, Callable, Optional
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
-from cgd.api.services import go_service, locus_service, regulation_service, search_service
+from cgd.api.services import (
+    genome_version_service, go_service, locus_service, pangenome_service, regulation_service, search_service,
+)
 from cgd.core.settings import settings
 from cgd.models.models import Feature, Organism
 
@@ -347,6 +349,53 @@ def get_go_term(db: Session, goid: str) -> dict:
     }
 
 
+def get_pangenome_studies(db: Session, organism: Optional[str] = None) -> dict:
+    """Pangenome and strain-variation studies loaded in CGD, with isolate counts and core/accessory gene numbers."""
+    studies = _as_dict(pangenome_service.list_studies(db)).get("studies") or []
+    if organism:
+        studies = [st for st in studies if _pick_organisms({st.get("species") or "": 1}, organism)]
+    out = []
+    for st in studies:
+        page = "/pangenome" if st.get("section") == "pangenome" else "/strain-variation"
+        counts = {k: v for k, v in (st.get("counts") or {}).items() if v not in (None, 0)}
+        out.append({
+            "title": st.get("title"), "species": st.get("species"), "reference_strain": st.get("reference_strain"),
+            "kind": "pangenome" if st.get("section") == "pangenome" else "strain variation",
+            "isolates": st.get("isolate_count"), "core_definition": st.get("core_definition"),
+            "gene_counts": counts, "citation": st.get("citation"),
+            "link": f"{page}/{st['study_id']}",
+        })
+    return {"studies": out, "pangenome_page": "/pangenome", "strain_variation_page": "/strain-variation"}
+
+
+def get_genome_versions(db: Session, organism: Optional[str] = None, limit: int = 6) -> dict:
+    """Genome version history of one species' reference strain (default C. albicans): the latest releases plus
+    every new sequence release (version ending m01-r01), where assembly changes are recorded."""
+    sources = _as_dict(genome_version_service.get_genome_version_config(db)).get("seq_sources") or []
+    wanted = (organism or "albicans").lower()
+    source = next((src for src in sources
+                   if any(w in src["seq_source"].lower() for w in wanted.replace(".", " ").split() if len(w) > 3)),
+                  None)
+    if source is None:
+        return {"error": f"No genome version history for {organism}.",
+                "available": [src.get("display_name") for src in sources]}
+    d = _as_dict(genome_version_service.get_genome_version_history(db, source["seq_source"], page=1, page_size=100))
+    versions = d.get("versions") or []
+    latest = versions[:max(1, min(limit, 15))]
+    sequence_releases = [v for v in versions[len(latest):] if (v.get("genome_version") or "").endswith("m01-r01")]
+
+    def row(v):
+        return {"version": v.get("genome_version"), "current": v.get("is_current"),
+                "date": str(v.get("date_created") or "")[:10], "description": v.get("description")}
+
+    return {
+        "strain": d.get("strain_display_name"), "total_versions": d.get("total_count"),
+        "latest": [row(v) for v in latest],
+        "earlier_sequence_releases": [row(v) for v in sequence_releases],
+        "link": "/genome-version-history",
+    }
+
+
 HELP_STOPWORDS = frozenset(
     "a an and are as at be by can cgd do does for from how i in is it of on or the this to use what when where "
     "which who why with you your candida".split())
@@ -448,6 +497,18 @@ TOOLS: dict[str, tuple[Callable, dict]] = {
         "parameters": {"type": "object", "properties": {
             "query": {"type": "string", "description": "A few keywords, e.g. 'download protein sequences'"}},
             "required": ["query"]},
+    }),
+    "get_pangenome_studies": (get_pangenome_studies, {
+        "description": "Pangenome and strain-variation studies in CGD (C. auris, C. glabrata, C. parapsilosis): "
+                       "number of isolates, core and accessory gene counts, copy number or stop codon data, "
+                       "citation and page link.",
+        "parameters": {"type": "object", "properties": {"organism": ORGANISM_ARG}},
+    }),
+    "get_genome_versions": (get_genome_versions, {
+        "description": "Genome assembly and annotation version history of a species' reference strain: version "
+                       "names, dates and what changed (e.g. the updated C. auris B8441 assembly).",
+        "parameters": {"type": "object", "properties": {
+            "organism": {"type": "string", "description": "Species, e.g. 'auris'. Default albicans."}}},
     }),
     "get_gene": (get_gene, {
         "description": "Gene summary: names, description, aliases, orthologs, locus page link.",
