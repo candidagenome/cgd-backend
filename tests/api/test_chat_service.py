@@ -10,6 +10,12 @@ from cgd.api.services import chat_service, chat_tools
 from cgd.schemas.chat_schema import ChatMessage
 
 
+@pytest.fixture(autouse=True)
+def empty_caches():
+    chat_tools.tool_cache._items.clear()
+    chat_service.answer_cache._items.clear()
+
+
 @pytest.fixture
 def enabled(monkeypatch):
     monkeypatch.setattr(chat_service.settings, "llm_base_url", "http://model.test/v1")
@@ -201,3 +207,50 @@ class TestSearchHelp:
         assert chat_tools.search_help(None, "zebrafish")["results"] == []
         monkeypatch.setattr(chat_tools.settings, "help_index_path", str(help_index) + ".missing")
         assert "error" in chat_tools.search_help(None, "batch download")
+
+
+class TestCaching:
+    def test_repeated_opening_question_reuses_the_answer(self, enabled, monkeypatch):
+        seen = scripted_model(monkeypatch, [{"content": "First answer."}])
+        first = chat_service.chat(None, ask("What is ALS3?"))
+        again = chat_service.chat(None, ask("  what is ALS3 "))
+        assert (first.reply, first.cached) == ("First answer.", False)
+        assert (again.reply, again.cached) == ("First answer.", True)
+        assert len(seen) == 1
+
+    def test_follow_up_questions_are_not_cached(self, enabled, monkeypatch):
+        seen = scripted_model(monkeypatch, [{"content": "a"}, {"content": "b"}])
+        history = [ChatMessage(role="user", content="What is ALS3?"),
+                   ChatMessage(role="assistant", content="An adhesin."),
+                   ChatMessage(role="user", content="And its orthologs?")]
+        chat_service.chat(None, history)
+        chat_service.chat(None, history)
+        assert len(seen) == 2
+
+    def test_cache_can_be_turned_off(self, enabled, monkeypatch):
+        monkeypatch.setattr(chat_service.settings, "chat_cache_seconds", 0)
+        seen = scripted_model(monkeypatch, [{"content": "a"}, {"content": "b"}])
+        chat_service.chat(None, ask("What is ALS3?"))
+        assert chat_service.chat(None, ask("What is ALS3?")).reply == "b"
+        assert len(seen) == 2
+
+    def test_lookup_results_are_reused(self, monkeypatch):
+        calls = []
+        spec = chat_tools.TOOLS["get_go_term"][1]
+        monkeypatch.setitem(chat_tools.TOOLS, "get_go_term", (lambda db, **kw: calls.append(kw) or {"n": 1}, spec))
+        chat_tools.run_tool(None, "get_go_term", {"goid": "GO:0044010"})
+        chat_tools.run_tool(None, "get_go_term", {"goid": "go:0044010"})
+        assert len(calls) == 1
+
+    def test_failed_lookups_are_not_cached(self, monkeypatch):
+        calls = []
+
+        def flaky(db, **kw):
+            calls.append(kw)
+            raise RuntimeError("database down")
+
+        spec = chat_tools.TOOLS["get_go_term"][1]
+        monkeypatch.setitem(chat_tools.TOOLS, "get_go_term", (flaky, spec))
+        chat_tools.run_tool(None, "get_go_term", {"goid": "GO:1"})
+        chat_tools.run_tool(None, "get_go_term", {"goid": "GO:1"})
+        assert len(calls) == 2

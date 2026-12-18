@@ -1,4 +1,5 @@
 import logging
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
@@ -17,7 +18,11 @@ router = APIRouter(prefix="/api/chat", tags=["chat"])
 def chat_status():
     """Whether the chat assistant is configured on this server, and which model it uses."""
     enabled = chat_service.is_enabled()
-    return ChatStatus(enabled=enabled, model=settings.llm_model if enabled else None)
+    if not enabled:
+        return ChatStatus(enabled=False)
+    host = urlparse(settings.llm_base_url).hostname or ""
+    provider = "local" if host in ("localhost", "127.0.0.1", "::1") else host
+    return ChatStatus(enabled=True, model=settings.llm_model, provider=provider)
 
 
 @router.post("", response_model=ChatResponse)

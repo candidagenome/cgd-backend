@@ -151,6 +151,8 @@ class Settings(BaseSettings):
     llm_timeout: int = Field(default=180, validation_alias="LLM_TIMEOUT", description="Seconds per model call")
     chat_requests_per_minute: int = Field(default=6, validation_alias="CHAT_REQUESTS_PER_MINUTE")
     chat_requests_per_day: int = Field(default=100, validation_alias="CHAT_REQUESTS_PER_DAY")
+    chat_cache_seconds: int = Field(default=21600, validation_alias="CHAT_CACHE_SECONDS",
+                                    description="How long answers to opening questions are reused (0 = off)")
     # Text of the help and information pages, written by the frontend build (scripts/build-help-index.mjs)
     help_index_path: str = Field(
         default="/opt/cgd_frontend/dist/help-index.json",

@@ -94,6 +94,12 @@ class _RateLimiter:
 
 
 rate_limiter = _RateLimiter()
+# Answers to opening questions (e.g. the example questions on the page), so repeats skip the model
+answer_cache = chat_tools.TTLCache(max_items=300)
+
+
+def _question_key(text: str) -> str:
+    return " ".join(text.lower().split()).rstrip(" ?.!")
 
 
 def is_enabled() -> bool:
@@ -165,6 +171,18 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     """Answer the last user message, letting the model call CGD lookups first."""
     if not is_enabled():
         raise ChatUnavailable("The chat assistant is not configured on this server.")
+    cache_key = (settings.llm_model, _question_key(history[-1].content)) if len(history) == 1 else None
+    if cache_key:
+        cached = answer_cache.get(cache_key)
+        if cached is not None:
+            return cached.model_copy(update={"cached": True})
+    response = _answer(db, history)
+    if cache_key:
+        answer_cache.set(cache_key, response, settings.chat_cache_seconds)
+    return response
+
+
+def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     messages: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
     messages += [{"role": m.role, "content": m.content} for m in history[-MAX_HISTORY_MESSAGES:]]
     tools = chat_tools.tool_schemas()

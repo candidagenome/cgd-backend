@@ -22,8 +22,10 @@ class ChatResponse(BaseModel):
     reply: str
     tools_used: list[ToolUse] = []
     model: str
+    cached: bool = False
 
 
 class ChatStatus(BaseModel):
     enabled: bool
     model: Optional[str] = None
+    provider: Optional[str] = None  # host of the model server, e.g. api.groq.com; "local" for this machine

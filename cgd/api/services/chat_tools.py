@@ -13,7 +13,8 @@ import logging
 import math
 import os
 import re
-from collections import Counter, defaultdict
+import time
+from collections import Counter, OrderedDict, defaultdict
 from typing import Any, Callable, Optional
 
 from sqlalchemy import func, or_
@@ -26,6 +27,37 @@ from cgd.models.models import Feature, Organism
 logger = logging.getLogger(__name__)
 
 MAX_RESULT_CHARS = 4000
+TOOL_CACHE_SECONDS = 3600
+
+
+class TTLCache:
+    """Small in-process cache with expiry and a size cap (each gunicorn worker has its own)."""
+
+    def __init__(self, max_items: int = 500):
+        self.max_items = max_items
+        self._items: OrderedDict = OrderedDict()
+
+    def get(self, key):
+        item = self._items.get(key)
+        if item is None:
+            return None
+        expires, value = item
+        if expires < time.time():
+            del self._items[key]
+            return None
+        self._items.move_to_end(key)
+        return value
+
+    def set(self, key, value, ttl: float) -> None:
+        if ttl <= 0:
+            return
+        self._items[key] = (time.time() + ttl, value)
+        self._items.move_to_end(key)
+        while len(self._items) > self.max_items:
+            self._items.popitem(last=False)
+
+
+tool_cache = TTLCache()
 # Strain-level organism rows that carry the genes (organism table), by species word
 SPECIES_ORGANISM_NO = {"albicans": 3, "glabrata": 5, "parapsilosis": 7, "dubliniensis": 9, "auris": 11,
                        "tropicalis": 12}
@@ -476,6 +508,10 @@ def run_tool(db: Session, name: str, arguments: dict) -> str:
     func, spec = TOOLS[name]
     allowed = set(spec["parameters"]["properties"])
     kwargs = {k: v for k, v in (arguments or {}).items() if k in allowed and v not in (None, "")}
+    cache_key = (name, json.dumps(kwargs, sort_keys=True, default=str).lower())
+    cached = tool_cache.get(cache_key)
+    if cached is not None:
+        return cached
     try:
         result = func(db, **kwargs)
     except TypeError as exc:
@@ -486,4 +522,5 @@ def run_tool(db: Session, name: str, arguments: dict) -> str:
     text = json.dumps(result, default=str)
     if len(text) > MAX_RESULT_CHARS:
         text = text[:MAX_RESULT_CHARS] + '..." [truncated]'
+    tool_cache.set(cache_key, text, TOOL_CACHE_SECONDS)
     return text
