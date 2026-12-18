@@ -1,0 +1,126 @@
+"""
+Tests for the chat assistant loop (chat_service) and its lookup helpers
+(chat_tools), with the model replaced by scripted replies.
+"""
+import json
+
+import pytest
+
+from cgd.api.services import chat_service, chat_tools
+from cgd.schemas.chat_schema import ChatMessage
+
+
+@pytest.fixture
+def enabled(monkeypatch):
+    monkeypatch.setattr(chat_service.settings, "llm_base_url", "http://model.test/v1")
+    monkeypatch.setattr(chat_service.settings, "llm_model", "test-model")
+
+
+def scripted_model(monkeypatch, replies):
+    """Replace the model call with ``replies`` in order; return the list of message lists it received."""
+    seen = []
+
+    def fake_call(messages, tools):
+        seen.append(list(messages))
+        return replies.pop(0)
+
+    monkeypatch.setattr(chat_service, "_call_model", fake_call)
+    return seen
+
+
+def tool_call(name, args, call_id="c1"):
+    return {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+
+
+def ask(text):
+    return [ChatMessage(role="user", content=text)]
+
+
+class TestChatLoop:
+    def test_runs_lookups_then_answers(self, enabled, monkeypatch):
+        monkeypatch.setattr(chat_tools, "run_tool",
+                            lambda db, name, args: json.dumps({"gene_name": "ALS3", "link": "/locus/CR_07070C_A"}))
+        seen = scripted_model(monkeypatch, [
+            {"content": "", "tool_calls": [tool_call("get_gene", {"gene": "ALS3"})]},
+            {"content": "<think>plan</think>ALS3 is an adhesin [ALS3](/locus/CR_07070C_A)."},
+        ])
+        result = chat_service.chat(None, ask("What is ALS3?"))
+        assert result.reply == "ALS3 is an adhesin [ALS3](/locus/CR_07070C_A)."
+        assert [(t.name, t.arguments) for t in result.tools_used] == [("get_gene", {"gene": "ALS3"})]
+        tool_message = seen[1][-1]
+        assert tool_message["role"] == "tool" and tool_message["tool_call_id"] == "c1"
+
+    def test_links_no_lookup_returned_are_unlinked(self, enabled, monkeypatch):
+        monkeypatch.setattr(chat_tools, "run_tool", lambda db, name, args: json.dumps({"link": "/locus/ALS3"}))
+        scripted_model(monkeypatch, [
+            {"content": "", "tool_calls": [tool_call("get_gene", {"gene": "ALS3"})]},
+            {"content": "See [ALS3](/locus/ALS3) and [search](/search?query=x) or [PubMed](https://x.org/1)."},
+        ])
+        reply = chat_service.chat(None, ask("ALS3?")).reply
+        assert reply == "See [ALS3](/locus/ALS3) and search or PubMed."
+
+    def test_stops_after_max_rounds_and_asks_for_answer(self, enabled, monkeypatch):
+        monkeypatch.setattr(chat_tools, "run_tool", lambda db, name, args: "{}")
+        looping = {"content": "", "tool_calls": [tool_call("search_cgd", {"query": "x"})]}
+        seen = scripted_model(monkeypatch, [looping] * chat_service.MAX_TOOL_ROUNDS + [{"content": "Done."}])
+        result = chat_service.chat(None, ask("x"))
+        assert result.reply == "Done."
+        assert len(result.tools_used) == chat_service.MAX_TOOL_ROUNDS
+        assert seen[-1][-1]["content"].startswith("Answer now")
+
+    def test_only_recent_history_is_sent(self, enabled, monkeypatch):
+        seen = scripted_model(monkeypatch, [{"content": "ok"}])
+        history = [ChatMessage(role="user" if i % 2 == 0 else "assistant", content=f"m{i}") for i in range(15)]
+        chat_service.chat(None, history)
+        sent = seen[0]
+        assert sent[0]["role"] == "system"
+        assert [m["content"] for m in sent[1:]] == [f"m{i}" for i in range(5, 15)]
+
+    def test_disabled_without_model_url(self, monkeypatch):
+        monkeypatch.setattr(chat_service.settings, "llm_base_url", None)
+        with pytest.raises(chat_service.ChatUnavailable):
+            chat_service.chat(None, ask("x"))
+
+
+class TestRateLimiter:
+    def test_per_minute_limit(self):
+        limiter = chat_service._RateLimiter()
+        for _ in range(3):
+            limiter.check("1.2.3.4", per_minute=3, per_day=100)
+        with pytest.raises(chat_service.RateLimited):
+            limiter.check("1.2.3.4", per_minute=3, per_day=100)
+        limiter.check("5.6.7.8", per_minute=3, per_day=100)
+
+
+class TestTools:
+    def test_pick_organisms_matches_species_words(self):
+        results = {"Candida albicans SC5314": 1, "Candida auris B8441": 2, "Candida glabrata CBS138": 3}
+        assert chat_tools._pick_organisms(results, "C. auris") == {"Candida auris B8441": 2}
+        assert chat_tools._pick_organisms(results, "Candida glabrata") == {"Candida glabrata CBS138": 3}
+        assert chat_tools._pick_organisms(results, None) == results
+        assert chat_tools._pick_organisms(results, "pombe") == {}
+
+    def test_organism_number_defaults_to_albicans(self):
+        assert chat_tools._organism_no(None) == 3
+        assert chat_tools._organism_no("C. auris") == 11
+        assert chat_tools._organism_no("pombe") is None
+
+    def test_run_tool_rejects_unknown_tool_and_drops_unknown_arguments(self, monkeypatch):
+        assert "Unknown tool" in chat_tools.run_tool(None, "drop_table", {})
+        captured = {}
+        spec = chat_tools.TOOLS["get_go_term"][1]
+        monkeypatch.setitem(chat_tools.TOOLS, "get_go_term",
+                            (lambda db, **kw: captured.update(kw) or {"ok": True}, spec))
+        chat_tools.run_tool(None, "get_go_term", {"goid": "GO:0044010", "sql": "x"})
+        assert captured == {"goid": "GO:0044010"}
+
+    def test_run_tool_truncates_long_results(self, monkeypatch):
+        spec = chat_tools.TOOLS["get_go_term"][1]
+        monkeypatch.setitem(chat_tools.TOOLS, "get_go_term", (lambda db, **kw: {"x": "a" * 10000}, spec))
+        out = chat_tools.run_tool(None, "get_go_term", {"goid": "GO:1"})
+        assert len(out) < chat_tools.MAX_RESULT_CHARS + 20 and out.endswith("[truncated]")
+
+    def test_tool_schemas_are_openai_functions(self):
+        schemas = chat_tools.tool_schemas()
+        assert {s["function"]["name"] for s in schemas} == set(chat_tools.TOOLS)
+        assert all(s["type"] == "function" and "parameters" in s["function"] for s in schemas)

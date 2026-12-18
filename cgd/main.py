@@ -51,6 +51,7 @@ from cgd.api.routers.stats_router import router as stats_router
 from cgd.api.routers.gene_of_the_day_router import router as gene_of_the_day_router
 from cgd.api.routers.ai_annotation_router import router as ai_annotation_router
 from cgd.api.routers.sgd_router import router as sgd_router
+from cgd.api.routers.chat_router import router as chat_router
 
 # Import curation routers (require authentication)
 from cgd.api.routers.curation import (
@@ -167,6 +168,7 @@ def create_app() -> FastAPI:
     app.include_router(gene_of_the_day_router)
     app.include_router(ai_annotation_router)
     app.include_router(sgd_router)
+    app.include_router(chat_router)
 
     # Curation routers (require authentication)
     app.include_router(todo_list_router)

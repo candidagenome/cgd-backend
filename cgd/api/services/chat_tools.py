@@ -1,0 +1,411 @@
+"""
+Read-only CGD lookups for the chat assistant.
+
+Each tool calls the same service function as the matching public API endpoint
+and condenses its response to the few fields a language model needs, with
+CGD page links it can cite. Responses are per organism, like the locus pages;
+an optional organism argument ("auris", "C. glabrata") keeps one species.
+"""
+from __future__ import annotations
+
+import json
+import logging
+from collections import Counter, defaultdict
+from typing import Any, Callable, Optional
+
+from sqlalchemy import func, or_
+from sqlalchemy.orm import Session
+
+from cgd.api.services import go_service, locus_service, regulation_service, search_service
+from cgd.models.models import Feature, Organism
+
+logger = logging.getLogger(__name__)
+
+MAX_RESULT_CHARS = 6000
+# Strain-level organism rows that carry the genes (organism table), by species word
+SPECIES_ORGANISM_NO = {"albicans": 3, "glabrata": 5, "parapsilosis": 7, "dubliniensis": 9, "auris": 11,
+                       "tropicalis": 12}
+
+
+def _pick_organisms(results: dict, organism: Optional[str]) -> dict:
+    """Keep the organisms whose name contains every word of ``organism`` ("C. auris" -> "Candida auris B8441")."""
+    if not organism:
+        return results
+    words = [w.strip(".").lower() for w in organism.replace("_", " ").split()]
+    words = [w for w in words if w and w not in ("c", "candida")]
+    return {name: data for name, data in results.items() if all(w in name.lower() for w in words)}
+
+
+def _as_dict(response) -> dict:
+    return response.model_dump() if hasattr(response, "model_dump") else response
+
+
+def _not_found(gene: str, organism: Optional[str]) -> dict:
+    where = f" in {organism}" if organism else ""
+    return {"found": False, "message": f"No CGD locus named {gene}{where}."}
+
+
+def _locus_link(data: dict, fallback: str) -> str:
+    return f"/locus/{data.get('feature_name') or fallback}"
+
+
+def search_cgd(db: Session, query: str, organism: Optional[str] = None, limit: int = 8) -> dict:
+    """Search genes, GO terms, phenotypes and references; ``organism`` keeps genes of one species."""
+    response = _as_dict(search_service.quick_search(db, query, limit=50 if organism else limit))
+    out: dict[str, Any] = {"query": query, "total_results": response.get("total_results")}
+    for category, hits in (response.get("results_by_category") or {}).items():
+        if organism and any(h.get("organism") for h in hits):
+            hits = [h for h in hits if _pick_organisms({h.get("organism") or "": 1}, organism)]
+        rows = []
+        for h in hits[:limit]:
+            fields = {"name": h.get("name"), "organism": h.get("organism"),
+                      "description": (h.get("description") or "")[:200], "link": h.get("link")}
+            rows.append({k: v for k, v in fields.items() if v})
+        out[category] = rows
+    return out
+
+
+def _organism_no(organism: Optional[str]) -> Optional[int]:
+    text = (organism or "albicans").lower()
+    return next((no for word, no in SPECIES_ORGANISM_NO.items() if word in text), None)
+
+
+def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit: int = 25) -> dict:
+    """Genes of one species whose description contains the keywords (default C. albicans), best matches first."""
+    organism_no = _organism_no(organism)
+    if organism_no is None:
+        return {"error": f"Unknown organism {organism}; use albicans, auris, glabrata, parapsilosis, "
+                         f"dubliniensis or tropicalis."}
+    words = [w for w in keywords.lower().split() if len(w) > 2][:5]
+    if not words:
+        return {"error": "Give at least one keyword of three or more letters."}
+    rows = (db.query(Feature.feature_name, Feature.gene_name, Feature.headline)
+            .filter(Feature.organism_no == organism_no, Feature.feature_type == "ORF",
+                    ~func.upper(Feature.feature_name).like("ORF19.%"),
+                    ~func.upper(Feature.feature_name).like("ORF21.%"),
+                    or_(*[func.lower(Feature.headline).like(f"%{w}%") for w in words]))
+            .limit(500).all())
+    ranked = sorted(rows, key=lambda r: (-sum(w in (r.headline or "").lower() for w in words),
+                                         r.gene_name is None, r.gene_name or "", r.feature_name))
+    organism_name = db.query(Organism.organism_name).filter(Organism.organism_no == organism_no).scalar()
+    return {
+        "organism": organism_name,
+        "keywords": words,
+        "matching_genes": len(rows),
+        "genes": [{"gene": g or f, "systematic_name": f, "description": (h or "")[:160], "link": f"/locus/{f}",
+                   "keywords_matched": sum(w in (h or "").lower() for w in words)}
+                  for f, g, h in ranked[:limit]],
+    }
+
+
+def genes_with_go_term(db: Session, goid: str, organism: Optional[str] = None, limit: int = 40) -> dict:
+    """Genes of one species annotated to a GO term or its descendants (default C. albicans)."""
+    organism_no = _organism_no(organism)
+    if organism_no is None:
+        return {"error": f"Unknown organism {organism}."}
+    d = _as_dict(go_service.get_go_term_genes(db, goid, organism_no))
+    genes = sorted(d.get("genes") or [],
+                   key=lambda g: (g.get("gene_name") is None, g.get("gene_name") or "", g["feature_name"]))
+    return {
+        "goid": d.get("goid"), "term": d.get("go_term"), "organism_no": organism_no,
+        "gene_count": len(genes), "includes_descendant_terms": d.get("term_count"),
+        "genes": [{"gene": g.get("gene_name") or g["feature_name"], "link": f"/locus/{g['feature_name']}"}
+                  for g in genes[:limit]],
+        "link": f"/go/{d.get('goid') or goid}",
+    }
+
+
+def get_gene(db: Session, gene: str, organism: Optional[str] = None) -> dict:
+    """Names, description, aliases and orthologs of a gene."""
+    results = _pick_organisms(_as_dict(locus_service.get_locus_by_organism(db, gene))["results"], organism)
+    if not results:
+        return _not_found(gene, organism)
+    out = {}
+    for org, d in results.items():
+        aliases = [a["alias_name"] for a in d.get("aliases") or []
+                   if a.get("alias_type") not in ("Other strain feature name",)
+                   and not a["alias_name"].lower().startswith(("orf19.", "orf6."))]
+        sgd = d.get("sgd_ortholog") or {}
+        out[org] = {
+            "gene_name": d.get("gene_name"),
+            "systematic_name": d.get("feature_name"),
+            "cgdid": d.get("dbxref_id"),
+            "feature_type": d.get("feature_type"),
+            "qualifier": d.get("feature_qualifier"),
+            "name_description": d.get("name_description"),
+            "description": d.get("headline"),
+            "aliases": aliases[:12],
+            "s_cerevisiae_ortholog": sgd.get("gene_name") or sgd.get("feature_name") if sgd else None,
+            "candida_orthologs": [
+                {"organism": o.get("organism_name"), "name": o.get("gene_name") or o.get("feature_name")}
+                for o in (d.get("candida_orthologs") or [])[:8]
+            ],
+            "link": _locus_link(d, gene),
+        }
+    return out
+
+
+def get_go_annotations(db: Session, gene: str, organism: Optional[str] = None,
+                       aspect: Optional[str] = None) -> dict:
+    """GO annotations grouped by aspect, one line per term with its evidence codes."""
+    results = _pick_organisms(_as_dict(locus_service.get_locus_go_details(db, gene))["results"], organism)
+    if not results:
+        return _not_found(gene, organism)
+    aspect_names = {"P": "biological_process", "F": "molecular_function", "C": "cellular_component"}
+    wanted = (aspect or "").upper()[:1]
+    out = {}
+    for org, d in results.items():
+        terms: dict[str, dict] = {}
+        for ann in d.get("annotations") or []:
+            term = ann["term"]
+            if wanted and term.get("aspect") != wanted:
+                continue
+            t = terms.setdefault(term["goid"], {"goid": term["goid"], "term": term["display_name"],
+                                                "aspect": aspect_names.get(term.get("aspect"), term.get("aspect")),
+                                                "evidence": set(), "references": 0,
+                                                "link": term.get("link") or f"/go/{term['goid']}"})
+            t["evidence"].add((ann.get("evidence") or {}).get("code"))
+            t["references"] += len(ann.get("references") or [])
+        grouped = defaultdict(list)
+        for t in terms.values():
+            t["evidence"] = sorted(e for e in t["evidence"] if e)
+            grouped[t.pop("aspect")].append(t)
+        out[org] = {"gene_link": f"/locus/{gene}", "go_page": f"/locus/{gene}?tab=go", **dict(grouped)}
+    return out
+
+
+def get_phenotypes(db: Session, gene: str, organism: Optional[str] = None) -> dict:
+    """Mutant phenotypes: observable, qualifier and mutant type, with how many annotations support each."""
+    results = _pick_organisms(_as_dict(locus_service.get_locus_phenotype_details(db, gene))["results"], organism)
+    if not results:
+        return _not_found(gene, organism)
+    out = {}
+    for org, d in results.items():
+        counts: Counter = Counter()
+        conditions: dict = defaultdict(set)
+        for ann in d.get("annotations") or []:
+            key = (ann["phenotype"]["display_name"], ann.get("qualifier"), ann.get("mutant_type"))
+            counts[key] += 1
+            for detail in ann.get("details") or []:
+                if detail.get("property_type") in ("Condition", "virulence_model") and detail.get("property_value"):
+                    conditions[key].add(detail["property_value"])
+        out[org] = {
+            "annotation_count": sum(counts.values()),
+            "phenotypes": [
+                {"observable": obs, "qualifier": qual, "mutant_type": mut, "annotations": n,
+                 "conditions": sorted(conditions[(obs, qual, mut)])[:4]}
+                for (obs, qual, mut), n in counts.most_common(30)
+            ],
+            "phenotype_page": f"/locus/{gene}?tab=phenotype",
+        }
+    return out
+
+
+def get_references(db: Session, gene: str, organism: Optional[str] = None, limit: int = 10) -> dict:
+    """How many papers CGD links to the gene, the literature topics, and the most recent papers."""
+    results = _pick_organisms(_as_dict(locus_service.get_locus_references(db, gene))["results"], organism)
+    if not results:
+        return _not_found(gene, organism)
+    out = {}
+    for org, d in results.items():
+        refs = sorted(d.get("references") or [], key=lambda r: r.get("year") or 0, reverse=True)
+        topics = Counter()
+        for group in d.get("topic_groups") or []:
+            for topic in group.get("topics") or []:
+                topics[topic["topic_name"]] += topic.get("count") or 0
+        out[org] = {
+            "reference_count": len(refs),
+            "top_topics": dict(topics.most_common(10)),
+            "recent_papers": [
+                {"citation": r.get("citation"), "pmid": r.get("pubmed"),
+                 "link": f"/reference/{r['dbxref_id']}" if r.get("dbxref_id") else None}
+                for r in refs[:max(1, min(limit, 25))]
+            ],
+            "literature_page": f"/locus/{gene}?tab=literature",
+        }
+    return out
+
+
+def get_interactions(db: Session, gene: str, organism: Optional[str] = None) -> dict:
+    """Curated physical and genetic interactions (BioGRID and CGD)."""
+    results = _pick_organisms(_as_dict(locus_service.get_locus_interaction_details(db, gene))["results"], organism)
+    if not results:
+        return _not_found(gene, organism)
+    out = {}
+    for org, d in results.items():
+        partners: dict = defaultdict(set)
+        for it in d.get("interactions") or []:
+            for partner in it.get("interactors") or []:
+                partners[partner.get("gene_name") or partner.get("feature_name")].add(it.get("experiment_type"))
+        out[org] = {
+            "curated_interaction_count": len(d.get("interactions") or []),
+            "partners": [{"gene": g, "types": sorted(t for t in types if t)}
+                         for g, types in sorted(partners.items())][:40],
+            "string_predicted_partners": len(d.get("string_interactions") or []),
+            "interaction_page": f"/locus/{gene}?tab=interactions",
+        }
+    return out
+
+
+def get_regulation(db: Session, gene: str, organism: Optional[str] = None) -> dict:
+    """Transcription factors that regulate the gene (PathoYeastract), and its targets if it is a TF."""
+    results = _pick_organisms(_as_dict(regulation_service.get_regulation_details(db, gene))["results"], organism)
+    if not results:
+        return _not_found(gene, organism)
+    out = {}
+    for org, d in results.items():
+        if not d.get("has_data"):
+            out[org] = {"has_data": False}
+            continue
+        regulators = sorted(d.get("regulators") or [], key=lambda r: -(r.get("reference_count") or 0))
+        targets = d.get("tf_targets") or {}
+        out[org] = {
+            "documented_regulators": [
+                {"tf": r["tf"].get("display_name") or r["tf"].get("name"),
+                 "binding_evidence": r.get("binding_evidence"), "expression_evidence": r.get("expression_evidence"),
+                 "activator": r.get("activator"), "repressor": r.get("repressor"),
+                 "references": r.get("reference_count")}
+                for r in regulators if r.get("documented")
+            ][:25],
+            "regulator_count": len(regulators),
+            "is_transcription_factor": bool(targets.get("targets")),
+            "target_count": len(targets.get("targets") or []),
+            "source": (d.get("source") or {}).get("name"),
+            "regulation_page": f"/locus/{gene}?tab=regulation",
+        }
+    return out
+
+
+def get_orthologs(db: Session, gene: str, organism: Optional[str] = None) -> dict:
+    """Orthologs in other Candida species and in S. cerevisiae (CGOB ortholog cluster)."""
+    results = _pick_organisms(_as_dict(locus_service.get_locus_homology_details(db, gene))["results"], organism)
+    if not results:
+        return _not_found(gene, organism)
+    out = {}
+    for org, d in results.items():
+        cluster = d.get("ortholog_cluster") or {}
+        out[org] = {
+            "orthologs": [
+                {"organism": o.get("organism_name"), "id": o.get("sequence_id"), "source": o.get("source"),
+                 "status": o.get("status")}
+                for o in cluster.get("orthologs") or [] if not o.get("is_query")
+            ][:30],
+            "method": cluster.get("method"),
+            "homology_page": f"/locus/{gene}?tab=homology",
+        }
+    return out
+
+
+def get_go_term(db: Session, goid: str) -> dict:
+    """A GO term's name, definition and how many CGD genes are annotated to it."""
+    d = _as_dict(go_service.get_go_term_info(db, goid, page=1, limit=1))
+    term = d.get("term") or {}
+    return {
+        "goid": term.get("goid") or goid,
+        "name": term.get("go_term"),
+        "aspect": term.get("aspect_name"),
+        "definition": (term.get("go_definition") or "")[:500],
+        "synonyms": (term.get("synonyms") or [])[:8],
+        "annotated_genes": d.get("total_genes"),
+        "link": f"/go/{term.get('goid') or goid}",
+    }
+
+
+GENE_ARG = {"type": "string", "description": "Gene name or systematic name, e.g. ALS3, EFG1, CR_07070C_A"}
+ORGANISM_ARG = {"type": "string", "description": "Optional species, e.g. 'albicans', 'C. auris', 'glabrata'. "
+                                                 "Omit to get every organism that has this gene."}
+
+TOOLS: dict[str, tuple[Callable, dict]] = {
+    "search_cgd": (search_cgd, {
+        "description": "Free-text search of CGD for genes, GO terms, phenotypes and references. Use it to find "
+                       "genes by function or keyword, or when a gene name is not recognized.",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "organism": ORGANISM_ARG},
+                       "required": ["query"]},
+    }),
+    "find_genes": (find_genes, {
+        "description": "Find genes of one species by words in their CGD description, best matches first. Use "
+                       "specific biological words, e.g. 'fluconazole azole resistance transporter', 'adhesin', "
+                       "'hyphal'. Try other wording if the results look unrelated.",
+        "parameters": {"type": "object", "properties": {
+            "keywords": {"type": "string", "description": "Up to five words; genes matching more words rank higher"},
+            "organism": {"type": "string", "description": "Species, e.g. 'auris'. Default albicans."}},
+            "required": ["keywords"]},
+    }),
+    "genes_with_go_term": (genes_with_go_term, {
+        "description": "List the genes of one species annotated to a GO term (including more specific terms). "
+                       "Find the GO ID first with search_cgd if needed.",
+        "parameters": {"type": "object", "properties": {
+            "goid": {"type": "string", "description": "e.g. GO:0042493"},
+            "organism": {"type": "string", "description": "Species, e.g. 'auris'. Default albicans."}},
+            "required": ["goid"]},
+    }),
+    "get_gene": (get_gene, {
+        "description": "Gene summary: names, description, aliases, orthologs, locus page link.",
+        "parameters": {"type": "object", "properties": {"gene": GENE_ARG, "organism": ORGANISM_ARG},
+                       "required": ["gene"]},
+    }),
+    "get_go_annotations": (get_go_annotations, {
+        "description": "Gene Ontology annotations of a gene (process, function, component) with evidence codes.",
+        "parameters": {"type": "object", "properties": {
+            "gene": GENE_ARG, "organism": ORGANISM_ARG,
+            "aspect": {"type": "string", "enum": ["process", "function", "component"]}},
+            "required": ["gene"]},
+    }),
+    "get_phenotypes": (get_phenotypes, {
+        "description": "Mutant phenotypes curated for a gene (e.g. decreased virulence, abnormal filamentation).",
+        "parameters": {"type": "object", "properties": {"gene": GENE_ARG, "organism": ORGANISM_ARG},
+                       "required": ["gene"]},
+    }),
+    "get_references": (get_references, {
+        "description": "Papers about a gene: count, literature topics and the most recent citations.",
+        "parameters": {"type": "object", "properties": {
+            "gene": GENE_ARG, "organism": ORGANISM_ARG,
+            "limit": {"type": "integer", "description": "How many recent papers to list (max 25)"}},
+            "required": ["gene"]},
+    }),
+    "get_interactions": (get_interactions, {
+        "description": "Curated physical and genetic interaction partners of a gene.",
+        "parameters": {"type": "object", "properties": {"gene": GENE_ARG, "organism": ORGANISM_ARG},
+                       "required": ["gene"]},
+    }),
+    "get_regulation": (get_regulation, {
+        "description": "Transcription factors regulating a gene, and its target count if it is itself a TF.",
+        "parameters": {"type": "object", "properties": {"gene": GENE_ARG, "organism": ORGANISM_ARG},
+                       "required": ["gene"]},
+    }),
+    "get_orthologs": (get_orthologs, {
+        "description": "Orthologs of a gene in other Candida species and in S. cerevisiae.",
+        "parameters": {"type": "object", "properties": {"gene": GENE_ARG, "organism": ORGANISM_ARG},
+                       "required": ["gene"]},
+    }),
+    "get_go_term": (get_go_term, {
+        "description": "A GO term's name, definition and number of annotated CGD genes.",
+        "parameters": {"type": "object", "properties": {"goid": {"type": "string", "description": "e.g. GO:0044010"}},
+                       "required": ["goid"]},
+    }),
+}
+
+
+def tool_schemas() -> list[dict]:
+    """Tool definitions in the OpenAI-compatible function-calling format."""
+    return [{"type": "function", "function": {"name": name, **spec}} for name, (_, spec) in TOOLS.items()]
+
+
+def run_tool(db: Session, name: str, arguments: dict) -> str:
+    """Run one tool and return its result as JSON text, trimmed to MAX_RESULT_CHARS."""
+    if name not in TOOLS:
+        return json.dumps({"error": f"Unknown tool {name}"})
+    func, spec = TOOLS[name]
+    allowed = set(spec["parameters"]["properties"])
+    kwargs = {k: v for k, v in (arguments or {}).items() if k in allowed and v not in (None, "")}
+    try:
+        result = func(db, **kwargs)
+    except TypeError as exc:
+        return json.dumps({"error": f"Bad arguments for {name}: {exc}"})
+    except Exception as exc:  # a failed lookup must not end the conversation
+        logger.exception("chat tool %s failed", name)
+        return json.dumps({"error": f"{name} failed: {exc.__class__.__name__}"})
+    text = json.dumps(result, default=str)
+    if len(text) > MAX_RESULT_CHARS:
+        text = text[:MAX_RESULT_CHARS] + '..." [truncated]'
+    return text

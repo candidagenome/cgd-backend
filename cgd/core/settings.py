@@ -139,6 +139,19 @@ class Settings(BaseSettings):
         description="Flanking base pairs for JBrowse coordinates"
     )
 
+    # Chat assistant: any OpenAI-compatible chat completions server with tool calling
+    # (Ollama, vLLM, a hosted provider). The assistant is disabled when LLM_BASE_URL is unset.
+    llm_base_url: Optional[str] = Field(
+        default=None,
+        validation_alias="LLM_BASE_URL",
+        description="e.g. http://localhost:11434/v1 for Ollama",
+    )
+    llm_model: str = Field(default="qwen3:14b", validation_alias="LLM_MODEL")
+    llm_api_key: Optional[str] = Field(default=None, validation_alias="LLM_API_KEY")
+    llm_timeout: int = Field(default=180, validation_alias="LLM_TIMEOUT", description="Seconds per model call")
+    chat_requests_per_minute: int = Field(default=6, validation_alias="CHAT_REQUESTS_PER_MINUTE")
+    chat_requests_per_day: int = Field(default=100, validation_alias="CHAT_REQUESTS_PER_DAY")
+
     @model_validator(mode="after")
     def set_data_dir_defaults(self) -> "Settings":
         """Set blast_db_path, fasta_dir, and bowtie_index_path defaults based on cgd_data_dir."""

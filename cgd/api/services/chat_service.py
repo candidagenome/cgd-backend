@@ -1,0 +1,152 @@
+"""
+Chat assistant: answers questions about CGD data with a language model that can
+call read-only CGD lookups (chat_tools).
+
+The model runs behind any OpenAI-compatible chat completions endpoint with tool
+calling (LLM_BASE_URL / LLM_MODEL / LLM_API_KEY), so a local Ollama model and a
+hosted one are interchangeable. The model only phrases the answer; every fact
+must come from a lookup result, and the prompt tells it to say so when CGD has
+no data rather than answer from memory.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+from collections import defaultdict, deque
+from typing import Optional
+
+import httpx
+from sqlalchemy.orm import Session
+
+from cgd.api.services import chat_tools
+from cgd.core.settings import settings
+from cgd.schemas.chat_schema import ChatMessage, ChatResponse, ToolUse
+
+logger = logging.getLogger(__name__)
+
+MAX_TOOL_ROUNDS = 6
+MAX_HISTORY_MESSAGES = 10
+
+SYSTEM_PROMPT = """You are the assistant of the Candida Genome Database (CGD), answering questions about \
+genes of Candida species (C. albicans, C. auris, C. glabrata, C. parapsilosis, C. dubliniensis, C. tropicalis).
+
+Rules:
+- Get every fact from the CGD lookup tools. Do not answer from your own knowledge; if the tools return \
+nothing relevant, say that CGD has no data on it.
+- Call a tool before answering any question about a gene, GO term, phenotype or paper. To find genes by \
+function in a species use find_genes (try two or three wordings) and genes_with_go_term; use search_cgd when \
+a name is not recognized. One empty search does not mean CGD lacks the data.
+- Gene names are shared between species. If the question names a species, pass it as the organism; \
+otherwise describe the C. albicans gene first and mention the other species briefly.
+- Write gene names in uppercase (ALS3) and proteins as Als3. Be concise: a short paragraph or a few \
+bullet points.
+- Cite the CGD pages you used as Markdown links with the link paths from the tool results, for example \
+[ALS3](/locus/ALS3) or [GO:0044010](/go/GO:0044010). Never invent links, PMIDs or numbers.
+- Only use link paths that appear in the tool results; do not build URLs yourself.
+- If the request is not about Candida genes or CGD data (poems, general chat, coding, medical advice), \
+do not call tools; reply only: "I can only answer questions about the data in CGD." /no_think"""
+
+THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
+MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
+TOOL_LINK_RE = re.compile(r'"(/[^"\s]*)"')
+
+
+class ChatUnavailable(Exception):
+    """The model server is not configured or did not answer."""
+
+
+class RateLimited(Exception):
+    pass
+
+
+class _RateLimiter:
+    """Per-client request limits. In-process, so each gunicorn worker counts separately."""
+
+    def __init__(self):
+        self._hits: dict[str, deque] = defaultdict(deque)
+
+    def check(self, client: str, per_minute: int, per_day: int) -> None:
+        now = time.time()
+        hits = self._hits[client]
+        while hits and now - hits[0] > 86400:
+            hits.popleft()
+        if len(hits) >= per_day:
+            raise RateLimited("Daily question limit reached; please try again tomorrow.")
+        if sum(1 for t in hits if now - t < 60) >= per_minute:
+            raise RateLimited("Too many questions in a minute; please wait a moment.")
+        hits.append(now)
+
+
+rate_limiter = _RateLimiter()
+
+
+def is_enabled() -> bool:
+    return bool(settings.llm_base_url)
+
+
+def _call_model(messages: list[dict], tools: Optional[list[dict]]) -> dict:
+    headers = {"Authorization": f"Bearer {settings.llm_api_key}"} if settings.llm_api_key else {}
+    payload = {"model": settings.llm_model, "messages": messages, "temperature": 0.2}
+    if tools:
+        payload["tools"] = tools
+    try:
+        resp = httpx.post(f"{settings.llm_base_url.rstrip('/')}/chat/completions", json=payload,
+                          headers=headers, timeout=settings.llm_timeout)
+        resp.raise_for_status()
+        return resp.json()["choices"][0]["message"]
+    except (httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
+        logger.warning("chat model call failed: %s", exc)
+        raise ChatUnavailable("The chat model did not answer; please try again later.") from exc
+
+
+def _parse_arguments(raw) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(raw or "{}")
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _clean_reply(content: Optional[str], allowed_links: set[str]) -> str:
+    """Drop the model's reasoning block and unlink any link that no lookup returned."""
+    text = THINK_RE.sub("", content or "").strip()
+    return MD_LINK_RE.sub(lambda m: m.group(0) if m.group(2) in allowed_links else m.group(1), text)
+
+
+def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
+    """Answer the last user message, letting the model call CGD lookups first."""
+    if not is_enabled():
+        raise ChatUnavailable("The chat assistant is not configured on this server.")
+    messages: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    messages += [{"role": m.role, "content": m.content} for m in history[-MAX_HISTORY_MESSAGES:]]
+    tools = chat_tools.tool_schemas()
+    used: list[ToolUse] = []
+    links: set[str] = set()
+
+    for _ in range(MAX_TOOL_ROUNDS):
+        message = _call_model(messages, tools)
+        calls = message.get("tool_calls") or []
+        if not calls:
+            return ChatResponse(reply=_clean_reply(message.get("content"), links)
+                                or "Sorry, I have no answer for that.",
+                                tools_used=used, model=settings.llm_model)
+        messages.append({"role": "assistant", "content": message.get("content") or "", "tool_calls": calls})
+        for i, call in enumerate(calls):
+            name = call.get("function", {}).get("name", "")
+            args = _parse_arguments(call.get("function", {}).get("arguments"))
+            used.append(ToolUse(name=name, arguments=args))
+            result = chat_tools.run_tool(db, name, args)
+            links.update(TOOL_LINK_RE.findall(result))
+            messages.append({"role": "tool", "tool_call_id": call.get("id") or f"call_{len(used)}_{i}",
+                             "name": name, "content": result})
+
+    # Out of lookup rounds: ask for an answer from what has been gathered
+    messages.append({"role": "user", "content": "Answer now using only the lookup results above."})
+    message = _call_model(messages, None)
+    return ChatResponse(reply=_clean_reply(message.get("content"), links)
+                        or "Sorry, I could not finish that answer.",
+                        tools_used=used, model=settings.llm_model)
