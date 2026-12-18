@@ -28,6 +28,8 @@ logger = logging.getLogger(__name__)
 
 MAX_TOOL_ROUNDS = 6
 MAX_HISTORY_MESSAGES = 10
+# Wait this long at most when the provider asks us to slow down (HTTP 429) before giving up
+MAX_RETRY_WAIT_SECONDS = 20
 
 SYSTEM_PROMPT = """You are the assistant of the Candida Genome Database (CGD), answering questions about \
 genes of Candida species (C. albicans, C. auris, C. glabrata, C. parapsilosis, C. dubliniensis, C. tropicalis).
@@ -61,6 +63,10 @@ class RateLimited(Exception):
     pass
 
 
+class ModelBusy(Exception):
+    """The model provider's rate limit (e.g. a free tier's tokens per minute) is used up."""
+
+
 class _RateLimiter:
     """Per-client request limits. In-process, so each gunicorn worker counts separately."""
 
@@ -91,14 +97,37 @@ def _call_model(messages: list[dict], tools: Optional[list[dict]]) -> dict:
     payload = {"model": settings.llm_model, "messages": messages, "temperature": 0.2}
     if tools:
         payload["tools"] = tools
+    url = f"{settings.llm_base_url.rstrip('/')}/chat/completions"
     try:
-        resp = httpx.post(f"{settings.llm_base_url.rstrip('/')}/chat/completions", json=payload,
-                          headers=headers, timeout=settings.llm_timeout)
+        for attempt in (1, 2):
+            resp = httpx.post(url, json=payload, headers=headers, timeout=settings.llm_timeout)
+            if resp.status_code != 429:
+                break
+            wait = _retry_after_seconds(resp)
+            logger.warning("chat model rate limited (attempt %d), retry after %.0fs", attempt, wait)
+            if attempt == 2 or wait > MAX_RETRY_WAIT_SECONDS:
+                raise ModelBusy("The assistant is busy right now (its free model allows only a few questions "
+                                "a minute). Please try again in a minute.")
+            time.sleep(wait)
         resp.raise_for_status()
         return resp.json()["choices"][0]["message"]
     except (httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
         logger.warning("chat model call failed: %s", exc)
         raise ChatUnavailable("The chat model did not answer; please try again later.") from exc
+
+
+def _retry_after_seconds(resp: httpx.Response) -> float:
+    """Seconds to wait from a 429 response: Retry-After, else Groq/OpenAI-style reset headers ("30.5s", "1m2s")."""
+    value = resp.headers.get("retry-after") or resp.headers.get("x-ratelimit-reset-tokens") or ""
+    try:
+        return float(value)
+    except ValueError:
+        pass
+    match = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?", value.strip())
+    if not match or not any(match.groups()):
+        return float(MAX_RETRY_WAIT_SECONDS + 1)
+    hours, minutes, seconds = match.groups()
+    return int(hours or 0) * 3600 + int(minutes or 0) * 60 + float(seconds or 0)
 
 
 def _parse_arguments(raw) -> dict:

@@ -124,3 +124,39 @@ class TestTools:
         schemas = chat_tools.tool_schemas()
         assert {s["function"]["name"] for s in schemas} == set(chat_tools.TOOLS)
         assert all(s["type"] == "function" and "parameters" in s["function"] for s in schemas)
+
+
+class FakeResponse:
+    def __init__(self, status, headers=None, body=None):
+        self.status_code = status
+        self.headers = headers or {}
+        self._body = body or {"choices": [{"message": {"content": "ok"}}]}
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self._body
+
+
+class TestProviderRateLimit:
+    def test_retry_after_parsing(self):
+        parse = chat_service._retry_after_seconds
+        assert parse(FakeResponse(429, {"retry-after": "7"})) == 7
+        assert parse(FakeResponse(429, {"x-ratelimit-reset-tokens": "30.5s"})) == 30.5
+        assert parse(FakeResponse(429, {"x-ratelimit-reset-tokens": "1m2s"})) == 62
+        assert parse(FakeResponse(429, {})) > chat_service.MAX_RETRY_WAIT_SECONDS
+
+    def test_short_wait_is_retried(self, enabled, monkeypatch):
+        responses = [FakeResponse(429, {"retry-after": "2"}), FakeResponse(200)]
+        monkeypatch.setattr(chat_service.httpx, "post", lambda *a, **kw: responses.pop(0))
+        slept = []
+        monkeypatch.setattr(chat_service.time, "sleep", slept.append)
+        assert chat_service._call_model([], None) == {"content": "ok"}
+        assert slept == [2.0]
+
+    def test_long_wait_reports_busy(self, enabled, monkeypatch):
+        monkeypatch.setattr(chat_service.httpx, "post", lambda *a, **kw: FakeResponse(429, {"retry-after": "120"}))
+        monkeypatch.setattr(chat_service.time, "sleep", lambda s: None)
+        with pytest.raises(chat_service.ModelBusy):
+            chat_service._call_model([], None)

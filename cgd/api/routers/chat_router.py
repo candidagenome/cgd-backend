@@ -32,7 +32,7 @@ def chat(body: ChatRequest, request: Request, db: Session = Depends(get_db)):
     try:
         chat_service.rate_limiter.check(client, settings.chat_requests_per_minute, settings.chat_requests_per_day)
         return chat_service.chat(db, body.messages)
-    except chat_service.RateLimited as exc:
+    except (chat_service.RateLimited, chat_service.ModelBusy) as exc:
         raise HTTPException(status_code=429, detail=str(exc))
     except chat_service.ChatUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc))

@@ -21,7 +21,7 @@ from cgd.models.models import Feature, Organism
 
 logger = logging.getLogger(__name__)
 
-MAX_RESULT_CHARS = 6000
+MAX_RESULT_CHARS = 4000
 # Strain-level organism rows that carry the genes (organism table), by species word
 SPECIES_ORGANISM_NO = {"albicans": 3, "glabrata": 5, "parapsilosis": 7, "dubliniensis": 9, "auris": 11,
                        "tropicalis": 12}
