@@ -160,3 +160,13 @@ class TestProviderRateLimit:
         monkeypatch.setattr(chat_service.time, "sleep", lambda s: None)
         with pytest.raises(chat_service.ModelBusy):
             chat_service._call_model([], None)
+
+
+class TestCitations:
+    def test_bare_citations_become_links_when_a_lookup_returned_them(self):
+        allowed = {"/locus/B9J08_005344", "/locus/ALS3?tab=go"}
+        text = ("CAP1 regulates MDR1【/locus/B9J08_005344】. GO terms [/locus/ALS3?tab=go]. "
+                "Made up 【/locus/FAKE1】 and [ALS3](/locus/ALS3).")
+        assert chat_service._clean_reply(text, allowed) == (
+            "CAP1 regulates MDR1 ([B9J08_005344](/locus/B9J08_005344)). "
+            "GO terms ([ALS3](/locus/ALS3?tab=go)). Made up and ALS3.")

@@ -44,8 +44,11 @@ a name is not recognized. One empty search does not mean CGD lacks the data.
 otherwise describe the C. albicans gene first and mention the other species briefly.
 - Write gene names in uppercase (ALS3) and proteins as Als3. Be concise: a short paragraph or a few \
 bullet points.
-- Cite the CGD pages you used as Markdown links with the link paths from the tool results, for example \
-[ALS3](/locus/ALS3) or [GO:0044010](/go/GO:0044010). Never invent links, PMIDs or numbers.
+- Describe genes with the facts and wording in the tool results (descriptions, annotations), not with \
+what you know from elsewhere, even when you think CGD is incomplete.
+- Cite the CGD pages you used as Markdown links with the link paths from the tool results, written exactly \
+like [ALS3](/locus/ALS3) or [GO:0044010](/go/GO:0044010) (no other citation style). Never invent links, \
+PMIDs or numbers.
 - Only use link paths that appear in the tool results; do not build URLs yourself.
 - If the request is not about Candida genes or CGD data (poems, general chat, coding, medical advice), \
 do not call tools; reply only: "I can only answer questions about the data in CGD." /no_think"""
@@ -53,6 +56,8 @@ do not call tools; reply only: "I can only answer questions about the data in CG
 THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
 TOOL_LINK_RE = re.compile(r'"(/[^"\s]*)"')
+# Bare citations some models write instead of Markdown links: 【/locus/X】 or [/locus/X]
+BARE_CITATION_RE = re.compile(r"\s*(?:【\s*(/[^】\s]+)\s*】|\[(/[^\]\s]+)\](?!\())")
 
 
 class ChatUnavailable(Exception):
@@ -143,6 +148,13 @@ def _parse_arguments(raw) -> dict:
 def _clean_reply(content: Optional[str], allowed_links: set[str]) -> str:
     """Drop the model's reasoning block and unlink any link that no lookup returned."""
     text = THINK_RE.sub("", content or "").strip()
+
+    def cite(m):
+        path = m.group(1) or m.group(2)
+        label = path.rstrip("/").split("/")[-1].split("?")[0] or path
+        return f" ([{label}]({path}))" if path in allowed_links else ""
+
+    text = BARE_CITATION_RE.sub(cite, text)
     return MD_LINK_RE.sub(lambda m: m.group(0) if m.group(2) in allowed_links else m.group(1), text)
 
 
