@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import os
+import re
 from collections import Counter, defaultdict
 from typing import Any, Callable, Optional
 
@@ -17,6 +20,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from cgd.api.services import go_service, locus_service, regulation_service, search_service
+from cgd.core.settings import settings
 from cgd.models.models import Feature, Organism
 
 logger = logging.getLogger(__name__)
@@ -311,6 +315,71 @@ def get_go_term(db: Session, goid: str) -> dict:
     }
 
 
+HELP_STOPWORDS = frozenset(
+    "a an and are as at be by can cgd do does for from how i in is it of on or the this to use what when where "
+    "which who why with you your candida".split())
+WORD_RE = re.compile(r"[a-z0-9]+")
+_help_cache: dict = {"key": None, "sections": [], "idf": {}}
+
+
+def _words(text: str) -> list[str]:
+    return [w for w in WORD_RE.findall(text.lower()) if len(w) > 1 and w not in HELP_STOPWORDS]
+
+
+def _help_sections() -> tuple[list[dict], dict]:
+    """The help index written by the frontend build, reloaded when the file changes."""
+    path = settings.help_index_path
+    try:
+        key = (path, os.path.getmtime(path))
+    except OSError:
+        return [], {}
+    if _help_cache["key"] != key:
+        with open(path, encoding="utf-8") as fh:
+            sections = json.load(fh).get("sections", [])
+        doc_freq: Counter = Counter()
+        for sec in sections:
+            sec["_title_words"] = set(_words(f"{sec.get('title', '')} {sec.get('section', '')}"))
+            sec["_words"] = Counter(_words(sec.get("text", "")))
+            doc_freq.update(set(sec["_words"]) | sec["_title_words"])
+        n = len(sections) or 1
+        _help_cache.update(key=key, sections=sections,
+                           idf={w: math.log(1 + n / df) for w, df in doc_freq.items()})
+    return _help_cache["sections"], _help_cache["idf"]
+
+
+def search_help(db: Session, query: str, limit: int = 4) -> dict:
+    """Search the text of CGD's help and information pages (how to use CGD, its tools, downloads, policies)."""
+    sections, idf = _help_sections()
+    if not sections:
+        return {"error": "The help page index is not available on this server."}
+    words = _words(query)
+    if not words:
+        return {"error": "Give a few words describing what you are looking for."}
+    scored = []
+    for sec in sections:
+        score = 0.0
+        for w in set(words):
+            tf = sec["_words"].get(w, 0)
+            score += idf.get(w, 0) * (3 * (w in sec["_title_words"]) + (tf and 1 + math.log(tf)))
+        if score:
+            scored.append((score, sec))
+    scored.sort(key=lambda x: -x[0])
+    results = []
+    seen = set()
+    for score, sec in scored:
+        link = f"{sec['path']}#{sec['anchor']}" if sec.get("anchor") else sec["path"]
+        if link in seen:
+            continue
+        seen.add(link)
+        results.append({"page": sec.get("title"), "section": sec.get("section") or None, "link": link,
+                        "text": sec.get("text", "")[:900]})
+        if len(results) >= max(1, min(limit, 6)):
+            break
+    if not results:
+        return {"query": query, "results": [], "message": "No help page matches."}
+    return {"query": query, "results": results}
+
+
 GENE_ARG = {"type": "string", "description": "Gene name or systematic name, e.g. ALS3, EFG1, CR_07070C_A"}
 ORGANISM_ARG = {"type": "string", "description": "Optional species, e.g. 'albicans', 'C. auris', 'glabrata'. "
                                                  "Omit to get every organism that has this gene."}
@@ -338,6 +407,15 @@ TOOLS: dict[str, tuple[Callable, dict]] = {
             "goid": {"type": "string", "description": "e.g. GO:0042493"},
             "organism": {"type": "string", "description": "Species, e.g. 'auris'. Default albicans."}},
             "required": ["goid"]},
+    }),
+    "search_help": (search_help, {
+        "description": "Search CGD's help and information pages: how to use CGD and its tools (BLAST, GO Term "
+                       "Finder, Batch Download, JBrowse, CRISPR, Pangenome...), downloads, species and strains "
+                       "covered, nomenclature, citing CGD, contacting curators. Use it for any 'how do I' or "
+                       "'what is the difference between' question about CGD itself.",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "A few keywords, e.g. 'download protein sequences'"}},
+            "required": ["query"]},
     }),
     "get_gene": (get_gene, {
         "description": "Gene summary: names, description, aliases, orthologs, locus page link.",

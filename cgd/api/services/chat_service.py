@@ -40,6 +40,8 @@ nothing relevant, say that CGD has no data on it.
 - Call a tool before answering any question about a gene, GO term, phenotype or paper. To find genes by \
 function in a species use find_genes (try two or three wordings) and genes_with_go_term; use search_cgd when \
 a name is not recognized. One empty search does not mean CGD lacks the data.
+- For questions about CGD itself (how to use its pages and tools, downloads, species covered, nomenclature, \
+policies, citing CGD) call search_help and answer from those help pages, linking them.
 - Gene names are shared between species. If the question names a species, pass it as the organism; \
 otherwise describe the C. albicans gene first and mention the other species briefly.
 - Write gene names in uppercase (ALS3) and proteins as Als3. Be concise: a short paragraph or a few \
@@ -50,8 +52,9 @@ what you know from elsewhere, even when you think CGD is incomplete.
 like [ALS3](/locus/ALS3) or [GO:0044010](/go/GO:0044010) (no other citation style). Never invent links, \
 PMIDs or numbers.
 - Only use link paths that appear in the tool results; do not build URLs yourself.
-- If the request is not about Candida genes or CGD data (poems, general chat, coding, medical advice), \
-do not call tools; reply only: "I can only answer questions about the data in CGD." /no_think"""
+- If the request is not about Candida genes, Candida biology in CGD or how to use CGD (poems, general chat, \
+coding, medical advice or diagnosis), do not call tools; reply only: "I can only answer questions about the \
+data in CGD." For medical questions add that CGD is a research database, not a medical resource. /no_think"""
 
 THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")

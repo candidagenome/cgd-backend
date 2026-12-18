@@ -170,3 +170,34 @@ class TestCitations:
         assert chat_service._clean_reply(text, allowed) == (
             "CAP1 regulates MDR1 ([B9J08_005344](/locus/B9J08_005344)). "
             "GO terms ([ALS3](/locus/ALS3?tab=go)). Made up and ALS3.")
+
+
+class TestSearchHelp:
+    @pytest.fixture
+    def help_index(self, tmp_path, monkeypatch):
+        sections = [
+            {"path": "/help/batch-download", "title": "CGD Help: Batch Download", "section": "Description",
+             "anchor": "", "text": "Batch Download retrieves sequences and annotation for a list of genes."},
+            {"path": "/faq", "title": "CGD FAQ", "section": "How do I propose a gene name?", "anchor": "",
+             "text": "Use the Gene Registry form to reserve a gene name before publication."},
+            {"path": "/help/go-slim", "title": "CGD Help: GO Slim Mapper", "section": "Query Page",
+             "anchor": "query", "text": "Enter a list of genes to map their GO annotations to broad slim terms."},
+        ]
+        path = tmp_path / "help-index.json"
+        path.write_text(json.dumps({"sections": sections}))
+        monkeypatch.setattr(chat_tools.settings, "help_index_path", str(path))
+        return path
+
+    def test_finds_the_matching_section_with_its_anchor(self, help_index):
+        result = chat_tools.search_help(None, "How do I propose a new gene name?")
+        assert result["results"][0]["link"] == "/faq"
+        slim = chat_tools.search_help(None, "GO slim mapper query")["results"][0]
+        assert slim["link"] == "/help/go-slim#query"
+
+    def test_title_words_count(self, help_index):
+        assert chat_tools.search_help(None, "batch download")["results"][0]["link"] == "/help/batch-download"
+
+    def test_no_match_and_missing_index(self, help_index, monkeypatch):
+        assert chat_tools.search_help(None, "zebrafish")["results"] == []
+        monkeypatch.setattr(chat_tools.settings, "help_index_path", str(help_index) + ".missing")
+        assert "error" in chat_tools.search_help(None, "batch download")
