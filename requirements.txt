@@ -16,7 +16,7 @@ psycopg[binary]>=3.1
 pymysql>=1.1
 
 # Elasticsearch
-elasticsearch>=8.0.0
+elasticsearch>=8.0.0,<9  # client 9 is rejected by our Elasticsearch 8 servers
 
 # Statistics
 scipy>=1.11
