@@ -78,6 +78,8 @@ TOOL_WORDS = {
 TOOL_NAME_RE = re.compile(r"(?:the\s+)?`?\b(" + "|".join(sorted(TOOL_WORDS, key=len, reverse=True))
                           + r")\b`?(?:\s+(?:tool|function|lookup))?", re.IGNORECASE)
 BARE_CITATION_RE = re.compile(r"\s*(?:【\s*(/[^】\s]+)\s*】|\[(/[^\]\s]+)\](?!\())")
+# Any other 【...】 marker is a model's internal citation code (e.g. 【functions.get_gene†0】): drop it
+CITATION_CODE_RE = re.compile(r"\s*【[^】]*】")
 
 
 class ChatUnavailable(Exception):
@@ -181,6 +183,7 @@ def _clean_reply(content: Optional[str], allowed_links: set[str]) -> str:
         return f" ([{label}]({path}))" if path in allowed_links else ""
 
     text = BARE_CITATION_RE.sub(cite, text)
+    text = CITATION_CODE_RE.sub("", text)
     text = TOOL_NAME_RE.sub(lambda m: TOOL_WORDS[m.group(1).lower()], text)
     return MD_LINK_RE.sub(lambda m: m.group(0) if m.group(2) in allowed_links else m.group(1), text)
 

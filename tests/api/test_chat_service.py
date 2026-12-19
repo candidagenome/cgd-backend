@@ -292,3 +292,10 @@ class TestNewLookups:
         assert [v["version"] for v in out["latest"]] == ["s02-m01-r12", "s02-m01-r11", "s02-m01-r10"]
         assert [v["version"] for v in out["earlier_sequence_releases"]] == ["s02-m01-r01", "s01-m01-r01"]
         assert "error" in chat_tools.get_genome_versions(None, "pombe")
+
+
+def test_internal_citation_codes_are_removed():
+    text = ("Core genes are defined per study【functions.get_pangenome_studies†0】. "
+            "See CAP1【/locus/B9J08_005344】 and 【4†L1-L3】.")
+    assert chat_service._clean_reply(text, {"/locus/B9J08_005344"}) == (
+        "Core genes are defined per study. See CAP1 ([B9J08_005344](/locus/B9J08_005344)) and.")
