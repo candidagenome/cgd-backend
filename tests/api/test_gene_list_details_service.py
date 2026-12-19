@@ -9,8 +9,8 @@ Tests cover:
   experiment types, sources and PubMed IDs; partner counts by kind and both
 - The Genes table: GO terms by aspect (NOT left out), phenotypes, partner
   counts, regulators and targets, domains, papers, location and identifiers
-- Chromosome map: sequences with enough loci or a list gene, natural order,
-  loci counted once; list genes without a location are unplaced
+- Chromosome map: sequences with enough ORF loci or a list gene, natural order,
+  loci counted once, old-assembly and _B-haplotype sequences left out; list genes without a location are unplaced
 - PatMatch: a dataset's records of the list genes, either allele
 - GO Slim genome counts: loci mapped through ancestors, _B and orf19 records
   not counted twice
@@ -153,7 +153,13 @@ def test_chromosome_map(names, monkeypatch):
     rows = ROWS + [(100 + i, f"C1_{i:05d}W_A", None) for i in range(svc.MIN_MAP_GENES)]
     names = _Names(rows)
     monkeypatch.setattr(svc.gl, "_names", lambda db, organism_no: names)
-    monkeypatch.setattr(svc, "_placed_features", lambda db, organism_no: (placed, lengths))
+    orfs = set(placed)
+    # an Assembly 21 contig with orf19 records only is not drawn
+    placed.update({200 + i: ("Ca21chr1", i, i + 5, "W") for i in range(svc.MIN_MAP_GENES)})
+    lengths["Ca21chr1"] = 8000
+    orfs |= {200 + i for i in range(svc.MIN_MAP_GENES)}
+    names.by_no.update({200 + i: (f"orf19.{i}", None) for i in range(svc.MIN_MAP_GENES)})
+    monkeypatch.setattr(svc, "_placed_features", lambda db, organism_no: (placed, lengths, orfs))
 
     result = svc.chromosome_map(None, REQUEST)
     # Chr1 has enough loci; Chr10 and Chr2 carry list genes; Chr2B (a _B allele only) is not drawn

@@ -9,8 +9,10 @@ and where the list genes are on the chromosomes.
   over every interaction record of that kind, with experiment types,
   sources and PubMed IDs; and each gene's partner counts by kind.
 - Chromosome map: the organism's chromosomes or contigs that carry at least
-  MIN_MAP_GENES loci (or a list gene), with their lengths, and the list
-  genes' current coordinates.
+  MIN_MAP_GENES ORF loci (or a list gene), with their lengths, and the list
+  genes' current coordinates. Only ORFs that are loci count, which leaves out
+  C. albicans' B haplotype (_B alleles) and the Assembly 19-21 sequences
+  (orf19 records) that the database still marks current.
 
 Records on C. albicans _B alleles count for their _A locus, as elsewhere in
 the workbench; Assembly 21 (orf19) records are not loci.
@@ -39,7 +41,7 @@ from cgd.schemas.gene_list_schema import (
 
 MAX_LIST_GENES = 5000
 MAX_INTERACTION_GENES = 1000
-# A sequence is drawn on the chromosome map when it carries this many loci
+# A sequence is drawn on the chromosome map when it carries this many ORF loci
 MIN_MAP_GENES = 10
 CHUNK = 900
 
@@ -332,8 +334,8 @@ def _natural_key(name: str):
     return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", name)]
 
 
-def _placed_features(db: Session, organism_no: int) -> tuple[dict, dict]:
-    """({feature_no: (sequence, start, end, strand)}, {sequence: length}) for one organism.
+def _placed_features(db: Session, organism_no: int) -> tuple[dict, dict, set]:
+    """({feature_no: (sequence, start, end, strand)}, {sequence: length}, {ORF feature_no}) for one organism.
 
     Only the current genome version, as the Genome Snapshot counts features:
     current location on a current sequence of the current version, not deleted
@@ -342,7 +344,8 @@ def _placed_features(db: Session, organism_no: int) -> tuple[dict, dict]:
 
     def build():
         rows = db.execute(text(
-            "SELECT fl.feature_no, c.feature_name, s.seq_length, fl.start_coord, fl.stop_coord, fl.strand "
+            "SELECT fl.feature_no, c.feature_name, s.seq_length, fl.start_coord, fl.stop_coord, fl.strand, "
+            "f.feature_type "
             "FROM MULTI.feat_location fl "
             "JOIN MULTI.feature f ON f.feature_no = fl.feature_no "
             "JOIN MULTI.seq s ON s.seq_no = fl.root_seq_no "
@@ -354,11 +357,13 @@ def _placed_features(db: Session, organism_no: int) -> tuple[dict, dict]:
             "AND NOT EXISTS (SELECT 1 FROM MULTI.feat_property fp "
             "WHERE fp.feature_no = f.feature_no AND fp.property_value LIKE 'Deleted%')"
         ), {"organism_no": organism_no}).fetchall()
-        placed, lengths = {}, {}
-        for feature_no, sequence, length, start, stop, strand in rows:
+        placed, lengths, orfs = {}, {}, set()
+        for feature_no, sequence, length, start, stop, strand, feature_type in rows:
             placed[feature_no] = (sequence, min(start, stop), max(start, stop), strand)
             lengths[sequence] = max(lengths.get(sequence, 0), length or 0, start, stop)
-        return placed, lengths
+            if (feature_type or "").upper() == "ORF":
+                orfs.add(feature_no)
+        return placed, lengths, orfs
 
     return gl._cached(("placed_features", organism_no), build, seconds=3600)
 
@@ -368,14 +373,14 @@ def chromosome_map(db: Session, request: GeneListRequest) -> ChromosomeMapRespon
     organism_no = request.organism_no
     ids, not_found = _resolve(db, request, MAX_LIST_GENES)
     names = gl._names(db, organism_no)
-    placed, lengths = _placed_features(db, organism_no)
+    placed, lengths, orfs = _placed_features(db, organism_no)
 
     loci_per_sequence: dict[str, int] = defaultdict(int)
-    for feature_no, (sequence, *_rest) in placed.items():
+    for feature_no in orfs:
         name = names.by_no.get(feature_no, ("",))[0].upper()
-        # count each locus once: not its _B allele or Assembly 21 record
+        # count each locus once: not its _B allele or Assembly 19-21 record
         if name and not name.endswith("_B") and not name.startswith("ORF19"):
-            loci_per_sequence[sequence] += 1
+            loci_per_sequence[placed[feature_no][0]] += 1
 
     genes, unplaced = [], []
     for locus in ids:
