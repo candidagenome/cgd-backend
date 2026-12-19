@@ -150,3 +150,98 @@ class NetworkResponse(BaseModel):
     edge_counts: dict[str, int] = {}
     total_edges: int = 0
     notes: list[str] = []
+
+
+class GeneListRequest(BaseModel):
+    """A gene list for the Genes, Interactions and Chromosome map tabs."""
+    genes: list[str] = Field(..., min_length=1, description="Gene names or systematic names")
+    organism_no: int = Field(..., description="Organism number")
+
+
+class GeneTableRow(BaseModel):
+    """One list gene with the Genes tab columns."""
+    feature_no: int
+    systematic_name: str
+    gene_name: Optional[str] = None
+    assembly21_id: Optional[str] = None  # C. albicans orf19 identifier
+    aliases: list[str] = []
+    feature_type: Optional[str] = None
+    qualifier: Optional[str] = None  # Verified, Uncharacterized, Dubious
+    description: Optional[str] = None
+    chromosome: Optional[str] = None
+    start: Optional[int] = None
+    end: Optional[int] = None
+    strand: Optional[str] = None  # "+" or "-"
+    go_process: list[str] = []
+    go_function: list[str] = []
+    go_component: list[str] = []
+    phenotypes: list[str] = []  # "observable: qualifier"
+    physical_partners: int = 0
+    genetic_partners: int = 0
+    regulators: list[str] = []
+    targets: int = 0
+    domains: list[str] = []  # InterPro descriptions
+    papers: int = 0  # Literature Guide papers
+
+
+class GeneTableResponse(BaseModel):
+    organism_no: int
+    not_found: list[str] = []
+    genes: list[GeneTableRow]
+
+
+class InteractionPartnerRow(BaseModel):
+    """A list gene, one partner and one kind of interaction, over every record of that kind."""
+    gene_no: int
+    gene: str
+    gene_systematic_name: str
+    partner_no: int
+    partner: str
+    partner_systematic_name: str
+    partner_in_list: bool = False
+    kind: str  # "physical" or "genetic"
+    experiment_types: list[str] = []
+    sources: list[str] = []
+    records: int = 0
+    pubmeds: list[int] = []
+
+
+class GeneInteractionCounts(BaseModel):
+    """How many partners a list gene has of each kind, and how many are both."""
+    gene_no: int
+    gene: str
+    systematic_name: str
+    physical: int = 0
+    genetic: int = 0
+    both: int = 0
+
+
+class GeneListInteractionsResponse(BaseModel):
+    organism_no: int
+    not_found: list[str] = []
+    genes: list[GeneInteractionCounts]
+    interactions: list[InteractionPartnerRow]
+
+
+class MapChromosome(BaseModel):
+    name: str
+    length: int
+    genome_genes: int  # loci of the organism placed on it
+
+
+class MapGene(BaseModel):
+    feature_no: int
+    name: str
+    systematic_name: str
+    chromosome: str
+    start: int
+    end: int
+    strand: str  # "+" or "-"
+
+
+class ChromosomeMapResponse(BaseModel):
+    organism_no: int
+    not_found: list[str] = []
+    chromosomes: list[MapChromosome]
+    genes: list[MapGene]
+    unplaced: list[str] = []  # list genes without a current location on a drawn sequence

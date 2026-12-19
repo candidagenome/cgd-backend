@@ -65,6 +65,12 @@ class PatmatchSearchRequest(BaseModel):
         le=50000,
         description="Maximum number of results to return (API limited to 1000, download up to 50000)"
     )
+    feature_names: Optional[List[str]] = Field(
+        None,
+        max_length=10000,
+        description="Search only these genes' sequences (systematic names; C. albicans _A and _B alleles both "
+                    "count). For gene-based datasets, e.g. a Gene List Workbench list."
+    )
 
 
 class PatmatchDownloadRequest(BaseModel):

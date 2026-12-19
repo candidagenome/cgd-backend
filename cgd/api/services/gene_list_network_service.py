@@ -60,31 +60,40 @@ def interaction_kind(experiment_type: Optional[str], has_phenotype: bool = False
 
 # --- Connections --------------------------------------------------------------------------------------
 
-def _interaction_pairs(db: Session, organism_no: int) -> dict[tuple[str, int, int], dict]:
-    """{(kind, gene1, gene2): {"count", "experiments"}} with gene1 < gene2, for one organism."""
+def interaction_records(db: Session, organism_no: int) -> dict[int, tuple[str, str, tuple[int, ...]]]:
+    """{interaction_no: (experiment type, source, sorted loci)} for one organism (_B alleles as _A)."""
 
     def build():
         names = gl._names(db, organism_no)
         members = defaultdict(set)
-        experiment = {}
-        for interaction_no, feature_no, experiment_type in (
-            db.query(FeatInteract.interaction_no, FeatInteract.feature_no, Interaction.experiment_type)
+        about = {}
+        for interaction_no, feature_no, experiment_type, source in (
+            db.query(FeatInteract.interaction_no, FeatInteract.feature_no, Interaction.experiment_type,
+                     Interaction.source)
             .join(Interaction, Interaction.interaction_no == FeatInteract.interaction_no)
             .join(Feature, Feature.feature_no == FeatInteract.feature_no)
             .filter(Feature.organism_no == organism_no)
         ):
             name = names.by_no.get(feature_no, ("",))[0]
             members[interaction_no].add(names.feature_no(name) or feature_no)
-            experiment[interaction_no] = experiment_type
+            about[interaction_no] = (experiment_type, source)
+        return {no: (*about[no], tuple(sorted(genes))) for no, genes in members.items()}
+
+    return gl._cached(("interaction_records", organism_no), build)
+
+
+def _interaction_pairs(db: Session, organism_no: int) -> dict[tuple[str, int, int], dict]:
+    """{(kind, gene1, gene2): {"count", "experiments"}} with gene1 < gene2, for one organism."""
+
+    def build():
         pairs: dict[tuple[str, int, int], dict] = {}
-        for interaction_no, genes in members.items():
-            genes = sorted(genes)
-            kind = interaction_kind(experiment[interaction_no])
+        for experiment_type, _, genes in interaction_records(db, organism_no).values():
+            kind = interaction_kind(experiment_type)
             for i, g1 in enumerate(genes):
                 for g2 in genes[i + 1:]:
                     pair = pairs.setdefault((kind, g1, g2), {"count": 0, "experiments": set()})
                     pair["count"] += 1
-                    pair["experiments"].add(experiment[interaction_no])
+                    pair["experiments"].add(experiment_type)
         return pairs
 
     return gl._cached(("interaction_pairs", organism_no), build)

@@ -43,6 +43,10 @@ class GoSlimMapperRequest(BaseModel):
         default=None,
         description="Annotation types to include: manually_curated, high_throughput, computational"
     )
+    genome_counts: bool = Field(
+        default=False,
+        description="Also count each term's genes in the whole genome (genome_count, genome_total)"
+    )
 
 
 class MappedGene(BaseModel):
@@ -63,6 +67,8 @@ class MappedSlimTerm(BaseModel):
     gene_count: int  # Number of genes mapped to this term
     total_genes: int  # Total genes with GO annotations
     frequency_percent: float  # (gene_count / total_genes) * 100
+    genome_count: Optional[int] = None  # genes of the genome mapped to this term (genome_counts)
+    genome_frequency_percent: Optional[float] = None  # (genome_count / genome_total) * 100
 
     # Genes
     genes: list[MappedGene] = []
@@ -82,6 +88,7 @@ class GoSlimMapperResult(BaseModel):
     go_set_name: str
     go_aspect: str
     annotation_types_used: list[str] = []
+    genome_total: Optional[int] = None  # genes of the genome with GO annotations in the aspect (genome_counts)
 
     # Results
     mapped_terms: list[MappedSlimTerm] = []  # Terms with at least one gene

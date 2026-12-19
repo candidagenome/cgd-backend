@@ -1,17 +1,22 @@
 """
-Gene List Workbench Router - regulator and protein domain enrichment, and
-gene lists from a regulator's targets, a protein domain or a paper.
+Gene List Workbench Router - regulator and protein domain enrichment, gene
+lists from a regulator's targets, a protein domain or a paper, the network,
+and the Genes, Interactions and Chromosome map tabs.
 """
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
-from cgd.api.services import gene_list_network_service, gene_list_service
+from cgd.api.services import gene_list_details_service, gene_list_network_service, gene_list_service
 from cgd.db.deps import get_db
 from cgd.schemas.gene_list_schema import (
+    ChromosomeMapResponse,
     GeneListEnrichmentRequest,
     GeneListEnrichmentResponse,
+    GeneListInteractionsResponse,
+    GeneListRequest,
+    GeneTableResponse,
     ListSourceGenesResponse,
     ListSourceTermsResponse,
     NetworkRequest,
@@ -109,3 +114,25 @@ def coexpressed_genes(
 ):
     """A gene and its top co-expressed genes across CGD's RNA-seq studies (best first)."""
     return gene_list_network_service.coexpressed_genes(db, gene, organism_no, top)
+
+
+@router.post("/genes", response_model=GeneTableResponse)
+def gene_table(request: GeneListRequest, db: Session = Depends(get_db)):
+    """
+    One row per list gene: identifiers, description, location, GO terms by
+    aspect, phenotypes, interaction partner counts, regulators and targets,
+    InterPro domains and Literature Guide paper count.
+    """
+    return gene_list_details_service.gene_table(db, request)
+
+
+@router.post("/interactions", response_model=GeneListInteractionsResponse)
+def list_interactions(request: GeneListRequest, db: Session = Depends(get_db)):
+    """Each list gene's interaction partners, one row per gene, partner and kind (physical or genetic)."""
+    return gene_list_details_service.list_interactions(db, request)
+
+
+@router.post("/chromosome-map", response_model=ChromosomeMapResponse)
+def chromosome_map(request: GeneListRequest, db: Session = Depends(get_db)):
+    """The organism's chromosomes (or contigs) with their lengths, and the list genes' coordinates."""
+    return gene_list_details_service.chromosome_map(db, request)

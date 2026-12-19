@@ -6,6 +6,7 @@ with Python regex fallback when binary is unavailable.
 """
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
 import subprocess
@@ -730,6 +731,63 @@ def run_patmatch_search(
             error=f"Dataset file not available: {dataset_config.display_name}",
         )
 
+    subset_file = None
+    if request.feature_names:
+        subset_file, kept = _subset_fasta(dataset_config.fasta_file, request.feature_names)
+        if not kept:
+            os.unlink(subset_file)
+            return PatmatchSearchResponse(
+                success=False,
+                error=f"None of the genes are in the dataset {dataset_config.display_name}",
+            )
+        dataset_config = dataclasses.replace(
+            dataset_config,
+            fasta_file=subset_file,
+            display_name=f"{dataset_config.display_name} ({kept} sequences of the gene list)",
+        )
+
+    try:
+        return _search_dataset(db, request, pattern, dataset_config)
+    finally:
+        if subset_file and os.path.exists(subset_file):
+            os.unlink(subset_file)
+
+
+def _allele_base(name: str) -> str:
+    """A sequence or gene name without a C. albicans _A/_B allele suffix, upper case."""
+    name = name.strip().upper()
+    return name[:-2] if name.endswith(("_A", "_B")) else name
+
+
+def _subset_fasta(fasta_file: str, feature_names: List[str]) -> Tuple[str, int]:
+    """
+    Write the records of fasta_file whose name is one of feature_names (either
+    C. albicans allele) to a temporary FASTA file.
+
+    Returns: (temp file path, number of records written); the caller removes the file.
+    """
+    wanted = {_allele_base(n) for n in feature_names if n.strip()}
+    fd, path = tempfile.mkstemp(suffix='.fasta')
+    kept = 0
+    keep = False
+    with os.fdopen(fd, 'w') as out, open(fasta_file, 'r') as f:
+        for line in f:
+            if line.startswith('>'):
+                header = line[1:].split()
+                keep = bool(header) and _allele_base(header[0]) in wanted
+                kept += keep
+            if keep:
+                out.write(line)
+    return path, kept
+
+
+def _search_dataset(
+    db,
+    request: PatmatchSearchRequest,
+    pattern: str,
+    dataset_config: DatasetConfig,
+) -> PatmatchSearchResponse:
+    """Search one dataset (or a gene list's part of it) for the pattern."""
     # Validate pattern type matches dataset
     expected_type = SchemaPatternType(dataset_config.pattern_type.value)
     if expected_type != request.pattern_type:

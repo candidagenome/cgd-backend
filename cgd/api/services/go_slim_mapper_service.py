@@ -6,12 +6,14 @@ Maps a list of genes to broader GO Slim terms via direct or indirect
 """
 from __future__ import annotations
 
+import time
 from collections import defaultdict
 from typing import Optional
 
 from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
+from cgd.api.services.gene_list_service import _names as gene_list_names
 from cgd.models.models import (
     Alias,
     Feature,
@@ -330,6 +332,70 @@ def _get_slim_term_go_nos(
     return {go_no for go_no, goid in results}
 
 
+_GENOME_CACHE_SECONDS = 600
+_genome_cache: dict[tuple, tuple[float, tuple[dict[int, int], int]]] = {}
+
+
+def _genome_slim_counts(
+    db: Session,
+    organism_no: int,
+    aspect: str,
+    annotation_types: Optional[list[str]],
+    slim_term_go_nos: set[int],
+) -> tuple[dict[int, int], int]:
+    """
+    ({slim go_no: genes of the genome mapped to it}, genes of the genome with
+    GO annotations in the aspect), mapped as a gene list is.
+
+    Genes are loci: C. albicans _B alleles count as their _A twin and
+    Assembly 21 (orf19) records are left out. Cached per organism, aspect,
+    annotation types and slim terms.
+    """
+    key = (organism_no, aspect.upper(), tuple(sorted(annotation_types or [])), frozenset(slim_term_go_nos))
+    hit = _genome_cache.get(key)
+    if hit and time.time() - hit[0] < _GENOME_CACHE_SECONDS:
+        return hit[1]
+
+    names = gene_list_names(db, organism_no)
+    query = (
+        db.query(GoAnnotation.feature_no, GoAnnotation.go_no)
+        .join(Go, Go.go_no == GoAnnotation.go_no)
+        .join(Feature, Feature.feature_no == GoAnnotation.feature_no)
+        .filter(Feature.organism_no == organism_no)
+        .filter(Go.go_aspect == aspect.upper())
+    )
+    for f in _build_annotation_filters(annotation_types):
+        query = query.filter(f)
+
+    locus_go_nos: dict[int, set[int]] = defaultdict(set)
+    for feature_no, go_no in query.all():
+        name = names.by_no.get(feature_no, ("",))[0]
+        if not name or name.lower().startswith("orf19"):
+            continue
+        locus_go_nos[names.feature_no(name) or feature_no].add(go_no)
+
+    ancestors: dict[int, set[int]] = defaultdict(set)
+    all_go_nos = list({g for go_nos in locus_go_nos.values() for g in go_nos})
+    for chunk in _chunk_list(all_go_nos):
+        for child_go_no, ancestor_go_no in (
+            db.query(GoPath.child_go_no, GoPath.ancestor_go_no).filter(GoPath.child_go_no.in_(chunk))
+        ):
+            ancestors[child_go_no].add(ancestor_go_no)
+
+    counts: dict[int, int] = defaultdict(int)
+    for go_nos in locus_go_nos.values():
+        reached = set()
+        for go_no in go_nos:
+            reached.add(go_no)
+            reached |= ancestors.get(go_no, set())
+        for slim_go_no in reached & slim_term_go_nos:
+            counts[slim_go_no] += 1
+
+    value = (dict(counts), len(locus_go_nos))
+    _genome_cache[key] = (time.time(), value)
+    return value
+
+
 def run_go_slim_mapper(
     db: Session,
     request: GoSlimMapperRequest,
@@ -460,6 +526,12 @@ def run_go_slim_mapper(
             for go in go_records:
                 slim_term_details[go.go_no] = go
 
+    genome_counts, genome_total = ({}, None)
+    if request.genome_counts:
+        genome_counts, genome_total = _genome_slim_counts(
+            db, request.organism_no, request.go_aspect, request.annotation_types, slim_term_go_nos,
+        )
+
     # Build mapped terms
     mapped_terms = []
     for slim_go_no in sorted(slim_term_to_genes.keys()):
@@ -483,6 +555,11 @@ def run_go_slim_mapper(
             gene_count=gene_count,
             total_genes=total_genes_with_go,
             frequency_percent=round(frequency, 2),
+            genome_count=genome_counts.get(slim_go_no, 0) if request.genome_counts else None,
+            genome_frequency_percent=(
+                round(genome_counts.get(slim_go_no, 0) / genome_total * 100, 2)
+                if request.genome_counts and genome_total else None
+            ),
             genes=genes,
         ))
 
@@ -509,6 +586,7 @@ def run_go_slim_mapper(
         go_set_name=request.go_set_name,
         go_aspect=request.go_aspect,
         annotation_types_used=request.annotation_types or [],
+        genome_total=genome_total,
         mapped_terms=mapped_terms,
         other_genes=other_genes,
         not_annotated_genes=not_annotated_genes,
