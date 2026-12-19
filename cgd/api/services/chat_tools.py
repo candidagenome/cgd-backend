@@ -349,23 +349,67 @@ def get_go_term(db: Session, goid: str) -> dict:
     }
 
 
+def _short_citation(citation: Optional[str]) -> str:
+    """'Wang Q et al. (2025) Genome analysis...' -> 'Wang et al. 2025'."""
+    m = re.match(r"\s*([A-Z][\w'-]+).*?\((\d{4})\)", citation or "")
+    return f"{m.group(1)} et al. {m.group(2)}" if m else (citation or "")
+
+
+def _study_summary(st: dict, counts: dict) -> str:
+    """
+    One sentence per study with its numbers and its own definitions, so the model cannot pair one study's
+    counts with another study's core-gene rule (definitions differ between studies).
+    """
+    isolates = st.get("isolate_count") or 0
+    ref = st.get("reference_strain") or "reference"
+    definition = st.get("core_definition")
+    source = ", ".join(x for x in (_short_citation(st.get("citation")), f"{isolates:,} isolates") if x)
+    head = f"{st.get('species')} ({source})"
+    parts = []
+    if st.get("section") == "pangenome":
+        if counts.get("genes"):
+            parts.append(f"{counts['genes']:,} genes in total")
+        if counts.get("core") is not None:
+            parts.append(f"{counts['core']:,} core genes" + (f", defined as {definition}" if definition else ""))
+        if counts.get("accessory") is not None:
+            parts.append(f"{counts['accessory']:,} accessory genes")
+        if counts.get("not_in_reference"):
+            parts.append(f"{counts['not_in_reference']:,} genes not in the {ref} reference genome")
+        return f"{head} pangenome: " + "; ".join(parts) + "."
+    if counts.get("with_stop_codons"):
+        parts.append(f"{counts['with_stop_codons']:,} {ref} genes have a premature stop codon in at least one "
+                     "isolate")
+    if counts.get("duplicated") is not None:
+        parts.append(f"copy number of {counts.get('genes', 0):,} genes or gene families; "
+                     f"{counts['duplicated']:,} are duplicated in at least one isolate")
+        if definition and counts.get("core") is not None:
+            parts.append(f"{counts['core']:,} meet the study's presence rule ({definition})")
+    return f"{head} strain variation: " + ("; ".join(parts) or "see the study page") + "."
+
+
 def get_pangenome_studies(db: Session, organism: Optional[str] = None) -> dict:
-    """Pangenome and strain-variation studies loaded in CGD, with isolate counts and core/accessory gene numbers."""
-    studies = _as_dict(pangenome_service.list_studies(db)).get("studies") or []
+    """Pangenome and strain-variation studies loaded in CGD: one summary sentence per study, title and page link."""
+    all_studies = _as_dict(pangenome_service.list_studies(db)).get("studies") or []
+    studies = all_studies
     if organism:
         studies = [st for st in studies if _pick_organisms({st.get("species") or "": 1}, organism)]
+    if not studies:
+        species = sorted({st.get("species") for st in all_studies if st.get("species")})
+        return {"studies": [], "message": f"CGD has no pangenome or strain-variation study for {organism}. "
+                                          f"Species with studies: {', '.join(species)}."}
+    # The summary carries every number with its own definition (a strain-variation "core" is only that study's
+    # presence rule), so the counts are not repeated as separate fields the model could mix up between studies
     out = []
     for st in studies:
         page = "/pangenome" if st.get("section") == "pangenome" else "/strain-variation"
         counts = {k: v for k, v in (st.get("counts") or {}).items() if v not in (None, 0)}
-        out.append({
-            "title": st.get("title"), "species": st.get("species"), "reference_strain": st.get("reference_strain"),
-            "kind": "pangenome" if st.get("section") == "pangenome" else "strain variation",
-            "isolates": st.get("isolate_count"), "core_definition": st.get("core_definition"),
-            "gene_counts": counts, "citation": st.get("citation"),
-            "link": f"{page}/{st['study_id']}",
-        })
-    return {"studies": out, "pangenome_page": "/pangenome", "strain_variation_page": "/strain-variation"}
+        out.append({"summary": _study_summary(st, counts), "title": st.get("title"),
+                    "link": f"{page}/{st['study_id']}"})
+    return {
+        "note": "Each study defines core genes in its own way. Report a study's numbers and definition as given "
+                "in its summary; do not convert them to percentages or combine studies.",
+        "studies": out, "pangenome_page": "/pangenome", "strain_variation_page": "/strain-variation",
+    }
 
 
 def get_genome_versions(db: Session, organism: Optional[str] = None, limit: int = 6) -> dict:
@@ -501,7 +545,8 @@ TOOLS: dict[str, tuple[Callable, dict]] = {
     "get_pangenome_studies": (get_pangenome_studies, {
         "description": "Pangenome and strain-variation studies in CGD (C. auris, C. glabrata, C. parapsilosis): "
                        "number of isolates, core and accessory gene counts, copy number or stop codon data, "
-                       "citation and page link.",
+                       "citation and page link. Each study has its own core-gene definition: quote the study's "
+                       "summary rather than recalculating it.",
         "parameters": {"type": "object", "properties": {"organism": ORGANISM_ARG}},
     }),
     "get_genome_versions": (get_genome_versions, {

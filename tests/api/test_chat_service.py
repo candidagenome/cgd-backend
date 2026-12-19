@@ -273,7 +273,46 @@ class TestNewLookups:
         monkeypatch.setattr(chat_tools.pangenome_service, "list_studies", lambda db: studies)
         out = chat_tools.get_pangenome_studies(None, "C. parapsilosis")["studies"]
         assert [s["link"] for s in out] == ["/pangenome/ryan2025", "/strain-variation/bergin2024"]
-        assert out[0]["gene_counts"] == {"genes": 5914, "core": 5846}
+        assert out[0]["summary"].startswith("Candida parapsilosis (376 isolates) pangenome: 5,914 genes in total")
+
+    def test_pangenome_summaries_keep_each_study_definition(self, monkeypatch):
+        cite = "Wang Q et al. (2025) Genome analysis. Emerg Microbes Infect 14(1):2595789"
+        studies = {"studies": [
+            {"study_id": "wang2025", "section": "pangenome", "species": "Candida glabrata", "isolate_count": 109,
+             "reference_strain": "CBS138", "citation": cite,
+             "core_definition": "present in at least 103 of 109 isolates",
+             "counts": {"genes": 6770, "core": 4803, "accessory": 1967, "not_in_reference": 1896,
+                        "isolates_listed": 109}},
+            {"study_id": "wang2025_cnv", "section": "strain_variation", "species": "Candida glabrata",
+             "isolate_count": 109, "reference_strain": "CBS138", "citation": cite,
+             "core_definition": "present in all 109 isolates",
+             "counts": {"genes": 274, "core": 99, "accessory": 175, "duplicated": 274}},
+            {"study_id": "ryan2025_stops", "section": "strain_variation", "species": "Candida parapsilosis",
+             "isolate_count": 372, "reference_strain": "CDC317", "citation": "Ryan AP et al. (2025) Small.",
+             "counts": {"genes": 727, "core": 727, "with_stop_codons": 727}},
+        ]}
+        monkeypatch.setattr(chat_tools.pangenome_service, "list_studies", lambda db: studies)
+        out = chat_tools.get_pangenome_studies(None)
+        pan, cnv, stops = out["studies"]
+        assert pan["summary"] == (
+            "Candida glabrata (Wang et al. 2025, 109 isolates) pangenome: 6,770 genes in total; 4,803 core genes, "
+            "defined as present in at least 103 of 109 isolates; 1,967 accessory genes; 1,896 genes not in the "
+            "CBS138 reference genome.")
+        assert set(pan) == {"summary", "title", "link"}
+        assert "274 are duplicated in at least one isolate" in cnv["summary"]
+        assert "99 meet the study's presence rule (present in all 109 isolates)" in cnv["summary"]
+        assert stops["summary"] == ("Candida parapsilosis (Ryan et al. 2025, 372 isolates) strain variation: "
+                                    "727 CDC317 genes have a premature stop codon in at least one isolate.")
+        assert "percentages" in out["note"]
+
+    def test_pangenome_species_without_studies(self, monkeypatch):
+        studies = {"studies": [{"study_id": "xu2025", "section": "pangenome", "species": "Candida auris",
+                                "counts": {}}]}
+        monkeypatch.setattr(chat_tools.pangenome_service, "list_studies", lambda db: studies)
+        out = chat_tools.get_pangenome_studies(None, "albicans")
+        assert out["studies"] == []
+        assert out["message"] == ("CGD has no pangenome or strain-variation study for albicans. "
+                                  "Species with studies: Candida auris.")
 
     def test_genome_versions_keep_sequence_releases(self, monkeypatch):
         config = {"seq_sources": [{"seq_source": "C_albicans_SC5314"}, {"seq_source": "C_auris_B8441"}]}
