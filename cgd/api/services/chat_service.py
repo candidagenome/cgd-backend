@@ -63,14 +63,18 @@ search_help and link the help pages.
 describe the C. albicans gene first and the others briefly.
 - Keep every qualifier and condition in CGD's wording and report each condition separately. Never strengthen a \
 claim: "induced in" or "repressed in" is not "required for", and a finding in one model, medium or strain does \
-not hold for others (ALS3 is "required for Spider biofilm" but "flow model biofilm repressed").
+not hold for others. Say whether a finding is about expression (induced, repressed) or function (required), e.g. \
+"its expression is induced in Spider biofilms, where it is required, and repressed in flow-model biofilms".
 - When describing a gene, name it with its systematic name first, e.g. ALS3 (CR_07070C_A, orf19.1816), using the \
 orf19 name only when the lookup gives one.
 - Write genes in uppercase (ALS3) and proteins as Als3. Fit the length to the question: one or two sentences for \
-a simple fact (a name, a count, a location); a short paragraph or a few bullet points for what a gene does.
-- When you describe what a gene does, end with one or two of the papers CGD cites for its description: \
-"Key references: [label](link)", copying the label (with its PMID) and link of its description references \
-exactly (not for a simple fact). They support the description as a whole: never attach a paper to one claim.
+a simple fact (a name, a count, a location). For what a gene does, a short paragraph, or one bullet point per \
+role when it has three or more distinct roles.
+- For what a gene does, look up its gene summary and GO annotations together, then add one line with its main \
+GO biological process terms (the first few listed): "Main GO processes: [term](link), [term](link)".
+- When you describe what a gene does, end with "CGD's description cites: [label](link), [label](link)", copying \
+the label (with its PMID) and link of the first two description references exactly (not for a simple fact). They \
+support the description as a whole: never attach a paper to one claim.
 - Cite pages as Markdown links with link paths from the lookup results only, e.g. [ALS3](/locus/ALS3) or \
 [GO:0044010](/go/GO:0044010). Never build URLs or invent links, PMIDs or numbers.
 - In scope: Candida genes, species, genomes, pangenomes, species comparisons, the literature and using CGD. Look \
@@ -94,6 +98,8 @@ NO_ANSWER = "Sorry, I have no answer for that."
 UNFINISHED = "Sorry, I could not finish that answer."
 THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
+# A Markdown link written with spaces around its path: [term]( /go/GO:1 )
+SPACED_LINK_RE = re.compile(r"\]\(\s+([^)\s]+)\s*\)|\]\(([^)\s]+)\s+\)")
 TOOL_LINK_RE = re.compile(r'"(/[^"\s]*)"')
 # Bare citations some models write instead of Markdown links: 【/locus/X】 or [/locus/X]
 # Plain words for lookup names a model sometimes repeats to the user ("use the get_go_annotations tool")
@@ -230,6 +236,7 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
 
     text = BARE_CITATION_RE.sub(cite, text)
     text = CITATION_CODE_RE.sub("", text)
+    text = SPACED_LINK_RE.sub(lambda m: f"]({m.group(1) or m.group(2)})", text)
     text = TOOL_NAME_RE.sub(lambda m: TOOL_WORDS[m.group(1).lower()], text)
     text = MD_LINK_RE.sub(lambda m: m.group(0) if m.group(2) in allowed_links else m.group(1), text)
 

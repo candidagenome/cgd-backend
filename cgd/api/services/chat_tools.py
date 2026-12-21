@@ -289,13 +289,16 @@ def get_gene(db: Session, gene: str, organism: Optional[str] = None) -> dict:
 
 def _description_references(d: dict) -> dict:
     """
-    The papers CGD cites for a gene's description (the numbered citations after its headline), newest first.
-    They support the description as a whole; CGD does not record which paper backs which phrase.
+    The papers CGD cites for a gene's description (the numbered citations after its headline): the newest and
+    the oldest first, so the first two span the gene's history, then the rest newest first. They support the
+    description as a whole; CGD does not record which paper backs which phrase.
     """
     cited = d.get("cited_references") or []
     numbers = dict.fromkeys(int(n) for n in REF_NUMBER_RE.findall(d.get("headline_with_refs") or ""))
     refs = [cited[n - 1] for n in numbers if 0 < n <= len(cited)]
     refs.sort(key=lambda r: r.get("year") or 0, reverse=True)
+    if len(refs) > 2:
+        refs.insert(1, refs.pop())
     return {
         "orf19_name": d.get("assembly_21_identifier"),
         "description_reference_count": len(refs),
@@ -330,7 +333,8 @@ def get_go_annotations(db: Session, gene: str, organism: Optional[str] = None,
             t["evidence"].add((ann.get("evidence") or {}).get("code"))
             t["references"] += len(ann.get("references") or [])
         grouped = defaultdict(list)
-        for t in terms.values():
+        # Best-supported terms first: they are the gene's main GO terms and survive a cut at MAX_RESULT_CHARS
+        for t in sorted(terms.values(), key=lambda t: -t["references"]):
             t["evidence"] = sorted(e for e in t["evidence"] if e)
             grouped[t.pop("aspect")].append(t)
         out[org] = {"gene_link": f"/locus/{gene}", "go_page": f"/locus/{gene}?tab=go", **dict(grouped)}

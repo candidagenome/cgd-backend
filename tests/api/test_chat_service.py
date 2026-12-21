@@ -498,8 +498,9 @@ class TestSources:
         assert out["orf19_name"] == "orf19.1816"
         assert out["description_reference_count"] == 3
         assert out["description_references"][0] == {"label": "Author5 et al. 2005, PMID 105", "link": "/reference/CAL5"}
+        # Newest, oldest, then the rest newest first
         links = [r["link"] for r in out["description_references"]]
-        assert links == ["/reference/CAL5", "/reference/CAL3", "/reference/CAL1"]
+        assert links == ["/reference/CAL5", "/reference/CAL1", "/reference/CAL3"]
         assert out["literature_page"] == "/locus/CR_07070C_A?tab=literature"
 
     def test_gene_sources_link_the_locus_page_tabs(self):
@@ -537,3 +538,18 @@ class TestSources:
         ])
         sources = chat_service.chat(None, ask("ALS3 GO?")).sources
         assert [(s.label, s.link) for s in sources] == [("ALS3 GO annotations", "/locus/ALS3?tab=go")]
+
+    def test_go_terms_best_supported_first(self, monkeypatch):
+        def ann(goid, refs):
+            return {"term": {"goid": goid, "display_name": goid, "aspect": "P"}, "evidence": {"code": "IMP"},
+                    "references": [{}] * refs}
+        details = {"annotations": [ann("GO:1", 1), ann("GO:2", 4), ann("GO:3", 2)]}
+        monkeypatch.setattr(chat_tools.locus_service, "get_locus_go_details",
+                            lambda db, gene: {"results": {"Candida albicans SC5314": details}})
+        out = chat_tools.get_go_annotations(None, "ALS3")["Candida albicans SC5314"]
+        assert [t["goid"] for t in out["biological_process"]] == ["GO:2", "GO:3", "GO:1"]
+
+
+def test_links_with_spaces_around_the_path_are_repaired():
+    reply = chat_service._clean_reply("GO: [cell adhesion]( /go/GO:0007155 ), [x]( /go/GO:1)", {"/go/GO:0007155"})
+    assert reply == "GO: [cell adhesion](/go/GO:0007155), x"
