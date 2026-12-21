@@ -183,6 +183,24 @@ class TestProviderRateLimit:
         assert json.loads(resp.body) == {"detail": "busy", "retry_after": 30}
 
 
+class TestEmptyAnswer:
+    def test_empty_final_message_after_lookups_asks_for_the_answer(self, enabled, monkeypatch):
+        monkeypatch.setattr(chat_tools, "run_tool_with_tables", lambda db, name, args: ("{}", []))
+        seen = scripted_model(monkeypatch, [
+            {"content": "", "tool_calls": [tool_call("get_gene", {"gene": "ALS3"})]},
+            {"content": "<think>only reasoning</think>"},
+            {"content": "ALS3 is an adhesin."},
+        ])
+        assert chat_service.chat(None, ask("ALS3?")).reply == "ALS3 is an adhesin."
+        assert seen[-1][-1]["content"] == chat_service.FINAL_ANSWER_REQUEST
+
+    def test_empty_reply_without_lookups_is_not_retried_or_cached(self, enabled, monkeypatch):
+        seen = scripted_model(monkeypatch, [{"content": ""}, {"content": "Hello."}])
+        assert chat_service.chat(None, ask("hi")).reply == chat_service.NO_ANSWER
+        assert len(seen) == 1
+        assert chat_service.chat(None, ask("hi")).reply == "Hello."
+
+
 class TestHistory:
     def test_long_earlier_answers_are_shortened(self, enabled, monkeypatch):
         seen = scripted_model(monkeypatch, [{"content": "Fine."}])

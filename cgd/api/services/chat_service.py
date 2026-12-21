@@ -26,8 +26,17 @@ from cgd.core.settings import settings
 from cgd.schemas.chat_schema import ChatMessage, ChatResponse, GeneTable, ToolUse
 
 logger = logging.getLogger(__name__)
+# The API does not configure logging, so give this logger its own handler: its INFO lines (model token
+# counts per call) then reach the service log alongside the warnings
+if not logger.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(name)s %(levelname)s: %(message)s"))
+    logger.addHandler(_handler)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
 
-MAX_TOOL_ROUNDS = 6
+# Each round resends the whole conversation, so rounds are what a question costs most
+MAX_TOOL_ROUNDS = 4
 MAX_HISTORY_MESSAGES = 6
 # Earlier answers sent back with a follow-up are cut to this length (they are resent on every model call)
 MAX_HISTORY_REPLY_CHARS = 1200
@@ -46,6 +55,8 @@ think CGD is incomplete. If they find nothing relevant, say CGD has no data on i
 - Look up before answering about any gene, GO term, phenotype or paper. To find genes by function use find_genes \
 (try two or three wordings) and genes_with_go_term; use search_cgd for unrecognized names. One empty search does \
 not mean CGD lacks the data.
+- Make the lookups you need together, several in one step, not one after another. For questions about many \
+genes, look up at most three example genes in detail.
 - For questions about CGD itself (its pages and tools, downloads, species, nomenclature, policies, citing CGD) use \
 search_help and link the help pages.
 - Gene names are shared between species: pass the species named in the question as the organism; otherwise \
@@ -64,6 +75,10 @@ from the earlier reply.
 Markdown tables): summarize, give the total and name at most five genes.
 - Never mention tool or function names; describe what you looked up in plain words. /no_think"""
 
+FINAL_ANSWER_REQUEST = "Answer now using only the lookup results above."
+# Replies shown when the model gave no answer; never cached, so the next asker gets a fresh try
+NO_ANSWER = "Sorry, I have no answer for that."
+UNFINISHED = "Sorry, I could not finish that answer."
 THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
 TOOL_LINK_RE = re.compile(r'"(/[^"\s]*)"')
@@ -246,7 +261,7 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
         if cached is not None:
             return cached.model_copy(update={"cached": True})
     response = _answer(db, history)
-    if cache_key:
+    if cache_key and response.reply not in (NO_ANSWER, UNFINISHED):
         answer_cache.set(cache_key, response, settings.chat_cache_seconds)
     return response
 
@@ -274,8 +289,12 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
         message = _call_model(messages, tools)
         calls = message.get("tool_calls") or []
         if not calls:
-            return _response(message.get("content"), "Sorry, I have no answer for that.", used, links, gene_links,
-                             tables)
+            content = message.get("content")
+            if not THINK_RE.sub("", content or "").strip() and used:
+                # Some models end with only their hidden reasoning after the lookups: ask once for the answer
+                messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
+                content = _call_model(messages, None).get("content")
+            return _response(content, NO_ANSWER, used, links, gene_links, tables)
         messages.append({"role": "assistant", "content": message.get("content") or "", "tool_calls": calls})
         for i, call in enumerate(calls):
             name = call.get("function", {}).get("name", "")
@@ -288,7 +307,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
                              "name": name, "content": result})
 
     # Out of lookup rounds: ask for an answer from what has been gathered
-    messages.append({"role": "user", "content": "Answer now using only the lookup results above."})
+    messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
     message = _call_model(messages, None)
-    return _response(message.get("content"), "Sorry, I could not finish that answer.", used, links, gene_links,
+    return _response(message.get("content"), UNFINISHED, used, links, gene_links,
                      tables)
