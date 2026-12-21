@@ -42,6 +42,9 @@ MAX_WORKBENCH_URL_GENES = 300
 # When the page shows a list as a table, the model gets only its first genes (so it summarizes instead of
 # retyping the list, which the user already sees) and this note
 TABLE_MODEL_ROWS = 8
+# Papers cited for a gene's description that the model gets (newest first)
+DESCRIPTION_REFERENCES = 4
+REF_NUMBER_RE = re.compile(r'href="#ref(\d+)"')
 TABLE_NOTE = ("The user already sees the full gene list as a table below your answer, so the genes here are only "
               "the first few. Do not list or tabulate the genes: summarize in a few sentences, give the total, and "
               "name at most five notable genes.")
@@ -279,8 +282,30 @@ def get_gene(db: Session, gene: str, organism: Optional[str] = None) -> dict:
                 for o in (d.get("candida_orthologs") or [])[:8]
             ],
             "link": _locus_link(d, gene),
+            **_description_references(d),
         }
     return out
+
+
+def _description_references(d: dict) -> dict:
+    """
+    The papers CGD cites for a gene's description (the numbered citations after its headline), newest first.
+    They support the description as a whole; CGD does not record which paper backs which phrase.
+    """
+    cited = d.get("cited_references") or []
+    numbers = dict.fromkeys(int(n) for n in REF_NUMBER_RE.findall(d.get("headline_with_refs") or ""))
+    refs = [cited[n - 1] for n in numbers if 0 < n <= len(cited)]
+    refs.sort(key=lambda r: r.get("year") or 0, reverse=True)
+    return {
+        "orf19_name": d.get("assembly_21_identifier"),
+        "description_reference_count": len(refs),
+        "description_references": [
+            {"label": _short_citation(r.get("citation")) + (f", PMID {r['pubmed']}" if r.get("pubmed") else ""),
+             "link": f"/reference/{r['dbxref_id']}"}
+            for r in refs if r.get("dbxref_id")
+        ][:DESCRIPTION_REFERENCES],
+        "literature_page": f"{_locus_link(d, '')}?tab=literature",
+    }
 
 
 def get_go_annotations(db: Session, gene: str, organism: Optional[str] = None,
@@ -725,6 +750,68 @@ TOOLS: dict[str, tuple[Callable, dict]] = {
                        "required": ["goid"]},
     }),
 }
+
+
+# Per-gene lookups: (label after the gene name, result field holding the matching locus-page tab)
+GENE_SOURCES = {
+    "get_gene": ("gene summary", "link"), "get_go_annotations": ("GO annotations", "go_page"),
+    "get_phenotypes": ("phenotypes", "phenotype_page"), "get_references": ("references", "literature_page"),
+    "get_interactions": ("interactions", "interaction_page"), "get_regulation": ("regulation", "regulation_page"),
+    "get_orthologs": ("orthologs", "homology_page"),
+}
+SEARCH_SOURCES = {"search_cgd": "CGD search", "find_genes": "gene description search",
+                  "search_help": "CGD help pages"}
+
+
+def _species(organism: str) -> str:
+    """'Candida albicans SC5314' -> 'C. albicans'."""
+    words = organism.split()
+    return f"{words[0][0]}. {words[1]}" if len(words) > 1 else organism
+
+
+def sources(name: str, arguments: dict, result: str) -> list[dict]:
+    """
+    The CGD pages behind one lookup, as {label, link} for the answer's source line (link None for searches).
+    Built from the lookup's own result, so every link is one the lookup returned.
+    """
+    try:
+        data = json.loads(result)
+    except ValueError:  # a result cut at MAX_RESULT_CHARS: its page links are still in the text
+        if name not in GENE_SOURCES:
+            return []
+        label, field = GENE_SOURCES[name]
+        gene = str(arguments.get("gene", "")).upper()
+        links = dict.fromkeys(re.findall(rf'"{field}": "(/[^"]+)"', result))
+        return [{"label": f"{gene} {label}", "link": link} for link in links]
+    if not isinstance(data, dict) or data.get("error") or data.get("found") is False:
+        return []
+    if name in SEARCH_SOURCES:
+        query = arguments.get("query") or arguments.get("keywords") or ""
+        return [{"label": f"{SEARCH_SOURCES[name]}: {query}" if query else SEARCH_SOURCES[name], "link": None}]
+    if name in GENE_SOURCES:
+        label, field = GENE_SOURCES[name]
+        per_organism = {org: d for org, d in data.items() if isinstance(d, dict) and d.get(field)}
+        out = []
+        for org, d in per_organism.items():
+            gene = d.get("gene_name") or d.get("systematic_name") or str(arguments.get("gene", "")).upper()
+            species = f"{_species(org)} " if len(per_organism) > 1 else ""
+            text = f"{species}{gene} {label}"
+            if name == "get_references":
+                text += f" ({d.get('reference_count', 0):,} papers)"
+            out.append({"label": text, "link": d[field]})
+            if name == "get_gene" and d.get("description_reference_count"):
+                n = d["description_reference_count"]
+                out.append({"label": f"{species}{gene} description references ({n} paper{'s' if n != 1 else ''})",
+                            "link": d.get("literature_page")})
+        return out
+    goid = data.get("goid") or arguments.get("goid") or ""
+    pages = {
+        "get_go_term": (f"GO term {goid}", data.get("link")),
+        "genes_with_go_term": (f"genes annotated to {goid}", data.get("link")),
+        "get_pangenome_studies": ("pangenome studies", data.get("pangenome_page")),
+        "get_genome_versions": ("genome version history", data.get("link")),
+    }
+    return [{"label": pages[name][0], "link": pages[name][1]}] if name in pages else []
 
 
 def tool_schemas() -> list[dict]:

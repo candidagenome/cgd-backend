@@ -18,6 +18,12 @@ class ToolUse(BaseModel):
     arguments: dict = {}
 
 
+class Source(BaseModel):
+    """A CGD page an answer was looked up from (link None for a search)."""
+    label: str
+    link: Optional[str] = None
+
+
 class TableColumn(BaseModel):
     field: str
     header: str
@@ -36,6 +42,7 @@ class GeneTable(BaseModel):
 class ChatResponse(BaseModel):
     reply: str
     tools_used: list[ToolUse] = []
+    sources: list[Source] = []
     tables: list[GeneTable] = []
     model: str
     cached: bool = False

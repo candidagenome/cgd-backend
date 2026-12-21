@@ -480,3 +480,60 @@ class TestAnswerTables:
 def test_dashes_and_non_breaking_characters_become_plain():
     text = "EFG1 \u2014 activator; single\u2011species biofilm; C.\u202falbicans; 1\u20133 genes"
     assert chat_service._clean_reply(text, set()) == "EFG1 - activator; single-species biofilm; C. albicans; 1-3 genes"
+
+
+class TestSources:
+    def locus(self):
+        cited = [{"citation": f"Author{i} A et al. ({2000 + i}) Title", "pubmed": 100 + i, "dbxref_id": f"CAL{i}",
+                  "year": 2000 + i} for i in range(1, 6)]
+        return {"feature_name": "CR_07070C_A", "gene_name": "ALS3", "assembly_21_identifier": "orf19.1816",
+                "headline": "Adhesin", "cited_references": cited,
+                "headline_with_refs": 'Adhesin (<a href="#ref1">1</a>, <a href="#ref3">3</a>, <a href="#ref5">5</a>, '
+                                      '<a href="#ref3">3</a>, <a href="#ref9">9</a>)'}
+
+    def test_gene_summary_gives_orf19_name_and_newest_description_references(self, monkeypatch):
+        monkeypatch.setattr(chat_tools.locus_service, "get_locus_by_organism",
+                            lambda db, gene: {"results": {"Candida albicans SC5314": self.locus()}})
+        out = chat_tools.get_gene(None, "ALS3")["Candida albicans SC5314"]
+        assert out["orf19_name"] == "orf19.1816"
+        assert out["description_reference_count"] == 3
+        assert out["description_references"][0] == {"label": "Author5 et al. 2005, PMID 105", "link": "/reference/CAL5"}
+        links = [r["link"] for r in out["description_references"]]
+        assert links == ["/reference/CAL5", "/reference/CAL3", "/reference/CAL1"]
+        assert out["literature_page"] == "/locus/CR_07070C_A?tab=literature"
+
+    def test_gene_sources_link_the_locus_page_tabs(self):
+        result = json.dumps({"Candida albicans SC5314": {
+            "gene_name": "ALS3", "link": "/locus/CR_07070C_A", "description_reference_count": 3,
+            "literature_page": "/locus/CR_07070C_A?tab=literature"}})
+        assert chat_tools.sources("get_gene", {"gene": "als3"}, result) == [
+            {"label": "ALS3 gene summary", "link": "/locus/CR_07070C_A"},
+            {"label": "ALS3 description references (3 papers)", "link": "/locus/CR_07070C_A?tab=literature"},
+        ]
+
+    def test_reference_counts_and_species_when_several(self):
+        result = json.dumps({
+            "Candida albicans SC5314": {"reference_count": 1234, "literature_page": "/locus/ALS3?tab=literature"},
+            "Candida auris B8441": {"reference_count": 2, "literature_page": "/locus/ALS3?tab=literature"},
+        })
+        labels = [s["label"] for s in chat_tools.sources("get_references", {"gene": "ALS3"}, result)]
+        assert labels == ["C. albicans ALS3 references (1,234 papers)", "C. auris ALS3 references (2 papers)"]
+
+    def test_searches_failures_and_cut_results(self):
+        assert chat_tools.sources("find_genes", {"keywords": "biofilm"}, "{}") == [
+            {"label": "gene description search: biofilm", "link": None}]
+        assert chat_tools.sources("get_gene", {"gene": "X"}, json.dumps({"found": False, "message": "No"})) == []
+        cut = '{"Candida albicans SC5314": {"go_page": "/locus/ALS3?tab=go", "biological_process": [..." [truncated]'
+        assert chat_tools.sources("get_go_annotations", {"gene": "als3"}, cut) == [
+            {"label": "ALS3 GO annotations", "link": "/locus/ALS3?tab=go"}]
+
+    def test_answer_carries_sources_once_each(self, enabled, monkeypatch):
+        result = json.dumps({"Candida albicans SC5314": {"go_page": "/locus/ALS3?tab=go"}})
+        monkeypatch.setattr(chat_tools, "run_tool_with_tables", lambda db, name, args: (result, []))
+        scripted_model(monkeypatch, [
+            {"content": "", "tool_calls": [tool_call("get_go_annotations", {"gene": "ALS3"}),
+                                           tool_call("get_go_annotations", {"gene": "ALS3"}, "c2")]},
+            {"content": "ALS3 is an adhesin."},
+        ])
+        sources = chat_service.chat(None, ask("ALS3 GO?")).sources
+        assert [(s.label, s.link) for s in sources] == [("ALS3 GO annotations", "/locus/ALS3?tab=go")]

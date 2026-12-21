@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 
 from cgd.api.services import chat_tools
 from cgd.core.settings import settings
-from cgd.schemas.chat_schema import ChatMessage, ChatResponse, GeneTable, ToolUse
+from cgd.schemas.chat_schema import ChatMessage, ChatResponse, GeneTable, Source, ToolUse
 
 logger = logging.getLogger(__name__)
 # The API does not configure logging, so give this logger its own handler: its INFO lines (model token
@@ -61,7 +61,16 @@ genes, look up at most three example genes in detail.
 search_help and link the help pages.
 - Gene names are shared between species: pass the species named in the question as the organism; otherwise \
 describe the C. albicans gene first and the others briefly.
-- Write genes in uppercase (ALS3) and proteins as Als3. Be concise: a short paragraph or a few bullet points.
+- Keep every qualifier and condition in CGD's wording and report each condition separately. Never strengthen a \
+claim: "induced in" or "repressed in" is not "required for", and a finding in one model, medium or strain does \
+not hold for others (ALS3 is "required for Spider biofilm" but "flow model biofilm repressed").
+- When describing a gene, name it with its systematic name first, e.g. ALS3 (CR_07070C_A, orf19.1816), using the \
+orf19 name only when the lookup gives one.
+- Write genes in uppercase (ALS3) and proteins as Als3. Fit the length to the question: one or two sentences for \
+a simple fact (a name, a count, a location); a short paragraph or a few bullet points for what a gene does.
+- When you describe what a gene does, end with one or two of the papers CGD cites for its description: \
+"Key references: [label](link)", copying the label (with its PMID) and link of its description references \
+exactly (not for a simple fact). They support the description as a whole: never attach a paper to one claim.
 - Cite pages as Markdown links with link paths from the lookup results only, e.g. [ALS3](/locus/ALS3) or \
 [GO:0044010](/go/GO:0044010). Never build URLs or invent links, PMIDs or numbers.
 - In scope: Candida genes, species, genomes, pangenomes, species comparisons, the literature and using CGD. Look \
@@ -250,8 +259,9 @@ def _collect_tables(tables: list[dict], new: list[dict], links: set[str], gene_l
 
 
 def _response(content: Optional[str], fallback: str, used: list[ToolUse], links: set[str],
-              gene_links: dict, tables: list[dict]) -> ChatResponse:
+              gene_links: dict, tables: list[dict], sources: list[dict]) -> ChatResponse:
     return ChatResponse(reply=_clean_reply(content, links, gene_links) or fallback, tools_used=used,
+                        sources=[Source(**s) for s in sources],
                         tables=[GeneTable(**t) for t in tables[:MAX_TABLES]], model=settings.llm_model)
 
 
@@ -288,6 +298,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     links: set[str] = set()
     gene_links: dict[str, str] = {}
     tables: list[dict] = []
+    sources: list[dict] = []
 
     for _ in range(MAX_TOOL_ROUNDS):
         message = _call_model(messages, tools)
@@ -298,7 +309,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
                 # Some models end with only their hidden reasoning after the lookups: ask once for the answer
                 messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
                 content = _call_model(messages, None).get("content")
-            return _response(content, NO_ANSWER, used, links, gene_links, tables)
+            return _response(content, NO_ANSWER, used, links, gene_links, tables, sources)
         messages.append({"role": "assistant", "content": message.get("content") or "", "tool_calls": calls})
         for i, call in enumerate(calls):
             name = call.get("function", {}).get("name", "")
@@ -307,11 +318,11 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
             result, new_tables = chat_tools.run_tool_with_tables(db, name, args)
             links.update(TOOL_LINK_RE.findall(result))
             _collect_tables(tables, new_tables, links, gene_links)
+            sources += [s for s in chat_tools.sources(name, args, result) if s not in sources]
             messages.append({"role": "tool", "tool_call_id": call.get("id") or f"call_{len(used)}_{i}",
                              "name": name, "content": result})
 
     # Out of lookup rounds: ask for an answer from what has been gathered
     messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
     message = _call_model(messages, None)
-    return _response(message.get("content"), UNFINISHED, used, links, gene_links,
-                     tables)
+    return _response(message.get("content"), UNFINISHED, used, links, gene_links, tables, sources)
