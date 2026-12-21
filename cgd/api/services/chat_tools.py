@@ -39,9 +39,12 @@ MAX_TABLE_ROWS = 500
 FIND_GENES_MAX = 500
 # Longest list sent to the Gene List Workbench in its URL (?genes=...)
 MAX_WORKBENCH_URL_GENES = 300
-# Added to a lookup result whose full gene list the page shows as a table
-TABLE_NOTE = ("The full gene list is shown to the user as a table below your answer: summarize it and name a "
-              "few notable genes instead of listing them all.")
+# When the page shows a list as a table, the model gets only its first genes (so it summarizes instead of
+# retyping the list, which the user already sees) and this note
+TABLE_MODEL_ROWS = 8
+TABLE_NOTE = ("The user already sees the full gene list as a table below your answer, so the genes here are only "
+              "the first few. Do not list or tabulate the genes: summarize in a few sentences, give the total, and "
+              "name at most five notable genes.")
 
 
 class TTLCache:
@@ -161,6 +164,11 @@ def _with_tables(result: dict, tables: list[Optional[dict]]) -> dict:
     return result
 
 
+def _for_model(items: list, full_limit: int) -> list:
+    """The part of a gene list the model sees: a few genes when the page shows the whole list as a table."""
+    return items[:TABLE_MODEL_ROWS if len(items) >= MIN_TABLE_ROWS else full_limit]
+
+
 def _role(up: bool, down: bool, words: tuple[str, str] = ("activator", "repressor")) -> str:
     return " and ".join(w for w, on in zip(words, (up, down)) if on)
 
@@ -219,7 +227,7 @@ def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit
         "matching_genes": len(rows),
         "genes": [{"gene": g or f, "systematic_name": f, "description": (h or "")[:120], "link": f"/locus/{f}",
                    "keywords_matched": sum(w in (h or "").lower() for w in words)}
-                  for f, g, h in ranked[:limit]],
+                  for f, g, h in _for_model(ranked, limit)],
     }, [table])
 
 
@@ -240,7 +248,7 @@ def genes_with_go_term(db: Session, goid: str, organism: Optional[str] = None, l
         "goid": d.get("goid"), "term": d.get("go_term"), "organism_no": organism_no,
         "gene_count": len(genes), "includes_descendant_terms": d.get("term_count"),
         "genes": [{"gene": g.get("gene_name") or g["feature_name"], "link": f"/locus/{g['feature_name']}"}
-                  for g in genes[:limit]],
+                  for g in _for_model(genes, limit)],
         "link": f"/go/{term_id}",
     }, [table])
 
@@ -382,7 +390,8 @@ def get_interactions(db: Session, gene: str, organism: Optional[str] = None) -> 
             p["types"] = ", ".join(sorted(p["types"]))
         out[org] = {
             "curated_interaction_count": len(interactions),
-            "partners": [{"gene": p["gene"] or p["feature_name"], "types": p["types"]} for p in ordered][:40],
+            "partners": [{"gene": p["gene"] or p["feature_name"], "types": p["types"]}
+                         for p in _for_model(ordered, 40)],
             "string_predicted_partners": len(d.get("string_interactions") or []),
             "interaction_page": f"/locus/{gene}?tab=interactions",
         }
@@ -426,11 +435,14 @@ def get_regulation(db: Session, gene: str, organism: Optional[str] = None) -> di
                  "binding_evidence": r.get("binding_evidence"), "expression_evidence": r.get("expression_evidence"),
                  "activator": r.get("activator"), "repressor": r.get("repressor"),
                  "references": r.get("reference_count")}
-                for r in regulators if r.get("documented")
-            ][:25],
-            "regulator_count": len(regulators),
+                for r in _for_model(documented, 25)
+            ],
+            # Counts match the tables: documented regulators and targets (with experimental evidence); the
+            # rest are only predicted from TF binding motifs in the promoter
+            "documented_regulator_count": len(documented),
+            "predicted_only_regulator_count": len(regulators) - len(documented),
             "is_transcription_factor": bool(targets.get("targets")),
-            "target_count": len(targets.get("targets") or []),
+            "documented_target_count": len(target_genes),
             "source": (d.get("source") or {}).get("name"),
             "regulation_page": f"/locus/{gene}?tab=regulation",
         }

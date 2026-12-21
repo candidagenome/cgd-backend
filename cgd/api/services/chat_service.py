@@ -62,6 +62,8 @@ advice or diagnosis, do not call tools and reply: "I can only answer questions a
 medical questions add that CGD is a research database, not a medical resource.
 - Follow-up questions ("what evidence supports this?", "which of these have phenotypes?") need lookups too: \
 call the tools again for the genes or terms under discussion instead of answering from the earlier reply.
+- When a lookup says the user already sees the full gene list as a table, do not list or tabulate the genes \
+(never write a Markdown table): summarize in a few sentences, give the total and name at most five genes.
 - Never mention tool or function names to the user; describe what you looked up in plain words. /no_think"""
 
 THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)

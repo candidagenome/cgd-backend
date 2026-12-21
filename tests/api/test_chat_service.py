@@ -388,7 +388,14 @@ class TestGeneTables:
         assert regs["rows"][0]["role"] == "activator and repressor" and regs["rows"][0]["evidence"] == "DNA binding"
         assert tgts["total"] == 3 and tgts["rows"][0]["role"] == "repressed"
         assert tgts["workbench"] == "/gene-list-workbench?regulator=EFG1&organism=3"
-        assert result["note"] == chat_tools.TABLE_NOTE
+        assert result["note"] == chat_tools.TABLE_NOTE and list(result)[0] == "note"
+        org = result["Candida albicans SC5314"]
+        assert org["documented_regulator_count"] == 6 and org["predicted_only_regulator_count"] == 1
+        assert org["documented_target_count"] == 3
+
+    def test_model_sees_only_a_few_genes_of_a_table(self):
+        assert chat_tools._for_model(list(range(60)), 25) == list(range(chat_tools.TABLE_MODEL_ROWS))
+        assert chat_tools._for_model([1, 2, 3], 25) == [1, 2, 3]
 
     def test_run_tool_keeps_tables_out_of_the_model_text(self, monkeypatch):
         table = {"title": "T", "total": 9, "rows": []}
