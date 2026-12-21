@@ -475,3 +475,8 @@ class TestAnswerTables:
 
     def test_unknown_paths_stay_plain_text(self):
         assert chat_service._clean_reply("See /locus/MADEUP.", set()) == "See /locus/MADEUP."
+
+
+def test_dashes_and_non_breaking_characters_become_plain():
+    text = "EFG1 \u2014 activator; single\u2011species biofilm; C.\u202falbicans; 1\u20133 genes"
+    assert chat_service._clean_reply(text, set()) == "EFG1 - activator; single-species biofilm; C. albicans; 1-3 genes"

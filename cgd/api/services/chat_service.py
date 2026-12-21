@@ -76,6 +76,10 @@ Markdown tables): summarize, give the total and name at most five genes.
 - Never mention tool or function names; describe what you looked up in plain words. /no_think"""
 
 FINAL_ANSWER_REQUEST = "Answer now using only the lookup results above."
+# Typographic dashes and non-breaking hyphens/spaces models write become a plain "-" and space, so answers
+# read like the rest of CGD and copied text (gene names, "single-species") searches as typed
+PLAIN_CHARACTERS = str.maketrans({"\u2014": "-", "\u2013": "-", "\u2011": "-", "\u2010": "-",
+                                  "\u202f": " ", "\u00a0": " "})
 # Replies shown when the model gave no answer; never cached, so the next asker gets a fresh try
 NO_ANSWER = "Sorry, I have no answer for that."
 UNFINISHED = "Sorry, I could not finish that answer."
@@ -208,7 +212,7 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
     Drop the model's reasoning block and unlink any link that no lookup returned. Bold gene names from the
     lookups' gene lists (``gene_links``: upper-case name -> locus link) and plain CGD paths become links.
     """
-    text = THINK_RE.sub("", content or "").strip()
+    text = THINK_RE.sub("", content or "").strip().translate(PLAIN_CHARACTERS)
 
     def cite(m):
         path = m.group(1) or m.group(2)
