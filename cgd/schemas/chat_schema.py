@@ -18,9 +18,25 @@ class ToolUse(BaseModel):
     arguments: dict = {}
 
 
+class TableColumn(BaseModel):
+    field: str
+    header: str
+
+
+class GeneTable(BaseModel):
+    """A gene list from a lookup, shown under the answer (rows hold gene, systematic_name, description, link)."""
+    title: str
+    organism: Optional[str] = None
+    total: int = Field(description="Genes in the list; rows may hold fewer for very long lists")
+    columns: list[TableColumn]
+    rows: list[dict]
+    workbench: Optional[str] = Field(None, description="Gene List Workbench link that opens the list")
+
+
 class ChatResponse(BaseModel):
     reply: str
     tools_used: list[ToolUse] = []
+    tables: list[GeneTable] = []
     model: str
     cached: bool = False
 

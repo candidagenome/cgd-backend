@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 
 from cgd.api.services import chat_tools
 from cgd.core.settings import settings
-from cgd.schemas.chat_schema import ChatMessage, ChatResponse, ToolUse
+from cgd.schemas.chat_schema import ChatMessage, ChatResponse, GeneTable, ToolUse
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +30,8 @@ MAX_TOOL_ROUNDS = 6
 MAX_HISTORY_MESSAGES = 10
 # Wait this long at most when the provider asks us to slow down (HTTP 429) before giving up
 MAX_RETRY_WAIT_SECONDS = 20
+# Gene tables shown under one answer
+MAX_TABLES = 6
 
 SYSTEM_PROMPT = """You are the assistant of the Candida Genome Database (CGD), answering questions about \
 genes of Candida species (C. albicans, C. auris, C. glabrata, C. parapsilosis, C. dubliniensis, C. tropicalis).
@@ -80,6 +82,10 @@ TOOL_NAME_RE = re.compile(r"(?:the\s+)?`?\b(" + "|".join(sorted(TOOL_WORDS, key=
 BARE_CITATION_RE = re.compile(r"\s*(?:【\s*(/[^】\s]+)\s*】|\[(/[^\]\s]+)\](?!\())")
 # Any other 【...】 marker is a model's internal citation code (e.g. 【functions.get_gene†0】): drop it
 CITATION_CODE_RE = re.compile(r"\s*【[^】]*】")
+# A gene name in bold (**EFG1**), not already inside a link
+BOLD_NAME_RE = re.compile(r"(?<!\[)\*\*([A-Za-z][\w.-]{1,30})\*\*(?!\])")
+# A CGD page path written as plain text (/locus/EFG1?tab=regulation), not already a link
+BARE_PATH_RE = re.compile(r"(?<![\w(\[/])(/(?:locus|go|reference|pangenome|strain-variation|help)/[^\s)\]]*)")
 
 
 class ChatUnavailable(Exception):
@@ -173,8 +179,11 @@ def _parse_arguments(raw) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def _clean_reply(content: Optional[str], allowed_links: set[str]) -> str:
-    """Drop the model's reasoning block and unlink any link that no lookup returned."""
+def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Optional[dict] = None) -> str:
+    """
+    Drop the model's reasoning block and unlink any link that no lookup returned. Bold gene names from the
+    lookups' gene lists (``gene_links``: upper-case name -> locus link) and plain CGD paths become links.
+    """
     text = THINK_RE.sub("", content or "").strip()
 
     def cite(m):
@@ -185,7 +194,37 @@ def _clean_reply(content: Optional[str], allowed_links: set[str]) -> str:
     text = BARE_CITATION_RE.sub(cite, text)
     text = CITATION_CODE_RE.sub("", text)
     text = TOOL_NAME_RE.sub(lambda m: TOOL_WORDS[m.group(1).lower()], text)
-    return MD_LINK_RE.sub(lambda m: m.group(0) if m.group(2) in allowed_links else m.group(1), text)
+    text = MD_LINK_RE.sub(lambda m: m.group(0) if m.group(2) in allowed_links else m.group(1), text)
+
+    def bare_path(m):
+        path = m.group(1).rstrip(".,;:")
+        tail = m.group(1)[len(path):]
+        return f"[{path}]({path}){tail}" if path in allowed_links else m.group(0)
+
+    text = BARE_PATH_RE.sub(bare_path, text)
+    if gene_links:
+        text = BOLD_NAME_RE.sub(lambda m: f"[{m.group(1)}]({gene_links[m.group(1).upper()]})"
+                                if m.group(1).upper() in gene_links else m.group(0), text)
+    return text
+
+
+def _collect_tables(tables: list[dict], new: list[dict], links: set[str], gene_links: dict) -> None:
+    """Keep a lookup's gene tables (once each) and remember their genes' locus links."""
+    for table in new:
+        for row in table["rows"]:
+            if row.get("link"):
+                links.add(row["link"])
+                gene_links.setdefault(str(row["gene"]).upper(), row["link"])
+        key = (table["title"], table.get("organism"))
+        shown = {(t["title"], t.get("organism")) for t in tables}
+        if table["total"] >= chat_tools.MIN_TABLE_ROWS and key not in shown:
+            tables.append(table)
+
+
+def _response(content: Optional[str], fallback: str, used: list[ToolUse], links: set[str],
+              gene_links: dict, tables: list[dict]) -> ChatResponse:
+    return ChatResponse(reply=_clean_reply(content, links, gene_links) or fallback, tools_used=used,
+                        tables=[GeneTable(**t) for t in tables[:MAX_TABLES]], model=settings.llm_model)
 
 
 def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
@@ -209,27 +248,28 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     tools = chat_tools.tool_schemas()
     used: list[ToolUse] = []
     links: set[str] = set()
+    gene_links: dict[str, str] = {}
+    tables: list[dict] = []
 
     for _ in range(MAX_TOOL_ROUNDS):
         message = _call_model(messages, tools)
         calls = message.get("tool_calls") or []
         if not calls:
-            return ChatResponse(reply=_clean_reply(message.get("content"), links)
-                                or "Sorry, I have no answer for that.",
-                                tools_used=used, model=settings.llm_model)
+            return _response(message.get("content"), "Sorry, I have no answer for that.", used, links, gene_links,
+                             tables)
         messages.append({"role": "assistant", "content": message.get("content") or "", "tool_calls": calls})
         for i, call in enumerate(calls):
             name = call.get("function", {}).get("name", "")
             args = _parse_arguments(call.get("function", {}).get("arguments"))
             used.append(ToolUse(name=name, arguments=args))
-            result = chat_tools.run_tool(db, name, args)
+            result, new_tables = chat_tools.run_tool_with_tables(db, name, args)
             links.update(TOOL_LINK_RE.findall(result))
+            _collect_tables(tables, new_tables, links, gene_links)
             messages.append({"role": "tool", "tool_call_id": call.get("id") or f"call_{len(used)}_{i}",
                              "name": name, "content": result})
 
     # Out of lookup rounds: ask for an answer from what has been gathered
     messages.append({"role": "user", "content": "Answer now using only the lookup results above."})
     message = _call_model(messages, None)
-    return ChatResponse(reply=_clean_reply(message.get("content"), links)
-                        or "Sorry, I could not finish that answer.",
-                        tools_used=used, model=settings.llm_model)
+    return _response(message.get("content"), "Sorry, I could not finish that answer.", used, links, gene_links,
+                     tables)

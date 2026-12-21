@@ -16,6 +16,7 @@ import re
 import time
 from collections import Counter, OrderedDict, defaultdict
 from typing import Any, Callable, Optional
+from urllib.parse import quote
 
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
@@ -30,6 +31,17 @@ logger = logging.getLogger(__name__)
 
 MAX_RESULT_CHARS = 4000
 TOOL_CACHE_SECONDS = 3600
+# Gene lists also go to the page as tables (the model only sees a trimmed list): shorter lists stay in the
+# answer text, longer ones are cut (the Workbench link still opens the whole list where it can)
+MIN_TABLE_ROWS = 5
+MAX_TABLE_ROWS = 500
+# Most genes a description search returns
+FIND_GENES_MAX = 500
+# Longest list sent to the Gene List Workbench in its URL (?genes=...)
+MAX_WORKBENCH_URL_GENES = 300
+# Added to a lookup result whose full gene list the page shows as a table
+TABLE_NOTE = ("The full gene list is shown to the user as a table below your answer: summarize it and name a "
+              "few notable genes instead of listing them all.")
 
 
 class TTLCache:
@@ -87,6 +99,76 @@ def _locus_link(data: dict, fallback: str) -> str:
     return f"/locus/{data.get('feature_name') or fallback}"
 
 
+def _gene_details(db: Session, organism_no: Optional[int], feature_names: list[str]) -> dict[str, tuple]:
+    """Systematic name -> (feature_name, gene_name, description) for one organism's genes."""
+    names = sorted({f.upper() for f in feature_names if f})
+    if not organism_no or not names:
+        return {}
+    found = {}
+    for i in range(0, len(names), 900):  # Oracle allows at most 1000 items in an IN list
+        rows = (db.query(Feature.feature_name, Feature.gene_name, Feature.headline)
+                .filter(Feature.organism_no == organism_no,
+                        func.upper(Feature.feature_name).in_(names[i:i + 900])).all())
+        found.update({r.feature_name.upper(): (r.feature_name, r.gene_name, r.headline) for r in rows})
+    return found
+
+
+def _gene_table(db: Session, title: str, organism: Optional[str], genes: list[dict],
+                columns: Optional[list[tuple[str, str]]] = None, workbench: Optional[str] = None) -> Optional[dict]:
+    """
+    A gene list for the page to show as a table: gene (linked to its locus page), systematic name and
+    description, plus the list's own ``columns`` as (field, header). Each gene is a dict with
+    ``feature_name`` (None for a gene not in CGD), optionally ``gene`` and ``description``, and the extra fields.
+    Short lists are still returned (their links let the answer's gene names become links); the page shows
+    only lists of MIN_TABLE_ROWS or more as tables.
+    """
+    if not genes:
+        return None
+    organism_no = _organism_no(organism)
+    shown = genes[:MAX_TABLE_ROWS]
+    details = _gene_details(db, organism_no, [g["feature_name"] for g in shown
+                                              if g.get("feature_name") and not g.get("description")])
+    rows = []
+    for g in shown:
+        fn = g.get("feature_name")
+        feature_name, gene_name, headline = details.get((fn or "").upper(), (fn, g.get("gene"), None))
+        row = {"gene": gene_name or feature_name or g.get("gene"), "systematic_name": feature_name,
+               "description": g.get("description") or headline or "",
+               "link": f"/locus/{feature_name}" if feature_name else None}
+        row.update({field: g.get(field) for field, _ in columns or []})
+        rows.append(row)
+    in_cgd = [r["systematic_name"] for r in rows if r["systematic_name"]]
+    if workbench is None and organism_no and in_cgd and len(genes) <= MAX_WORKBENCH_URL_GENES:
+        workbench = f"/gene-list-workbench?genes={quote(','.join(in_cgd), safe=',')}&organism={organism_no}"
+    headers = [("gene", "Gene"), ("systematic_name", "Systematic name"), ("description", "Description")]
+    return {
+        "title": title,
+        "organism": organism,
+        "total": len(genes),
+        "columns": [{"field": field, "header": header} for field, header in headers + list(columns or [])],
+        "rows": rows,
+        "workbench": workbench if organism_no else None,
+    }
+
+
+def _with_tables(result: dict, tables: list[Optional[dict]]) -> dict:
+    """Attach the page tables to a lookup result (run_tool takes them off before the model sees it)."""
+    tables = [t for t in tables if t]
+    if any(t["total"] >= MIN_TABLE_ROWS for t in tables):
+        result = {"note": TABLE_NOTE, **result}  # first, so trimming a long result keeps it
+    if tables:
+        result["_tables"] = tables
+    return result
+
+
+def _role(up: bool, down: bool, words: tuple[str, str] = ("activator", "repressor")) -> str:
+    return " and ".join(w for w, on in zip(words, (up, down)) if on)
+
+
+def _evidence(binding: bool, expression: bool) -> str:
+    return ", ".join(e for e, on in (("DNA binding", binding), ("expression", expression)) if on)
+
+
 def search_cgd(db: Session, query: str, organism: Optional[str] = None, limit: int = 8) -> dict:
     """Search genes, GO terms, phenotypes and references; ``organism`` keeps genes of one species."""
     response = _as_dict(search_service.quick_search(db, query, limit=50 if organism else limit))
@@ -108,7 +190,7 @@ def _organism_no(organism: Optional[str]) -> Optional[int]:
     return next((no for word, no in SPECIES_ORGANISM_NO.items() if word in text), None)
 
 
-def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit: int = 25) -> dict:
+def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit: int = 15) -> dict:
     """Genes of one species whose description contains the keywords (default C. albicans), best matches first."""
     organism_no = _organism_no(organism)
     if organism_no is None:
@@ -122,18 +204,23 @@ def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit
                     ~func.upper(Feature.feature_name).like("ORF19.%"),
                     ~func.upper(Feature.feature_name).like("ORF21.%"),
                     or_(*[func.lower(Feature.headline).like(f"%{w}%") for w in words]))
-            .limit(500).all())
+            .limit(FIND_GENES_MAX).all())
     ranked = sorted(rows, key=lambda r: (-sum(w in (r.headline or "").lower() for w in words),
                                          r.gene_name is None, r.gene_name or "", r.feature_name))
     organism_name = db.query(Organism.organism_name).filter(Organism.organism_no == organism_no).scalar()
-    return {
+    title = f"Genes whose description mentions {' or '.join(words)}"
+    if len(rows) == FIND_GENES_MAX:
+        title += f" (the first {FIND_GENES_MAX} matches)"
+    table = _gene_table(db, title, organism_name,
+                        [{"feature_name": f, "gene": g, "description": h or ""} for f, g, h in ranked])
+    return _with_tables({
         "organism": organism_name,
         "keywords": words,
         "matching_genes": len(rows),
-        "genes": [{"gene": g or f, "systematic_name": f, "description": (h or "")[:160], "link": f"/locus/{f}",
+        "genes": [{"gene": g or f, "systematic_name": f, "description": (h or "")[:120], "link": f"/locus/{f}",
                    "keywords_matched": sum(w in (h or "").lower() for w in words)}
                   for f, g, h in ranked[:limit]],
-    }
+    }, [table])
 
 
 def genes_with_go_term(db: Session, goid: str, organism: Optional[str] = None, limit: int = 40) -> dict:
@@ -144,13 +231,18 @@ def genes_with_go_term(db: Session, goid: str, organism: Optional[str] = None, l
     d = _as_dict(go_service.get_go_term_genes(db, goid, organism_no))
     genes = sorted(d.get("genes") or [],
                    key=lambda g: (g.get("gene_name") is None, g.get("gene_name") or "", g["feature_name"]))
-    return {
+    term_id = d.get("goid") or goid
+    organism_name = db.query(Organism.organism_name).filter(Organism.organism_no == organism_no).scalar()
+    table = _gene_table(db, f"Genes annotated to {d.get('go_term') or term_id} ({term_id}) or its child terms",
+                        organism_name, [{"feature_name": g["feature_name"], "gene": g.get("gene_name")} for g in genes],
+                        workbench=f"/gene-list-workbench?go={quote(term_id, safe=':')}&organism={organism_no}")
+    return _with_tables({
         "goid": d.get("goid"), "term": d.get("go_term"), "organism_no": organism_no,
         "gene_count": len(genes), "includes_descendant_terms": d.get("term_count"),
         "genes": [{"gene": g.get("gene_name") or g["feature_name"], "link": f"/locus/{g['feature_name']}"}
                   for g in genes[:limit]],
-        "link": f"/go/{d.get('goid') or goid}",
-    }
+        "link": f"/go/{term_id}",
+    }, [table])
 
 
 def get_gene(db: Session, gene: str, organism: Optional[str] = None) -> dict:
@@ -270,19 +362,33 @@ def get_interactions(db: Session, gene: str, organism: Optional[str] = None) -> 
     if not results:
         return _not_found(gene, organism)
     out = {}
+    tables = []
     for org, d in results.items():
-        partners: dict = defaultdict(set)
-        for it in d.get("interactions") or []:
+        interactions = d.get("interactions") or []
+        # The gene itself is one of the interactors of each of its interactions
+        seen = Counter(p["feature_name"] for it in interactions for p in it.get("interactors") or [])
+        own = {f for f, n in seen.items() if n == len(interactions)} if len(seen) > 1 else set()
+        partners: dict = {}
+        for it in interactions:
             for partner in it.get("interactors") or []:
-                partners[partner.get("gene_name") or partner.get("feature_name")].add(it.get("experiment_type"))
+                if partner["feature_name"] in own:
+                    continue
+                entry = partners.setdefault(partner["feature_name"], {
+                    "feature_name": partner["feature_name"], "gene": partner.get("gene_name"), "types": set()})
+                if it.get("experiment_type"):
+                    entry["types"].add(it["experiment_type"])
+        ordered = sorted(partners.values(), key=lambda p: (p["gene"] is None, p["gene"] or "", p["feature_name"]))
+        for p in ordered:
+            p["types"] = ", ".join(sorted(p["types"]))
         out[org] = {
-            "curated_interaction_count": len(d.get("interactions") or []),
-            "partners": [{"gene": g, "types": sorted(t for t in types if t)}
-                         for g, types in sorted(partners.items())][:40],
+            "curated_interaction_count": len(interactions),
+            "partners": [{"gene": p["gene"] or p["feature_name"], "types": p["types"]} for p in ordered][:40],
             "string_predicted_partners": len(d.get("string_interactions") or []),
             "interaction_page": f"/locus/{gene}?tab=interactions",
         }
-    return out
+        tables.append(_gene_table(db, f"Interaction partners of {gene.upper()}", org, ordered,
+                                  [("types", "Experiment types")]))
+    return _with_tables(out, tables)
 
 
 def get_regulation(db: Session, gene: str, organism: Optional[str] = None) -> dict:
@@ -291,12 +397,29 @@ def get_regulation(db: Session, gene: str, organism: Optional[str] = None) -> di
     if not results:
         return _not_found(gene, organism)
     out = {}
+    tables = []
+    name = gene.upper()
     for org, d in results.items():
         if not d.get("has_data"):
             out[org] = {"has_data": False}
             continue
         regulators = sorted(d.get("regulators") or [], key=lambda r: -(r.get("reference_count") or 0))
         targets = d.get("tf_targets") or {}
+        documented = [r for r in regulators if r.get("documented")]
+        tables.append(_gene_table(db, f"Transcription factors that regulate {name}", org, [
+            {"feature_name": r["tf"].get("feature_name"), "gene": r["tf"].get("display_name"),
+             "role": _role(r.get("activator"), r.get("repressor")),
+             "evidence": _evidence(r.get("binding_evidence"), r.get("expression_evidence")),
+             "references": r.get("reference_count")} for r in documented],
+            [("role", "Regulation"), ("evidence", "Evidence"), ("references", "References")]))
+        organism_no = _organism_no(org)
+        target_genes = [t for t in targets.get("targets") or [] if t.get("documented")]
+        tables.append(_gene_table(db, f"Genes regulated by {name}", org, [
+            {"feature_name": t["gene"].get("feature_name"), "gene": t["gene"].get("display_name"),
+             "role": _role(t.get("activated"), t.get("repressed"), ("activated", "repressed")),
+             "evidence": _evidence(t.get("binding"), t.get("expression"))} for t in target_genes],
+            [("role", "Regulation"), ("evidence", "Evidence")],
+            workbench=f"/gene-list-workbench?regulator={quote(name)}&organism={organism_no}" if organism_no else None))
         out[org] = {
             "documented_regulators": [
                 {"tf": r["tf"].get("display_name") or r["tf"].get("name"),
@@ -311,7 +434,7 @@ def get_regulation(db: Session, gene: str, organism: Optional[str] = None) -> di
             "source": (d.get("source") or {}).get("name"),
             "regulation_page": f"/locus/{gene}?tab=regulation",
         }
-    return out
+    return _with_tables(out, tables)
 
 
 def get_orthologs(db: Session, gene: str, organism: Optional[str] = None) -> dict:
@@ -609,8 +732,13 @@ def tool_schemas() -> list[dict]:
 
 def run_tool(db: Session, name: str, arguments: dict) -> str:
     """Run one tool and return its result as JSON text, trimmed to MAX_RESULT_CHARS."""
+    return run_tool_with_tables(db, name, arguments)[0]
+
+
+def run_tool_with_tables(db: Session, name: str, arguments: dict) -> tuple[str, list[dict]]:
+    """Run one tool: its result as JSON text for the model, and the gene tables it made for the page."""
     if name not in TOOLS:
-        return json.dumps({"error": f"Unknown tool {name}"})
+        return json.dumps({"error": f"Unknown tool {name}"}), []
     func, spec = TOOLS[name]
     allowed = set(spec["parameters"]["properties"])
     kwargs = {k: v for k, v in (arguments or {}).items() if k in allowed and v not in (None, "")}
@@ -621,12 +749,13 @@ def run_tool(db: Session, name: str, arguments: dict) -> str:
     try:
         result = func(db, **kwargs)
     except TypeError as exc:
-        return json.dumps({"error": f"Bad arguments for {name}: {exc}"})
+        return json.dumps({"error": f"Bad arguments for {name}: {exc}"}), []
     except Exception as exc:  # a failed lookup must not end the conversation
         logger.exception("chat tool %s failed", name)
-        return json.dumps({"error": f"{name} failed: {exc.__class__.__name__}"})
+        return json.dumps({"error": f"{name} failed: {exc.__class__.__name__}"}), []
+    tables = result.pop("_tables", []) if isinstance(result, dict) else []
     text = json.dumps(result, default=str)
     if len(text) > MAX_RESULT_CHARS:
         text = text[:MAX_RESULT_CHARS] + '..." [truncated]'
-    tool_cache.set(cache_key, text, TOOL_CACHE_SECONDS)
-    return text
+    tool_cache.set(cache_key, (text, tables), TOOL_CACHE_SECONDS)
+    return text, tables

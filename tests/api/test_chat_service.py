@@ -44,8 +44,9 @@ def ask(text):
 
 class TestChatLoop:
     def test_runs_lookups_then_answers(self, enabled, monkeypatch):
-        monkeypatch.setattr(chat_tools, "run_tool",
-                            lambda db, name, args: json.dumps({"gene_name": "ALS3", "link": "/locus/CR_07070C_A"}))
+        monkeypatch.setattr(chat_tools, "run_tool_with_tables",
+                            lambda db, name, args: (json.dumps({"gene_name": "ALS3", "link": "/locus/CR_07070C_A"}),
+                                                    []))
         seen = scripted_model(monkeypatch, [
             {"content": "", "tool_calls": [tool_call("get_gene", {"gene": "ALS3"})]},
             {"content": "<think>plan</think>ALS3 is an adhesin [ALS3](/locus/CR_07070C_A)."},
@@ -57,7 +58,8 @@ class TestChatLoop:
         assert tool_message["role"] == "tool" and tool_message["tool_call_id"] == "c1"
 
     def test_links_no_lookup_returned_are_unlinked(self, enabled, monkeypatch):
-        monkeypatch.setattr(chat_tools, "run_tool", lambda db, name, args: json.dumps({"link": "/locus/ALS3"}))
+        monkeypatch.setattr(chat_tools, "run_tool_with_tables",
+                            lambda db, name, args: (json.dumps({"link": "/locus/ALS3"}), []))
         scripted_model(monkeypatch, [
             {"content": "", "tool_calls": [tool_call("get_gene", {"gene": "ALS3"})]},
             {"content": "See [ALS3](/locus/ALS3) and [search](/search?query=x) or [PubMed](https://x.org/1)."},
@@ -66,7 +68,7 @@ class TestChatLoop:
         assert reply == "See [ALS3](/locus/ALS3) and search or PubMed."
 
     def test_stops_after_max_rounds_and_asks_for_answer(self, enabled, monkeypatch):
-        monkeypatch.setattr(chat_tools, "run_tool", lambda db, name, args: "{}")
+        monkeypatch.setattr(chat_tools, "run_tool_with_tables", lambda db, name, args: ("{}", []))
         looping = {"content": "", "tool_calls": [tool_call("search_cgd", {"query": "x"})]}
         seen = scripted_model(monkeypatch, [looping] * chat_service.MAX_TOOL_ROUNDS + [{"content": "Done."}])
         result = chat_service.chat(None, ask("x"))
@@ -338,3 +340,86 @@ def test_internal_citation_codes_are_removed():
             "See CAP1【/locus/B9J08_005344】 and 【4†L1-L3】.")
     assert chat_service._clean_reply(text, {"/locus/B9J08_005344"}) == (
         "Core genes are defined per study. See CAP1 ([B9J08_005344](/locus/B9J08_005344)) and.")
+
+
+class TestGeneTables:
+    @pytest.fixture
+    def details(self, monkeypatch):
+        def lookup(db, organism_no, names):
+            return {n.upper(): (n, f"GENE{i}", f"Description {i}") for i, n in enumerate(sorted(names))}
+        monkeypatch.setattr(chat_tools, "_gene_details", lookup)
+
+    def test_table_rows_get_descriptions_links_and_a_workbench_link(self, details):
+        genes = [{"feature_name": f"C1_0{i}W_A", "role": "activator"} for i in range(6)]
+        genes.append({"feature_name": None, "gene": "Hap43", "role": "repressor"})
+        table = chat_tools._gene_table(None, "Regulators", "Candida albicans SC5314", genes, [("role", "Regulation")])
+        assert table["total"] == 7
+        assert table["rows"][0] == {"gene": "GENE0", "systematic_name": "C1_00W_A", "description": "Description 0",
+                                    "link": "/locus/C1_00W_A", "role": "activator"}
+        assert table["rows"][-1] == {"gene": "Hap43", "systematic_name": None, "description": "", "link": None,
+                                     "role": "repressor"}
+        assert [c["header"] for c in table["columns"]] == ["Gene", "Systematic name", "Description", "Regulation"]
+        assert table["workbench"] == ("/gene-list-workbench?genes=C1_00W_A,C1_01W_A,C1_02W_A,C1_03W_A,C1_04W_A,"
+                                      "C1_05W_A&organism=3")
+
+    def test_long_lists_are_cut_and_skip_the_url_workbench_link(self, details, monkeypatch):
+        monkeypatch.setattr(chat_tools, "MAX_TABLE_ROWS", 10)
+        count = chat_tools.MAX_WORKBENCH_URL_GENES + 1
+        genes = [{"feature_name": f"G{i}", "description": "given"} for i in range(count)]
+        table = chat_tools._gene_table(None, "Many", "Candida auris B8441", genes)
+        assert table["total"] == chat_tools.MAX_WORKBENCH_URL_GENES + 1 and len(table["rows"]) == 10
+        assert table["rows"][0]["description"] == "given"
+        assert table["workbench"] is None
+
+    def test_regulation_makes_regulator_and_target_tables(self, details, monkeypatch):
+        def tf(i):
+            return {"feature_name": f"TF{i}", "display_name": f"TF{i}"}
+        regulators = [{"tf": tf(i), "documented": True, "activator": True, "repressor": i == 0,
+                       "binding_evidence": True, "expression_evidence": False, "reference_count": 9 - i}
+                      for i in range(6)]
+        regulators.append({"tf": tf(9), "documented": False, "potential": True})
+        targets = [{"gene": tf(i), "documented": True, "repressed": True, "expression": True} for i in range(3)]
+        data = {"results": {"Candida albicans SC5314": {
+            "has_data": True, "regulators": regulators, "tf_targets": {"targets": targets}}}}
+        monkeypatch.setattr(chat_tools.regulation_service, "get_regulation_details", lambda db, gene: data)
+        result = chat_tools.get_regulation(None, "efg1")
+        regs, tgts = result.pop("_tables")
+        assert regs["title"] == "Transcription factors that regulate EFG1" and regs["total"] == 6
+        assert regs["rows"][0]["role"] == "activator and repressor" and regs["rows"][0]["evidence"] == "DNA binding"
+        assert tgts["total"] == 3 and tgts["rows"][0]["role"] == "repressed"
+        assert tgts["workbench"] == "/gene-list-workbench?regulator=EFG1&organism=3"
+        assert result["note"] == chat_tools.TABLE_NOTE
+
+    def test_run_tool_keeps_tables_out_of_the_model_text(self, monkeypatch):
+        table = {"title": "T", "total": 9, "rows": []}
+        monkeypatch.setitem(chat_tools.TOOLS, "get_go_term",
+                            (lambda db, goid: {"goid": goid, "_tables": [table]}, chat_tools.TOOLS["get_go_term"][1]))
+        text, tables = chat_tools.run_tool_with_tables(None, "get_go_term", {"goid": "GO:1"})
+        assert "_tables" not in text and tables == [table]
+        assert chat_tools.run_tool_with_tables(None, "get_go_term", {"goid": "GO:1"}) == (text, tables)
+
+
+class TestAnswerTables:
+    def table(self, title, total):
+        rows = [{"gene": f"TF{i}", "systematic_name": f"C1_0{i}", "description": "", "link": f"/locus/C1_0{i}"}
+                for i in range(total)]
+        return {"title": title, "organism": "Candida albicans SC5314", "total": total,
+                "columns": [{"field": "gene", "header": "Gene"}], "rows": rows, "workbench": None}
+
+    def test_tables_reach_the_page_and_bold_genes_become_links(self, enabled, monkeypatch):
+        big, small = self.table("Regulators of EFG1", 6), self.table("Genes regulated by EFG1", 2)
+        results = {"get_regulation": ('{"regulation_page": "/locus/EFG1?tab=regulation"}', [big, small])}
+        monkeypatch.setattr(chat_tools, "run_tool_with_tables", lambda db, name, args: results[name])
+        scripted_model(monkeypatch, [
+            {"content": "", "tool_calls": [tool_call("get_regulation", {"gene": "EFG1"}),
+                                           tool_call("get_regulation", {"gene": "EFG1"}, "c2")]},
+            {"content": "Regulators include **TF0** and **TF1**; **EFG1** itself.\n"
+                        "Source: /locus/EFG1?tab=regulation."},
+        ])
+        result = chat_service.chat(None, ask("Which TFs regulate EFG1?"))
+        assert [t.title for t in result.tables] == ["Regulators of EFG1"]
+        assert result.reply == ("Regulators include [TF0](/locus/C1_00) and [TF1](/locus/C1_01); **EFG1** itself.\n"
+                                "Source: [/locus/EFG1?tab=regulation](/locus/EFG1?tab=regulation).")
+
+    def test_unknown_paths_stay_plain_text(self):
+        assert chat_service._clean_reply("See /locus/MADEUP.", set()) == "See /locus/MADEUP."
