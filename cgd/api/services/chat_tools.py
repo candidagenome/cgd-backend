@@ -640,97 +640,87 @@ def search_help(db: Session, query: str, limit: int = 4) -> dict:
     return {"query": query, "results": results}
 
 
-GENE_ARG = {"type": "string", "description": "Gene name or systematic name, e.g. ALS3, EFG1, CR_07070C_A"}
-ORGANISM_ARG = {"type": "string", "description": "Optional species, e.g. 'albicans', 'C. auris', 'glabrata'. "
-                                                 "Omit to get every organism that has this gene."}
+# Parameter and tool descriptions are sent with every model call, so they are kept short
+GENE_ARG = {"type": "string", "description": "Gene or systematic name, e.g. ALS3"}
+ORGANISM_ARG = {"type": "string", "description": "Species, e.g. auris; omit for all"}
+SPECIES_ARG = {"type": "string", "description": "Species, e.g. auris; default albicans"}
 
 TOOLS: dict[str, tuple[Callable, dict]] = {
     "search_cgd": (search_cgd, {
-        "description": "Free-text search of CGD for genes, GO terms, phenotypes and references. Use it to find "
-                       "genes by function or keyword, or when a gene name is not recognized.",
+        "description": "Search CGD genes, GO terms, phenotypes and papers; also for unrecognized gene names.",
         "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "organism": ORGANISM_ARG},
                        "required": ["query"]},
     }),
     "find_genes": (find_genes, {
-        "description": "Find genes of one species by words in their CGD description, best matches first. Use "
-                       "specific biological words, e.g. 'fluconazole azole resistance transporter', 'adhesin', "
-                       "'hyphal'. Try other wording if the results look unrelated.",
+        "description": "Genes of one species whose description has these words, best matches first. Use "
+                       "specific words (e.g. 'azole resistance transporter', 'adhesin'); reword if unrelated.",
         "parameters": {"type": "object", "properties": {
-            "keywords": {"type": "string", "description": "Up to five words; genes matching more words rank higher"},
-            "organism": {"type": "string", "description": "Species, e.g. 'auris'. Default albicans."}},
+            "keywords": {"type": "string", "description": "Up to five words"}, "organism": SPECIES_ARG},
             "required": ["keywords"]},
     }),
     "genes_with_go_term": (genes_with_go_term, {
-        "description": "List the genes of one species annotated to a GO term (including more specific terms). "
-                       "Find the GO ID first with search_cgd if needed.",
+        "description": "Genes of one species annotated to a GO term or its child terms (GO ID from search_cgd).",
         "parameters": {"type": "object", "properties": {
-            "goid": {"type": "string", "description": "e.g. GO:0042493"},
-            "organism": {"type": "string", "description": "Species, e.g. 'auris'. Default albicans."}},
+            "goid": {"type": "string", "description": "e.g. GO:0042493"}, "organism": SPECIES_ARG},
             "required": ["goid"]},
     }),
     "search_help": (search_help, {
-        "description": "Search CGD's help and information pages: how to use CGD and its tools (BLAST, GO Term "
-                       "Finder, Batch Download, JBrowse, CRISPR, Pangenome...), downloads, species and strains "
-                       "covered, nomenclature, citing CGD, contacting curators. Use it for any 'how do I' or "
-                       "'what is the difference between' question about CGD itself.",
+        "description": "CGD help pages: using CGD and its tools (BLAST, GO Term Finder, JBrowse...), downloads, "
+                       "species and strains, nomenclature, citing CGD. For any 'how do I' question about CGD.",
         "parameters": {"type": "object", "properties": {
-            "query": {"type": "string", "description": "A few keywords, e.g. 'download protein sequences'"}},
+            "query": {"type": "string", "description": "A few keywords"}},
             "required": ["query"]},
     }),
     "get_pangenome_studies": (get_pangenome_studies, {
-        "description": "Pangenome and strain-variation studies in CGD (C. auris, C. glabrata, C. parapsilosis): "
-                       "number of isolates, core and accessory gene counts, copy number or stop codon data, "
-                       "citation and page link. Each study has its own core-gene definition: quote the study's "
-                       "summary rather than recalculating it.",
+        "description": "Pangenome and strain-variation studies (C. auris, C. glabrata, C. parapsilosis): "
+                       "isolates, core/accessory genes, copy number, stop codons. Quote each study's summary.",
         "parameters": {"type": "object", "properties": {"organism": ORGANISM_ARG}},
     }),
     "get_genome_versions": (get_genome_versions, {
-        "description": "Genome assembly and annotation version history of a species' reference strain: version "
-                       "names, dates and what changed (e.g. the updated C. auris B8441 assembly).",
-        "parameters": {"type": "object", "properties": {
-            "organism": {"type": "string", "description": "Species, e.g. 'auris'. Default albicans."}}},
+        "description": "Genome assembly and annotation versions of a species: names, dates, what changed.",
+        "parameters": {"type": "object", "properties": {"organism": SPECIES_ARG}},
     }),
     "get_gene": (get_gene, {
-        "description": "Gene summary: names, description, aliases, orthologs, locus page link.",
+        "description": "Gene summary: names, description, aliases, orthologs.",
         "parameters": {"type": "object", "properties": {"gene": GENE_ARG, "organism": ORGANISM_ARG},
                        "required": ["gene"]},
     }),
     "get_go_annotations": (get_go_annotations, {
-        "description": "Gene Ontology annotations of a gene (process, function, component) with evidence codes.",
+        "description": "GO annotations of a gene with evidence codes.",
         "parameters": {"type": "object", "properties": {
             "gene": GENE_ARG, "organism": ORGANISM_ARG,
             "aspect": {"type": "string", "enum": ["process", "function", "component"]}},
             "required": ["gene"]},
     }),
     "get_phenotypes": (get_phenotypes, {
-        "description": "Mutant phenotypes curated for a gene (e.g. decreased virulence, abnormal filamentation).",
+        "description": "Mutant phenotypes of a gene.",
         "parameters": {"type": "object", "properties": {"gene": GENE_ARG, "organism": ORGANISM_ARG},
                        "required": ["gene"]},
     }),
     "get_references": (get_references, {
-        "description": "Papers about a gene: count, literature topics and the most recent citations.",
+        "description": "Papers about a gene: count, topics, recent citations.",
         "parameters": {"type": "object", "properties": {
             "gene": GENE_ARG, "organism": ORGANISM_ARG,
-            "limit": {"type": "integer", "description": "How many recent papers to list (max 25)"}},
+            "limit": {"type": "integer", "description": "Recent papers to list (max 25)"}},
             "required": ["gene"]},
     }),
     "get_interactions": (get_interactions, {
-        "description": "Curated physical and genetic interaction partners of a gene.",
+        "description": "Physical and genetic interaction partners of a gene.",
         "parameters": {"type": "object", "properties": {"gene": GENE_ARG, "organism": ORGANISM_ARG},
                        "required": ["gene"]},
     }),
     "get_regulation": (get_regulation, {
-        "description": "Transcription factors regulating a gene, and its target count if it is itself a TF.",
+        "description": "Transcription factors regulating a gene, and its targets if it is a TF.",
         "parameters": {"type": "object", "properties": {"gene": GENE_ARG, "organism": ORGANISM_ARG},
                        "required": ["gene"]},
     }),
     "get_orthologs": (get_orthologs, {
-        "description": "Orthologs of a gene in other Candida species and in S. cerevisiae.",
+        "description": "Orthologs in other Candida species and S. cerevisiae.",
         "parameters": {"type": "object", "properties": {"gene": GENE_ARG, "organism": ORGANISM_ARG},
                        "required": ["gene"]},
     }),
     "get_go_term": (get_go_term, {
-        "description": "A GO term's name, definition and number of annotated CGD genes.",
+        "description": "A GO term's name, definition and annotated gene count.",
         "parameters": {"type": "object", "properties": {"goid": {"type": "string", "description": "e.g. GO:0044010"}},
                        "required": ["goid"]},
     }),

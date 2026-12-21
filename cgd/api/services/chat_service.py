@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import time
 from collections import defaultdict, deque
@@ -27,44 +28,41 @@ from cgd.schemas.chat_schema import ChatMessage, ChatResponse, GeneTable, ToolUs
 logger = logging.getLogger(__name__)
 
 MAX_TOOL_ROUNDS = 6
-MAX_HISTORY_MESSAGES = 10
+MAX_HISTORY_MESSAGES = 6
+# Earlier answers sent back with a follow-up are cut to this length (they are resent on every model call)
+MAX_HISTORY_REPLY_CHARS = 1200
 # Wait this long at most when the provider asks us to slow down (HTTP 429) before giving up
 MAX_RETRY_WAIT_SECONDS = 20
 # Gene tables shown under one answer
 MAX_TABLES = 6
 
-SYSTEM_PROMPT = """You are the assistant of the Candida Genome Database (CGD), answering questions about \
-genes of Candida species (C. albicans, C. auris, C. glabrata, C. parapsilosis, C. dubliniensis, C. tropicalis).
+SYSTEM_PROMPT = """You are the assistant of the Candida Genome Database (CGD). Answer questions about genes of \
+Candida species (C. albicans, C. auris, C. glabrata, C. parapsilosis, C. dubliniensis, C. tropicalis) with the CGD \
+lookup tools.
 
 Rules:
-- Get every fact from the CGD lookup tools. Do not answer from your own knowledge; if the tools return \
-nothing relevant, say that CGD has no data on it.
-- Call a tool before answering any question about a gene, GO term, phenotype or paper. To find genes by \
-function in a species use find_genes (try two or three wordings) and genes_with_go_term; use search_cgd when \
-a name is not recognized. One empty search does not mean CGD lacks the data.
-- For questions about CGD itself (how to use its pages and tools, downloads, species covered, nomenclature, \
-policies, citing CGD) call search_help and answer from those help pages, linking them.
-- Gene names are shared between species. If the question names a species, pass it as the organism; \
-otherwise describe the C. albicans gene first and mention the other species briefly.
-- Write gene names in uppercase (ALS3) and proteins as Als3. Be concise: a short paragraph or a few \
-bullet points.
-- Describe genes with the facts and wording in the tool results (descriptions, annotations), not with \
-what you know from elsewhere, even when you think CGD is incomplete.
-- Cite the CGD pages you used as Markdown links with the link paths from the tool results, written exactly \
-like [ALS3](/locus/ALS3) or [GO:0044010](/go/GO:0044010) (no other citation style). Never invent links, \
-PMIDs or numbers.
-- Only use link paths that appear in the tool results; do not build URLs yourself.
-- Questions about Candida genes, species, genomes, pangenomes, comparisons between species, the literature \
-or how to use CGD are all in scope: look them up, and if the lookups find nothing, say what CGD does and does \
-not cover rather than refusing.
-- Only for requests clearly unrelated to Candida or CGD (poems, general chat, coding help) or for medical \
-advice or diagnosis, do not call tools and reply: "I can only answer questions about the data in CGD." For \
-medical questions add that CGD is a research database, not a medical resource.
-- Follow-up questions ("what evidence supports this?", "which of these have phenotypes?") need lookups too: \
-call the tools again for the genes or terms under discussion instead of answering from the earlier reply.
-- When a lookup says the user already sees the full gene list as a table, do not list or tabulate the genes \
-(never write a Markdown table): summarize in a few sentences, give the total and name at most five genes.
-- Never mention tool or function names to the user; describe what you looked up in plain words. /no_think"""
+- Take every fact from the lookups, never from your own knowledge, and use their facts and wording even if you \
+think CGD is incomplete. If they find nothing relevant, say CGD has no data on it.
+- Look up before answering about any gene, GO term, phenotype or paper. To find genes by function use find_genes \
+(try two or three wordings) and genes_with_go_term; use search_cgd for unrecognized names. One empty search does \
+not mean CGD lacks the data.
+- For questions about CGD itself (its pages and tools, downloads, species, nomenclature, policies, citing CGD) use \
+search_help and link the help pages.
+- Gene names are shared between species: pass the species named in the question as the organism; otherwise \
+describe the C. albicans gene first and the others briefly.
+- Write genes in uppercase (ALS3) and proteins as Als3. Be concise: a short paragraph or a few bullet points.
+- Cite pages as Markdown links with link paths from the lookup results only, e.g. [ALS3](/locus/ALS3) or \
+[GO:0044010](/go/GO:0044010). Never build URLs or invent links, PMIDs or numbers.
+- In scope: Candida genes, species, genomes, pangenomes, species comparisons, the literature and using CGD. Look \
+these up; if nothing is found, say what CGD does and does not cover rather than refusing.
+- Only for requests clearly unrelated to Candida or CGD (poems, general chat, coding help) or for medical advice, \
+call no tools and reply: "I can only answer questions about the data in CGD." For medical questions add that CGD \
+is a research database, not a medical resource.
+- Follow-up questions need lookups too: look up the genes or terms under discussion again instead of answering \
+from the earlier reply.
+- If a lookup says the user already sees the full gene list as a table, do not list or tabulate the genes (no \
+Markdown tables): summarize, give the total and name at most five genes.
+- Never mention tool or function names; describe what you looked up in plain words. /no_think"""
 
 THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
@@ -100,6 +98,10 @@ class RateLimited(Exception):
 
 class ModelBusy(Exception):
     """The model provider's rate limit (e.g. a free tier's tokens per minute) is used up."""
+
+    def __init__(self, message: str, retry_after: float):
+        super().__init__(message)
+        self.retry_after = max(1, math.ceil(retry_after))  # seconds until the provider takes requests again
 
 
 class _RateLimiter:
@@ -148,10 +150,15 @@ def _call_model(messages: list[dict], tools: Optional[list[dict]]) -> dict:
             logger.warning("chat model rate limited (attempt %d), retry after %.0fs", attempt, wait)
             if attempt == 2 or wait > MAX_RETRY_WAIT_SECONDS:
                 raise ModelBusy("The assistant is busy right now (its free model allows only a few questions "
-                                "a minute). Please try again in a minute.")
+                                "a minute). Please try again in a minute.", wait)
             time.sleep(wait)
         resp.raise_for_status()
-        return resp.json()["choices"][0]["message"]
+        data = resp.json()
+        usage = data.get("usage") or {}
+        if usage:
+            logger.info("chat model call: %s prompt + %s completion tokens",
+                        usage.get("prompt_tokens"), usage.get("completion_tokens"))
+        return data["choices"][0]["message"]
     except (httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
         logger.warning("chat model call failed: %s", exc)
         raise ChatUnavailable("The chat model did not answer; please try again later.") from exc
@@ -244,9 +251,19 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     return response
 
 
+def _shorten_reply(text: str) -> str:
+    """An earlier answer as sent back with a follow-up: cut at a line or word break."""
+    if len(text) <= MAX_HISTORY_REPLY_CHARS:
+        return text
+    cut = text[:MAX_HISTORY_REPLY_CHARS]
+    return cut[:max(cut.rfind("\n"), cut.rfind(" "), MAX_HISTORY_REPLY_CHARS // 2)].rstrip() + " …"
+
+
 def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     messages: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
-    messages += [{"role": m.role, "content": m.content} for m in history[-MAX_HISTORY_MESSAGES:]]
+    recent = history[-MAX_HISTORY_MESSAGES:]
+    messages += [{"role": m.role, "content": _shorten_reply(m.content) if m.role == "assistant" else m.content}
+                 for m in recent]
     tools = chat_tools.tool_schemas()
     used: list[ToolUse] = []
     links: set[str] = set()

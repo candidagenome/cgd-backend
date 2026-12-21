@@ -82,7 +82,7 @@ class TestChatLoop:
         chat_service.chat(None, history)
         sent = seen[0]
         assert sent[0]["role"] == "system"
-        assert [m["content"] for m in sent[1:]] == [f"m{i}" for i in range(5, 15)]
+        assert [m["content"] for m in sent[1:]] == [f"m{i}" for i in range(15 - chat_service.MAX_HISTORY_MESSAGES, 15)]
 
     def test_disabled_without_model_url(self, monkeypatch):
         monkeypatch.setattr(chat_service.settings, "llm_base_url", None)
@@ -166,8 +166,35 @@ class TestProviderRateLimit:
     def test_long_wait_reports_busy(self, enabled, monkeypatch):
         monkeypatch.setattr(chat_service.httpx, "post", lambda *a, **kw: FakeResponse(429, {"retry-after": "120"}))
         monkeypatch.setattr(chat_service.time, "sleep", lambda s: None)
-        with pytest.raises(chat_service.ModelBusy):
+        with pytest.raises(chat_service.ModelBusy) as busy:
             chat_service._call_model([], None)
+        assert busy.value.retry_after == 120
+
+    def test_busy_reply_tells_the_page_when_to_retry(self, monkeypatch):
+        from cgd.api.routers import chat_router
+        from cgd.schemas.chat_schema import ChatRequest
+
+        def busy(db, messages):
+            raise chat_service.ModelBusy("busy", 29.2)
+        monkeypatch.setattr(chat_service, "chat", busy)
+        request = type("Req", (), {"headers": {}, "client": None})()
+        resp = chat_router.chat(ChatRequest(messages=ask("x")), request, None)
+        assert resp.status_code == 429 and resp.headers["retry-after"] == "30"
+        assert json.loads(resp.body) == {"detail": "busy", "retry_after": 30}
+
+
+class TestHistory:
+    def test_long_earlier_answers_are_shortened(self, enabled, monkeypatch):
+        seen = scripted_model(monkeypatch, [{"content": "Fine."}])
+        long_reply = "word " * 600
+        history = [ChatMessage(role="user", content=f"q{i}") if i % 2 == 0
+                   else ChatMessage(role="assistant", content=long_reply) for i in range(9)]
+        chat_service.chat(None, history)
+        sent = seen[0][1:]
+        assert len(sent) == chat_service.MAX_HISTORY_MESSAGES and sent[-1]["content"] == "q8"
+        replies = [m["content"] for m in sent if m["role"] == "assistant"]
+        assert all(len(r) <= chat_service.MAX_HISTORY_REPLY_CHARS + 2 and r.endswith(" …") for r in replies)
+        assert chat_service._shorten_reply("short answer") == "short answer"
 
 
 class TestCitations:
