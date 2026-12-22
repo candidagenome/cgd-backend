@@ -296,9 +296,12 @@ def _description_references(d: dict) -> dict:
     cited = d.get("cited_references") or []
     numbers = dict.fromkeys(int(n) for n in REF_NUMBER_RE.findall(d.get("headline_with_refs") or ""))
     refs = [cited[n - 1] for n in numbers if 0 < n <= len(cited)]
+    # The oldest is the first CGD cites of that year (ALS3: its own 1998 paper, not the ALS2/ALS4 one cited later)
+    oldest = min(refs, key=lambda r: r.get("year") or 0) if refs else None
     refs.sort(key=lambda r: r.get("year") or 0, reverse=True)
     if len(refs) > 2:
-        refs.insert(1, refs.pop())
+        refs.remove(oldest)
+        refs.insert(1, oldest)
     return {
         "orf19_name": d.get("assembly_21_identifier"),
         "description_reference_count": len(refs),

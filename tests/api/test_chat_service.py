@@ -503,6 +503,16 @@ class TestSources:
         assert links == ["/reference/CAL5", "/reference/CAL1", "/reference/CAL3"]
         assert out["literature_page"] == "/locus/CR_07070C_A?tab=literature"
 
+    def test_oldest_description_reference_is_the_first_cited_of_its_year(self, monkeypatch):
+        locus = self.locus()
+        for r in locus["cited_references"][:3]:
+            r["year"] = 1998
+        monkeypatch.setattr(chat_tools.locus_service, "get_locus_by_organism",
+                            lambda db, gene: {"results": {"Candida albicans SC5314": locus}})
+        out = chat_tools.get_gene(None, "ALS3")["Candida albicans SC5314"]
+        assert [r["link"] for r in out["description_references"]] == ["/reference/CAL5", "/reference/CAL1",
+                                                                      "/reference/CAL3"]
+
     def test_gene_sources_link_the_locus_page_tabs(self):
         result = json.dumps({"Candida albicans SC5314": {
             "gene_name": "ALS3", "link": "/locus/CR_07070C_A", "description_reference_count": 3,
