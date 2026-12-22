@@ -477,6 +477,31 @@ class TestAnswerTables:
         assert chat_service._clean_reply("See /locus/MADEUP.", set()) == "See /locus/MADEUP."
 
 
+class TestReferenceLabels:
+    RESULT = json.dumps({"Candida albicans SC5314": {
+        "description_references": [{"label": "Hoyer et al. 1998, PMID 9644209", "link": "/reference/CAL0080716"}],
+        "recent_papers": [{"citation": "Nobile CJ, et al. (2012) A recently evolved network. Cell", "pmid": 22265407,
+                           "link": "/reference/CAL0000143925"}]}})
+
+    def clean(self, text):
+        refs = chat_service._reference_records(self.RESULT)
+        links = set(chat_service.TOOL_LINK_RE.findall(self.RESULT))
+        return chat_service._clean_reply(text, links, None, refs)
+
+    def test_labels_agreeing_with_cgd_are_kept(self):
+        text = ("Cited: [Hoyer et al. 1998](/reference/CAL0080716), [PMID 22265407](/reference/CAL0000143925) "
+                "and [the 2012 biofilm paper](/reference/CAL0000143925).")
+        assert self.clean(text) == text
+
+    def test_a_wrong_pmid_year_or_author_shows_cgds_label(self):
+        assert self.clean("[Hoyer et al. 1998, PMID 9765564](/reference/CAL0080716)") == (
+            "[Hoyer et al. 1998, PMID 9644209](/reference/CAL0080716)")
+        assert self.clean("[Nobile et al. 2011](/reference/CAL0000143925)") == (
+            "[Nobile et al. 2012, PMID 22265407](/reference/CAL0000143925)")
+        assert self.clean("[Hoyer et al. 2012](/reference/CAL0000143925)") == (
+            "[Nobile et al. 2012, PMID 22265407](/reference/CAL0000143925)")
+
+
 def test_dashes_and_non_breaking_characters_become_plain():
     text = "EFG1 \u2014 activator; single\u2011species biofilm; C.\u202falbicans; 1\u20133 genes"
     assert chat_service._clean_reply(text, set()) == "EFG1 - activator; single-species biofilm; C. albicans; 1-3 genes"

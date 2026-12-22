@@ -101,6 +101,11 @@ MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
 # A Markdown link written with spaces around its path: [term]( /go/GO:1 )
 SPACED_LINK_RE = re.compile(r"\]\(\s+([^)\s]+)\s*\)|\]\(([^)\s]+)\s+\)")
 TOOL_LINK_RE = re.compile(r'"(/[^"\s]*)"')
+# Papers in lookup results: get_gene's description references and get_references' recent papers
+REF_LABEL_RE = re.compile(r'"label": "((?:[^"\\]|\\.)*)", "link": "(/reference/[^"]+)"')
+REF_CITATION_RE = re.compile(r'"citation": "((?:[^"\\]|\\.)*)", "pmid": (\d+|null), "link": "(/reference/[^"]+)"')
+LABEL_NUMBER_RE = re.compile(r"\d{4,}")
+LABEL_AUTHOR_RE = re.compile(r"([A-Z][\w'-]+)\s+(?:et al|and)\b")
 # Bare citations some models write instead of Markdown links: 【/locus/X】 or [/locus/X]
 # Plain words for lookup names a model sometimes repeats to the user ("use the get_go_annotations tool")
 TOOL_WORDS = {
@@ -222,10 +227,41 @@ def _parse_arguments(raw) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Optional[dict] = None) -> str:
+def _reference_records(result: str) -> dict[str, dict]:
+    """
+    The papers a lookup result names, by reference link: the label to show ("Hoyer et al. 1998, PMID 9644209"),
+    and the first author, year and PMID a model's own label for the link must agree with.
+    """
+    records = {}
+    for label, link in REF_LABEL_RE.findall(result):
+        label = json.loads(f'"{label}"')
+        m = re.match(r"([A-Z][\w'-]+).*?\b(\d{4})(?:, PMID (\d+))?$", label)
+        records[link] = {"label": label, "author": m and m.group(1),
+                         "numbers": {x for x in m.groups()[1:] if x} if m else set()}
+    for citation, pmid, link in REF_CITATION_RE.findall(result):
+        short = chat_tools._short_citation(json.loads(f'"{citation}"'))
+        m = re.match(r"(\S+) et al\. (\d{4})$", short)
+        records.setdefault(link, {
+            "label": short + (f", PMID {pmid}" if pmid != "null" else ""), "author": m and m.group(1),
+            "numbers": {x for x in (m and m.group(2), pmid) if x and x != "null"}})
+    return records
+
+
+def _reference_label(label: str, record: Optional[dict]) -> str:
+    """The model's text for a paper's link, or CGD's own when its PMID, year or first author disagree."""
+    if not record:
+        return label
+    wrong_number = any(n not in record["numbers"] for n in LABEL_NUMBER_RE.findall(label))
+    wrong_author = any(a != record["author"] for a in LABEL_AUTHOR_RE.findall(label)) if record["author"] else False
+    return record["label"] if wrong_number or wrong_author else label
+
+
+def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Optional[dict] = None,
+                 references: Optional[dict] = None) -> str:
     """
     Drop the model's reasoning block and unlink any link that no lookup returned. Bold gene names from the
-    lookups' gene lists (``gene_links``: upper-case name -> locus link) and plain CGD paths become links.
+    lookups' gene lists (``gene_links``: upper-case name -> locus link) and plain CGD paths become links. A paper's
+    link whose text gives a PMID, year or first author other than CGD's record (``references``) shows CGD's.
     """
     text = THINK_RE.sub("", content or "").strip().translate(PLAIN_CHARACTERS)
 
@@ -238,7 +274,14 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
     text = CITATION_CODE_RE.sub("", text)
     text = SPACED_LINK_RE.sub(lambda m: f"]({m.group(1) or m.group(2)})", text)
     text = TOOL_NAME_RE.sub(lambda m: TOOL_WORDS[m.group(1).lower()], text)
-    text = MD_LINK_RE.sub(lambda m: m.group(0) if m.group(2) in allowed_links else m.group(1), text)
+    references = references or {}
+
+    def link(m):
+        if m.group(2) not in allowed_links:
+            return m.group(1)
+        return f"[{_reference_label(m.group(1), references.get(m.group(2)))}]({m.group(2)})"
+
+    text = MD_LINK_RE.sub(link, text)
 
     def bare_path(m):
         path = m.group(1).rstrip(".,;:")
@@ -266,8 +309,9 @@ def _collect_tables(tables: list[dict], new: list[dict], links: set[str], gene_l
 
 
 def _response(content: Optional[str], fallback: str, used: list[ToolUse], links: set[str],
-              gene_links: dict, tables: list[dict], sources: list[dict]) -> ChatResponse:
-    return ChatResponse(reply=_clean_reply(content, links, gene_links) or fallback, tools_used=used,
+              gene_links: dict, tables: list[dict], sources: list[dict],
+              references: Optional[dict] = None) -> ChatResponse:
+    return ChatResponse(reply=_clean_reply(content, links, gene_links, references) or fallback, tools_used=used,
                         sources=[Source(**s) for s in sources],
                         tables=[GeneTable(**t) for t in tables[:MAX_TABLES]], model=settings.llm_model)
 
@@ -306,6 +350,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     gene_links: dict[str, str] = {}
     tables: list[dict] = []
     sources: list[dict] = []
+    references: dict[str, dict] = {}
 
     for _ in range(MAX_TOOL_ROUNDS):
         message = _call_model(messages, tools)
@@ -316,7 +361,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
                 # Some models end with only their hidden reasoning after the lookups: ask once for the answer
                 messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
                 content = _call_model(messages, None).get("content")
-            return _response(content, NO_ANSWER, used, links, gene_links, tables, sources)
+            return _response(content, NO_ANSWER, used, links, gene_links, tables, sources, references)
         messages.append({"role": "assistant", "content": message.get("content") or "", "tool_calls": calls})
         for i, call in enumerate(calls):
             name = call.get("function", {}).get("name", "")
@@ -324,6 +369,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
             used.append(ToolUse(name=name, arguments=args))
             result, new_tables = chat_tools.run_tool_with_tables(db, name, args)
             links.update(TOOL_LINK_RE.findall(result))
+            references.update(_reference_records(result))
             _collect_tables(tables, new_tables, links, gene_links)
             sources += [s for s in chat_tools.sources(name, args, result) if s not in sources]
             messages.append({"role": "tool", "tool_call_id": call.get("id") or f"call_{len(used)}_{i}",
@@ -332,4 +378,4 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     # Out of lookup rounds: ask for an answer from what has been gathered
     messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
     message = _call_model(messages, None)
-    return _response(message.get("content"), UNFINISHED, used, links, gene_links, tables, sources)
+    return _response(message.get("content"), UNFINISHED, used, links, gene_links, tables, sources, references)
