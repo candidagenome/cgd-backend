@@ -19,13 +19,13 @@ from typing import Any, Callable, Optional
 from urllib.parse import quote
 
 from sqlalchemy import func, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from cgd.api.services import (
     genome_version_service, go_service, locus_service, pangenome_service, regulation_service, search_service,
 )
 from cgd.core.settings import settings
-from cgd.models.models import Feature, Organism
+from cgd.models.models import Feature, Go, GoPath, Organism
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +45,10 @@ TABLE_MODEL_ROWS = 8
 # Papers cited for a gene's description that the model gets (newest first)
 DESCRIPTION_REFERENCES = 4
 REF_NUMBER_RE = re.compile(r'href="#ref(\d+)"')
+# A gene's main GO processes: its best-supported biological process terms, leaving out any term that is an
+# ancestor of another of its terms ("cell adhesion" when "cell-cell adhesion" is there)
+MAIN_GO_PROCESSES = 3
+MAIN_GO_LABEL = "**Main GO processes:**"
 TABLE_NOTE = ("The user already sees the full gene list as a table below your answer, so the genes here are only "
               "the first few. Do not list or tabulate the genes: summarize in a few sentences, give the total, and "
               "name at most five notable genes.")
@@ -337,11 +341,43 @@ def get_go_annotations(db: Session, gene: str, organism: Optional[str] = None,
             t["references"] += len(ann.get("references") or [])
         grouped = defaultdict(list)
         # Best-supported terms first: they are the gene's main GO terms and survive a cut at MAX_RESULT_CHARS
-        for t in sorted(terms.values(), key=lambda t: -t["references"]):
+        for t in sorted(terms.values(), key=lambda t: (-t["references"], t["term"].lower())):
             t["evidence"] = sorted(e for e in t["evidence"] if e)
             grouped[t.pop("aspect")].append(t)
-        out[org] = {"gene_link": f"/locus/{gene}", "go_page": f"/locus/{gene}?tab=go", **dict(grouped)}
+        main = _main_go_processes(db, grouped.get("biological_process") or [])
+        out[org] = {"gene_link": f"/locus/{gene}", "go_page": f"/locus/{gene}?tab=go",
+                    **({"main_go_processes": main} if main else {}), **dict(grouped)}
     return out
+
+
+def _main_go_processes(db: Optional[Session], processes: list[dict]) -> Optional[str]:
+    """
+    The line naming a gene's main GO processes, ready to show: its MAIN_GO_PROCESSES best-supported biological
+    process terms (``processes`` is in that order), without terms that are ancestors of its other terms.
+    """
+    ancestors = _go_ancestors(db, {t["goid"] for t in processes})
+    main = [t for t in processes if t["goid"] not in ancestors][:MAIN_GO_PROCESSES]
+    if not main:
+        return None
+    return f"{MAIN_GO_LABEL} " + ", ".join(f"[{t['term']}]({t['link']})" for t in main) + "."
+
+
+def _go_ancestors(db: Optional[Session], goids: set[str]) -> set[str]:
+    """The GO IDs among ``goids`` that are ancestors of others among them (CGD's go_path holds every pair)."""
+    numbers = [int(g.split(":")[1]) for g in goids if g.startswith("GO:")][:999]
+    if db is None or len(numbers) < 2:
+        return set()
+    child, ancestor = aliased(Go), aliased(Go)
+    try:
+        rows = (db.query(ancestor.goid)
+                .join(GoPath, GoPath.ancestor_go_no == ancestor.go_no)
+                .join(child, GoPath.child_go_no == child.go_no)
+                .filter(child.goid.in_(numbers), ancestor.goid.in_(numbers), child.go_no != ancestor.go_no)
+                .distinct())
+        return {f"GO:{goid:07d}" for (goid,) in rows}
+    except Exception:
+        logger.exception("GO ancestors lookup failed")
+        return set()
 
 
 def get_phenotypes(db: Session, gene: str, organism: Optional[str] = None) -> dict:

@@ -501,6 +501,28 @@ class TestReferenceLabels:
         assert self.clean("[Hoyer et al. 2012](/reference/CAL0000143925)") == (
             "[Nobile et al. 2012, PMID 22265407](/reference/CAL0000143925)")
 
+    def test_a_paper_named_without_its_link_gets_it(self):
+        assert self.clean("Cites: **Nobile et al. 2012, PMID 22265407** and Hoyer et al. 1998, PMID 9644209.") == (
+            "Cites: [Nobile et al. 2012, PMID 22265407](/reference/CAL0000143925) and "
+            "[Hoyer et al. 1998, PMID 9644209](/reference/CAL0080716).")
+
+
+class TestMainGoProcesses:
+    def test_three_best_supported_terms_without_their_ancestors(self, monkeypatch):
+        monkeypatch.setattr(chat_tools, "_go_ancestors", lambda db, goids: {"GO:0007155"})
+        processes = [{"goid": f"GO:{n:07d}", "term": name, "link": f"/go/GO:{n:07d}"} for n, name in [
+            (7155, "cell adhesion"), (44406, "adhesion of symbiont to host"), (98609, "cell-cell adhesion"),
+            (44010, "single-species biofilm formation"), (90605, "submerged biofilm formation")]]
+        assert chat_tools._main_go_processes(None, processes) == (
+            "**Main GO processes:** [adhesion of symbiont to host](/go/GO:0044406), "
+            "[cell-cell adhesion](/go/GO:0098609), [single-species biofilm formation](/go/GO:0044010).")
+
+    def test_the_models_line_is_replaced_by_the_lookups(self):
+        line = "**Main GO processes:** [cell-cell adhesion](/go/GO:0098609)."
+        text = "ALS3 is an adhesin.\n\n**Main GO processes**: [cell adhesion](/go/GO:0007155), [x](/go/GO:1).\n\nEnd."
+        out = chat_service._clean_reply(text, {"/go/GO:0098609", "/go/GO:0007155"}, None, None, {line})
+        assert out == f"ALS3 is an adhesin.\n\n{line}\n\nEnd."
+
 
 def test_dashes_and_non_breaking_characters_become_plain():
     text = "EFG1 \u2014 activator; single\u2011species biofilm; C.\u202falbicans; 1\u20133 genes"

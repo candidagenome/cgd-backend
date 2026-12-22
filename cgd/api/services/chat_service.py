@@ -68,13 +68,15 @@ two clauses: "induced in/required for Spider biofilm" becomes "it is induced in 
 for their formation", never "its expression is induced and required for".
 - When describing a gene, name it with its systematic name first, e.g. ALS3 (CR_07070C_A, orf19.1816), using the \
 orf19 name only when the lookup gives one.
+- "Verified", "Uncharacterized" and "Dubious" are the ORF's status in CGD, not facts about what the gene does: \
+write "ALS3 is a Verified ORF" if at all, never "a verified cell-wall adhesin".
 - Write genes in uppercase (ALS3) and proteins as Als3. Fit the length to the question: one or two sentences for \
 a simple fact (a name, a count, a location). For what a gene does, a short paragraph, or one bullet point per \
 role when it has three or more distinct roles. Give each sentence one subject: write "Its alleles differ in \
 adhesiveness. The protein is immunoprotective in mice and binds...", not "Its alleles differ, it is \
 immunoprotective, binds...".
-- For what a gene does, look up its gene summary and GO annotations together, then add one line with its main \
-GO biological process terms (the first few listed): "Main GO processes: [term](link), [term](link)".
+- For what a gene does, look up its gene summary and GO annotations together, then copy the GO lookup's \
+main_go_processes line exactly as its own paragraph (add, drop or reorder no terms).
 - When you describe what a gene does, end with "CGD's description cites: [label](link), [label](link)", copying \
 the label (with its PMID) and link of the first two description references exactly (not for a simple fact). They \
 support the description as a whole: never attach a paper to one claim.
@@ -108,6 +110,9 @@ TOOL_LINK_RE = re.compile(r'"(/[^"\s]*)"')
 REF_LABEL_RE = re.compile(r'"label": "((?:[^"\\]|\\.)*)", "link": "(/reference/[^"]+)"')
 REF_CITATION_RE = re.compile(r'"citation": "((?:[^"\\]|\\.)*)", "pmid": (\d+|null), "link": "(/reference/[^"]+)"')
 LABEL_NUMBER_RE = re.compile(r"\d{4,}")
+MAIN_GO_RESULT_RE = re.compile(r'"main_go_processes": "((?:[^"\\]|\\.)*)"')
+# The model's own "Main GO processes" line, however it marks it up
+MAIN_GO_LINE_RE = re.compile(r"^[*_ \t]*Main GO (?:biological )?processes\b.*$", re.IGNORECASE | re.MULTILINE)
 LABEL_AUTHOR_RE = re.compile(r"([A-Z][\w'-]+)\s+(?:et al|and)\b")
 # Bare citations some models write instead of Markdown links: 【/locus/X】 or [/locus/X]
 # Plain words for lookup names a model sometimes repeats to the user ("use the get_go_annotations tool")
@@ -260,11 +265,13 @@ def _reference_label(label: str, record: Optional[dict]) -> str:
 
 
 def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Optional[dict] = None,
-                 references: Optional[dict] = None) -> str:
+                 references: Optional[dict] = None, main_go: Optional[set] = None) -> str:
     """
     Drop the model's reasoning block and unlink any link that no lookup returned. Bold gene names from the
     lookups' gene lists (``gene_links``: upper-case name -> locus link) and plain CGD paths become links. A paper's
-    link whose text gives a PMID, year or first author other than CGD's record (``references``) shows CGD's.
+    link whose text gives a PMID, year or first author other than CGD's record (``references``) shows CGD's, and
+    a paper named by CGD's label without its link gets the link. A "Main GO processes" line is replaced by the
+    GO lookup's (``main_go``), so its terms are always the same, when the lookups gave one gene's.
     """
     text = THINK_RE.sub("", content or "").strip().translate(PLAIN_CHARACTERS)
 
@@ -275,6 +282,9 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
 
     text = BARE_CITATION_RE.sub(cite, text)
     text = CITATION_CODE_RE.sub("", text)
+    if main_go and len(main_go) == 1:
+        line = next(iter(main_go))
+        text = MAIN_GO_LINE_RE.sub(lambda m: line, text)
     text = SPACED_LINK_RE.sub(lambda m: f"]({m.group(1) or m.group(2)})", text)
     text = TOOL_NAME_RE.sub(lambda m: TOOL_WORDS[m.group(1).lower()], text)
     references = references or {}
@@ -285,6 +295,12 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
         return f"[{_reference_label(m.group(1), references.get(m.group(2)))}]({m.group(2)})"
 
     text = MD_LINK_RE.sub(link, text)
+    # A paper written as CGD's label without its link ("**Hoyer et al. 1998, PMID 9644209**") gets the link
+    for path, record in references.items():
+        if path in allowed_links:
+            label = re.escape(record["label"])
+            text = re.sub(rf"\*\*{label}\*\*|(?<![\[\w]){label}(?![\]\w])",
+                          lambda m: f"[{record['label']}]({path})", text)
 
     def bare_path(m):
         path = m.group(1).rstrip(".,;:")
@@ -313,8 +329,9 @@ def _collect_tables(tables: list[dict], new: list[dict], links: set[str], gene_l
 
 def _response(content: Optional[str], fallback: str, used: list[ToolUse], links: set[str],
               gene_links: dict, tables: list[dict], sources: list[dict],
-              references: Optional[dict] = None) -> ChatResponse:
-    return ChatResponse(reply=_clean_reply(content, links, gene_links, references) or fallback, tools_used=used,
+              references: Optional[dict] = None, main_go: Optional[set] = None) -> ChatResponse:
+    return ChatResponse(reply=_clean_reply(content, links, gene_links, references, main_go) or fallback,
+                        tools_used=used,
                         sources=[Source(**s) for s in sources],
                         tables=[GeneTable(**t) for t in tables[:MAX_TABLES]], model=settings.llm_model)
 
@@ -354,6 +371,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     tables: list[dict] = []
     sources: list[dict] = []
     references: dict[str, dict] = {}
+    main_go: set[str] = set()
 
     for _ in range(MAX_TOOL_ROUNDS):
         message = _call_model(messages, tools)
@@ -364,7 +382,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
                 # Some models end with only their hidden reasoning after the lookups: ask once for the answer
                 messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
                 content = _call_model(messages, None).get("content")
-            return _response(content, NO_ANSWER, used, links, gene_links, tables, sources, references)
+            return _response(content, NO_ANSWER, used, links, gene_links, tables, sources, references, main_go)
         messages.append({"role": "assistant", "content": message.get("content") or "", "tool_calls": calls})
         for i, call in enumerate(calls):
             name = call.get("function", {}).get("name", "")
@@ -373,6 +391,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
             result, new_tables = chat_tools.run_tool_with_tables(db, name, args)
             links.update(TOOL_LINK_RE.findall(result))
             references.update(_reference_records(result))
+            main_go.update(json.loads(f'"{x}"') for x in MAIN_GO_RESULT_RE.findall(result))
             _collect_tables(tables, new_tables, links, gene_links)
             sources += [s for s in chat_tools.sources(name, args, result) if s not in sources]
             messages.append({"role": "tool", "tool_call_id": call.get("id") or f"call_{len(used)}_{i}",
@@ -381,4 +400,4 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     # Out of lookup rounds: ask for an answer from what has been gathered
     messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
     message = _call_model(messages, None)
-    return _response(message.get("content"), UNFINISHED, used, links, gene_links, tables, sources, references)
+    return _response(message.get("content"), UNFINISHED, used, links, gene_links, tables, sources, references, main_go)
