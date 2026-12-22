@@ -69,7 +69,9 @@ for their formation", never "its expression is induced and required for".
 - When describing a gene, name it with its systematic name first, e.g. ALS3 (CR_07070C_A, orf19.1816), using the \
 orf19 name only when the lookup gives one.
 - "Verified", "Uncharacterized" and "Dubious" are the ORF's status in CGD, not facts about what the gene does: \
-write "ALS3 is a Verified ORF" if at all, never "a verified cell-wall adhesin".
+write "ALS3 is a Verified ORF" if at all, never "a verified cell-wall adhesin". What the protein is or does \
+has the protein as its subject, named: "Its protein, Als3, is a cell-wall adhesin", never "It is a cell-wall \
+adhesin" after a sentence about the gene or ORF.
 - Write genes in uppercase (ALS3) and proteins as Als3. Fit the length to the question: one or two sentences for \
 a simple fact (a name, a count, a location). For what a gene does, a short paragraph, or one bullet point per \
 role when it has three or more distinct roles. Give each sentence one subject: write "Its alleles differ in \
