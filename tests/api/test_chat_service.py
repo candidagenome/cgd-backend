@@ -663,14 +663,40 @@ class TestListAnswers:
             def scalar(self):
                 return "Candida auris B8441"
 
-        Row = namedtuple("Row", "feature_name gene_name headline")
-        rows = [Row("B9J08_001", "CAP1", "Putative transcription factor; drug response"),
-                Row("B9J08_002", "MDR1", "Efflux pump; increased in fluconazole-resistant isolates")]
+        Row = namedtuple("Row", "feature_no feature_name gene_name headline")
+        rows = [Row(1, "B9J08_001", "CAP1", "Putative transcription factor; drug response"),
+                Row(2, "B9J08_002", "MDR1", "Efflux pump; increased in fluconazole-resistant isolates"),
+                Row(3, "B9J08_003", "TAC1B", "Activator of drug-responsive genes; drug resistance mutations")]
 
         class DB:
             def query(self, *cols):
                 return Query(rows)
 
         monkeypatch.setattr(chat_tools, "_gene_table", lambda *a, **k: None)
+        monkeypatch.setattr(chat_tools, "_paper_counts", lambda db, nos: {1: 3, 2: 40, 3: 25})
         out = chat_tools.find_genes(DB(), "drug resistance", "auris")
-        assert out["opening"] == "*Candida auris* has 2 genes whose CGD descriptions mention drug or resistance."
+        assert out["opening"] == "*Candida auris* has 3 genes whose CGD descriptions mention drug or resistance."
+        # Both words before one word, then the most-studied
+        assert [g["gene"] for g in out["genes"]] == ["TAC1B", "MDR1", "CAP1"]
+        assert [g["papers"] for g in out["genes"]] == [25, 40, 3]
+
+    def test_list_answers_get_the_search_opening_and_no_orf_status(self):
+        opening = "*Candida auris* has 43 genes whose CGD descriptions mention drug or resistance."
+        reply = ("*Candida auris* has **43 genes** whose CGD descriptions mention drug-resistance phenotypes. "
+                 "Notable examples are:\n- **CAP1 (B9J08_005344)** - a Verified ORF. Its protein, Cap1, is a "
+                 "putative transcription factor.\n- **AOX2** - an Uncharacterized ORF. Its protein is an oxidase.")
+        assert chat_service._tidy_list_answer(reply, {opening}) == (
+            opening + " Notable examples are:\n- **CAP1 (B9J08_005344)** - Its protein, Cap1, is a putative "
+            "transcription factor.\n- **AOX2** - Its protein is an oxidase.")
+
+    def test_opening_left_alone_when_the_count_is_not_in_the_first_line(self):
+        opening = "*Candida auris* has 43 genes whose CGD descriptions mention drug."
+        reply = "Here is what CGD has.\nThere are 43 genes."
+        assert chat_service._tidy_list_answer(reply, {opening}) == reply
+
+
+def test_list_opening_matches_counts_with_or_without_commas():
+    opening = "*Candida albicans* has 1,234 genes whose CGD descriptions mention protein."
+    for written in ("1,234", "1234"):
+        reply = f"*C. albicans* has {written} genes linked to proteins. Examples include:\n- **A** - x."
+        assert chat_service._tidy_list_answer(reply, {opening}) == opening + " Examples include:\n- **A** - x."

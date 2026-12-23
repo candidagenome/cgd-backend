@@ -25,7 +25,7 @@ from cgd.api.services import (
     genome_version_service, go_service, locus_service, pangenome_service, regulation_service, search_service,
 )
 from cgd.core.settings import settings
-from cgd.models.models import Feature, Go, GoPath, Organism
+from cgd.models.models import Feature, Go, GoPath, Organism, RefProperty, RefpropFeat
 
 logger = logging.getLogger(__name__)
 
@@ -35,8 +35,8 @@ TOOL_CACHE_SECONDS = 3600
 # answer text, longer ones are cut (the Workbench link still opens the whole list where it can)
 MIN_TABLE_ROWS = 5
 MAX_TABLE_ROWS = 500
-# Most genes a description search returns
-FIND_GENES_MAX = 500
+# Most genes a description search ranks (the page's table shows the first MAX_TABLE_ROWS)
+FIND_GENES_MAX = 3000
 # Endings dropped from description-search keywords, longest first
 WORD_ENDINGS = ("ances", "ences", "ance", "ence", "ants", "ents", "ions", "ing", "ant", "ent", "ion", "ed", "es",
                 "s")
@@ -119,7 +119,7 @@ def _gene_details(db: Session, organism_no: Optional[int], feature_names: list[s
         return {}
     found = {}
     for i in range(0, len(names), 900):  # Oracle allows at most 1000 items in an IN list
-        rows = (db.query(Feature.feature_name, Feature.gene_name, Feature.headline)
+        rows = (db.query(Feature.feature_no, Feature.feature_name, Feature.gene_name, Feature.headline)
                 .filter(Feature.organism_no == organism_no,
                         func.upper(Feature.feature_name).in_(names[i:i + 900])).all())
         found.update({r.feature_name.upper(): (r.feature_name, r.gene_name, r.headline) for r in rows})
@@ -216,8 +216,23 @@ def _stem(word: str) -> str:
     return word
 
 
+def _paper_counts(db: Session, feature_nos: list[int]) -> dict[int, int]:
+    """Feature number -> how many papers CGD's literature guide links to the gene."""
+    counts = {}
+    for i in range(0, len(feature_nos), 900):  # Oracle allows at most 1000 items in an IN list
+        rows = (db.query(RefpropFeat.feature_no, func.count(func.distinct(RefProperty.reference_no)))
+                .join(RefProperty, RefProperty.ref_property_no == RefpropFeat.ref_property_no)
+                .filter(RefpropFeat.feature_no.in_(feature_nos[i:i + 900]))
+                .group_by(RefpropFeat.feature_no).all())
+        counts.update(dict(rows))
+    return counts
+
+
 def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit: int = 15) -> dict:
-    """Genes of one species whose description contains the keywords (default C. albicans), best matches first."""
+    """
+    Genes of one species whose description contains the keywords (default C. albicans): those matching more
+    keywords first, then the most-studied (most papers in CGD's literature guide).
+    """
     organism_no = _organism_no(organism)
     if organism_no is None:
         return {"error": f"Unknown organism {organism}; use albicans, auris, glabrata, parapsilosis, "
@@ -226,32 +241,39 @@ def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit
     if not words:
         return {"error": "Give at least one keyword of three or more letters."}
     stems = list(dict.fromkeys(_stem(w) for w in words))
-    rows = (db.query(Feature.feature_name, Feature.gene_name, Feature.headline)
-            .filter(Feature.organism_no == organism_no, Feature.feature_type == "ORF",
-                    ~func.upper(Feature.feature_name).like("ORF19.%"),
-                    ~func.upper(Feature.feature_name).like("ORF21.%"),
-                    or_(*[func.lower(Feature.headline).like(f"%{w}%") for w in stems]))
-            .limit(FIND_GENES_MAX).all())
+    matching = (db.query(Feature.feature_no, Feature.feature_name, Feature.gene_name, Feature.headline)
+                .filter(Feature.organism_no == organism_no, Feature.feature_type == "ORF",
+                        ~func.upper(Feature.feature_name).like("ORF19.%"),
+                        ~func.upper(Feature.feature_name).like("ORF21.%"),
+                        or_(*[func.lower(Feature.headline).like(f"%{w}%") for w in stems])))
+    rows = matching.limit(FIND_GENES_MAX).all()
+    total = matching.count() if len(rows) == FIND_GENES_MAX else len(rows)
+    papers = _paper_counts(db, [r.feature_no for r in rows])
     ranked = sorted(rows, key=lambda r: (-sum(w in (r.headline or "").lower() for w in stems),
-                                         r.gene_name is None, r.gene_name or "", r.feature_name))
+                                         -papers.get(r.feature_no, 0), r.gene_name is None, r.gene_name or "",
+                                         r.feature_name))
     organism_name = db.query(Organism.organism_name).filter(Organism.organism_no == organism_no).scalar()
     species = " ".join((organism_name or "").split()[:2])
     title = f"Genes whose description mentions {' or '.join(words)}"
-    if len(rows) == FIND_GENES_MAX:
-        title += f" (the first {FIND_GENES_MAX} matches)"
+    if total > len(rows):
+        title += f" (the first {FIND_GENES_MAX:,} of {total:,} matches)"
     table = _gene_table(db, title, organism_name,
-                        [{"feature_name": f, "gene": g, "description": h or ""} for f, g, h in ranked])
+                        [{"feature_name": r.feature_name, "gene": r.gene_name, "description": r.headline or ""}
+                         for r in ranked])
     return _with_tables({
         "organism": organism_name,
         "keywords": words,
         "search": f"A text search of CGD gene descriptions for {' or '.join(words)} (other word forms included), "
                   "not curated phenotype or GO annotations: a gene's description may mention a word without the "
                   "gene being involved.",
-        "matching_genes": len(rows),
-        "opening": f"*{species}* has {len(rows)} genes whose CGD descriptions mention {' or '.join(words)}.",
-        "genes": [{"gene": g or f, "systematic_name": f, "description": (h or "")[:120], "link": f"/locus/{f}",
-                   "keywords_matched": sum(w in (h or "").lower() for w in stems)}
-                  for f, g, h in _for_model(ranked, limit)],
+        "matching_genes": total,
+        "opening": f"*{species}* has {total:,} genes whose CGD descriptions mention {' or '.join(words)}.",
+        "order": "Genes matching more of the words come first, then the most-studied (most papers in CGD).",
+        "genes": [{"gene": r.gene_name or r.feature_name, "systematic_name": r.feature_name,
+                   "description": (r.headline or "")[:120], "link": f"/locus/{r.feature_name}",
+                   "keywords_matched": sum(w in (r.headline or "").lower() for w in stems),
+                   "papers": papers.get(r.feature_no, 0)}
+                  for r in _for_model(ranked, limit)],
     }, [table])
 
 

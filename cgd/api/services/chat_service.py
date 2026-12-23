@@ -123,6 +123,10 @@ REF_LABEL_RE = re.compile(r'"label": "((?:[^"\\]|\\.)*)", "link": "(/reference/[
 REF_CITATION_RE = re.compile(r'"citation": "((?:[^"\\]|\\.)*)", "pmid": (\d+|null), "link": "(/reference/[^"]+)"')
 LABEL_NUMBER_RE = re.compile(r"\d{4,}")
 MAIN_GO_RESULT_RE = re.compile(r'"main_go_processes": "((?:[^"\\]|\\.)*)"')
+# A description search's opening sentence ("*Candida auris* has 43 genes whose CGD descriptions mention ...")
+OPENING_RESULT_RE = re.compile(r'"opening": "((?:[^"\\]|\\.)*)"')
+# An ORF status sentence in a gene-list bullet ("CAP1 (B9J08_005344) - a Verified ORF. Its protein ...")
+ORF_STATUS_RE = re.compile(r"\b(?:It is )?an? (?:Verified|Uncharacterized|Dubious) ORF\.\s*", re.IGNORECASE)
 # The model's own "Main GO processes" line, however it marks it up
 MAIN_GO_LINE_RE = re.compile(r"^[*_ \t]*Main GO (?:biological )?processes\b.*$", re.IGNORECASE | re.MULTILINE)
 LABEL_AUTHOR_RE = re.compile(r"([A-Z][\w'-]+)\s+(?:et al|and)\b")
@@ -339,18 +343,31 @@ def _collect_tables(tables: list[dict], new: list[dict], links: set[str], gene_l
             tables.append(table)
 
 
-def _drop_list_citations(text: str) -> str:
-    """Remove "CGD's description cites: ..." from an answer about a gene list (its table carries the sources)."""
+def _tidy_list_answer(text: str, openings: set[str]) -> str:
+    """
+    An answer about a gene list (its table carries the sources): no "CGD's description cites" lines or ORF
+    statuses in the example bullets, and the search's own opening sentence instead of the model's version of it
+    (the sentence giving the gene count), so the answer always says what was searched.
+    """
     text = DESCRIPTION_CITES_RE.sub("", text)
+    text = ORF_STATUS_RE.sub("", text)
+    if len(openings) == 1:
+        opening = next(iter(openings))
+        count = re.search(r"\bhas ([\d,]+) genes\b", opening)
+        if count:
+            number = "|".join({re.escape(count.group(1)), count.group(1).replace(",", "")})
+            first = re.compile(rf"^[^\n]*?(?<![\d,])(?:{number})(?![\d,])[^\n]*?\bgenes\b[^\n]*?\.(?=\s|$)")
+            text = first.sub(lambda m: opening, text, count=1)
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
 def _response(content: Optional[str], fallback: str, used: list[ToolUse], links: set[str],
               gene_links: dict, tables: list[dict], sources: list[dict],
-              references: Optional[dict] = None, main_go: Optional[set] = None) -> ChatResponse:
+              references: Optional[dict] = None, main_go: Optional[set] = None,
+              openings: Optional[set] = None) -> ChatResponse:
     reply = _clean_reply(content, links, gene_links, references, main_go)
     if tables and any(t.name in GENE_LIST_TOOLS for t in used):
-        reply = _drop_list_citations(reply)
+        reply = _tidy_list_answer(reply, openings or set())
     return ChatResponse(reply=reply or fallback,
                         tools_used=used,
                         sources=[Source(**s) for s in sources],
@@ -393,6 +410,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     sources: list[dict] = []
     references: dict[str, dict] = {}
     main_go: set[str] = set()
+    openings: set[str] = set()
 
     for _ in range(MAX_TOOL_ROUNDS):
         message = _call_model(messages, tools)
@@ -403,7 +421,8 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
                 # Some models end with only their hidden reasoning after the lookups: ask once for the answer
                 messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
                 content = _call_model(messages, None).get("content")
-            return _response(content, NO_ANSWER, used, links, gene_links, tables, sources, references, main_go)
+            return _response(content, NO_ANSWER, used, links, gene_links, tables, sources, references, main_go,
+                             openings)
         messages.append({"role": "assistant", "content": message.get("content") or "", "tool_calls": calls})
         for i, call in enumerate(calls):
             name = call.get("function", {}).get("name", "")
@@ -413,6 +432,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
             links.update(TOOL_LINK_RE.findall(result))
             references.update(_reference_records(result))
             main_go.update(json.loads(f'"{x}"') for x in MAIN_GO_RESULT_RE.findall(result))
+            openings.update(json.loads(f'"{x}"') for x in OPENING_RESULT_RE.findall(result))
             _collect_tables(tables, new_tables, links, gene_links)
             sources += [s for s in chat_tools.sources(name, args, result) if s not in sources]
             messages.append({"role": "tool", "tool_call_id": call.get("id") or f"call_{len(used)}_{i}",
@@ -421,4 +441,5 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     # Out of lookup rounds: ask for an answer from what has been gathered
     messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
     message = _call_model(messages, None)
-    return _response(message.get("content"), UNFINISHED, used, links, gene_links, tables, sources, references, main_go)
+    return _response(message.get("content"), UNFINISHED, used, links, gene_links, tables, sources, references, main_go,
+                     openings)
