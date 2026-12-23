@@ -3,6 +3,7 @@ Tests for the chat assistant loop (chat_service) and its lookup helpers
 (chat_tools), with the model replaced by scripted replies.
 """
 import json
+from collections import namedtuple
 
 import pytest
 
@@ -615,3 +616,61 @@ def test_links_with_spaces_around_the_path_are_repaired():
 def test_description_search_keywords_match_other_word_forms():
     assert [chat_tools._stem(w) for w in ("resistance", "resistant", "drug", "drugs", "adhesion", "biofilm")] == \
         ["resist", "resist", "drug", "drug", "adhes", "biofilm"]
+
+
+class TestListAnswers:
+    def table(self):
+        rows = [{"gene": f"G{i}", "systematic_name": f"B9J08_00{i}", "description": "", "link": f"/locus/B9J08_00{i}"}
+                for i in range(6)]
+        return {"title": "Genes whose description mentions drug", "organism": "Candida auris B8441", "total": 6,
+                "columns": [{"field": "gene", "header": "Gene"}], "rows": rows, "workbench": None}
+
+    def answer(self, monkeypatch, tool, tables, reply):
+        result = '{"link": "/reference/CAL1", "x": "/reference/CAL2"}'
+        monkeypatch.setattr(chat_tools, "run_tool_with_tables", lambda db, name, args: (result, tables))
+        scripted_model(monkeypatch, [
+            {"content": "", "tool_calls": [tool_call(tool, {"keywords": "drug"})]},
+            {"content": reply},
+        ])
+        return chat_service.chat(None, ask("Which genes?")).reply
+
+    def test_gene_list_answers_drop_per_gene_citations(self, enabled, monkeypatch):
+        reply = self.answer(monkeypatch, "find_genes", [self.table()],
+                            "Examples include:\n- **G1** - a transporter. **CGD's description cites:** "
+                            "[A et al. 2023, PMID 1](/reference/CAL1), [B et al. 2020, PMID 2](/reference/CAL2).\n"
+                            "- **G2** - a kinase.\n\nCGD's description cites: [A et al. 2023, PMID 1](/reference/CAL1)")
+        assert reply == ("Examples include:\n- [G1](/locus/B9J08_001) - a transporter.\n"
+                         "- [G2](/locus/B9J08_002) - a kinase.")
+
+    def test_single_gene_answers_keep_citations(self, enabled, monkeypatch):
+        text = "ALS3 is an adhesin.\n\nCGD's description cites: [A et al. 2023, PMID 1](/reference/CAL1)."
+        assert self.answer(monkeypatch, "get_gene", [], text) == text
+
+    def test_description_search_gives_the_opening_sentence(self, monkeypatch):
+        class Query:
+            def __init__(self, rows):
+                self.rows = rows
+
+            def filter(self, *args):
+                return self
+
+            def limit(self, n):
+                return self
+
+            def all(self):
+                return self.rows
+
+            def scalar(self):
+                return "Candida auris B8441"
+
+        Row = namedtuple("Row", "feature_name gene_name headline")
+        rows = [Row("B9J08_001", "CAP1", "Putative transcription factor; drug response"),
+                Row("B9J08_002", "MDR1", "Efflux pump; increased in fluconazole-resistant isolates")]
+
+        class DB:
+            def query(self, *cols):
+                return Query(rows)
+
+        monkeypatch.setattr(chat_tools, "_gene_table", lambda *a, **k: None)
+        out = chat_tools.find_genes(DB(), "drug resistance", "auris")
+        assert out["opening"] == "*Candida auris* has 2 genes whose CGD descriptions mention drug or resistance."

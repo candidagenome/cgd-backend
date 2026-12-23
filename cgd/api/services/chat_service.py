@@ -72,10 +72,11 @@ orf19 name only when the lookup gives one.
 write "ALS3 is a Verified ORF" if at all, never "a verified cell-wall adhesin". What the protein is or does \
 has the protein as its subject, named: "Its protein, Als3, is a cell-wall adhesin", never "It is a cell-wall \
 adhesin" after a sentence about the gene or ORF.
-- Describe a description search as what it is: "42 *C. auris* genes whose CGD descriptions mention drug or \
-resistance", never "genes associated with" or "involved in" it, nor phenotypes. Never rank genes ("most cited", \
-"most important") unless a lookup ranks them: say "examples include".
-- In answers about many genes, give each example one line: GENE (systematic name) - its description in brief.
+- Describe a description search as what it is: begin with its opening sentence exactly as given, never \
+"genes associated with" or "involved in" it, nor phenotypes. Never rank genes ("most cited", "most important") \
+unless a lookup ranks them: say "examples include".
+- In answers about many genes, give each example one line: GENE (systematic name) - its description in brief, \
+without its ORF status or cited papers.
 - Write species names in italics (*Candida auris*, *C. auris*), genes in uppercase (ALS3) and proteins as Als3. \
 Fit the length to the question: one or two sentences for \
 a simple fact (a name, a count, a location). For what a gene does, a short paragraph, or one bullet point per \
@@ -108,6 +109,10 @@ PLAIN_CHARACTERS = str.maketrans({"\u2014": "-", "\u2013": "-", "\u2011": "-", "
 # Replies shown when the model gave no answer; never cached, so the next asker gets a fresh try
 NO_ANSWER = "Sorry, I have no answer for that."
 UNFINISHED = "Sorry, I could not finish that answer."
+# Lookups whose gene lists are shown as tables: answers about them cite no papers per example gene
+GENE_LIST_TOOLS = {"find_genes", "genes_with_go_term"}
+DESCRIPTION_CITES_RE = re.compile(r"[ \t]*\**CGD['\u2019]s description cites:?\**:?\**[ \t]*"
+                                  r"(?:\[[^\]]+\]\([^)\s]+\)[,;]?[ \t]*(?:and[ \t]+)?)*\.?", re.IGNORECASE)
 THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
 # A Markdown link written with spaces around its path: [term]( /go/GO:1 )
@@ -334,10 +339,19 @@ def _collect_tables(tables: list[dict], new: list[dict], links: set[str], gene_l
             tables.append(table)
 
 
+def _drop_list_citations(text: str) -> str:
+    """Remove "CGD's description cites: ..." from an answer about a gene list (its table carries the sources)."""
+    text = DESCRIPTION_CITES_RE.sub("", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
 def _response(content: Optional[str], fallback: str, used: list[ToolUse], links: set[str],
               gene_links: dict, tables: list[dict], sources: list[dict],
               references: Optional[dict] = None, main_go: Optional[set] = None) -> ChatResponse:
-    return ChatResponse(reply=_clean_reply(content, links, gene_links, references, main_go) or fallback,
+    reply = _clean_reply(content, links, gene_links, references, main_go)
+    if tables and any(t.name in GENE_LIST_TOOLS for t in used):
+        reply = _drop_list_citations(reply)
+    return ChatResponse(reply=reply or fallback,
                         tools_used=used,
                         sources=[Source(**s) for s in sources],
                         tables=[GeneTable(**t) for t in tables[:MAX_TABLES]], model=settings.llm_model)

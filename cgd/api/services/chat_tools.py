@@ -235,6 +235,7 @@ def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit
     ranked = sorted(rows, key=lambda r: (-sum(w in (r.headline or "").lower() for w in stems),
                                          r.gene_name is None, r.gene_name or "", r.feature_name))
     organism_name = db.query(Organism.organism_name).filter(Organism.organism_no == organism_no).scalar()
+    species = " ".join((organism_name or "").split()[:2])
     title = f"Genes whose description mentions {' or '.join(words)}"
     if len(rows) == FIND_GENES_MAX:
         title += f" (the first {FIND_GENES_MAX} matches)"
@@ -247,6 +248,7 @@ def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit
                   "not curated phenotype or GO annotations: a gene's description may mention a word without the "
                   "gene being involved.",
         "matching_genes": len(rows),
+        "opening": f"*{species}* has {len(rows)} genes whose CGD descriptions mention {' or '.join(words)}.",
         "genes": [{"gene": g or f, "systematic_name": f, "description": (h or "")[:120], "link": f"/locus/{f}",
                    "keywords_matched": sum(w in (h or "").lower() for w in stems)}
                   for f, g, h in _for_model(ranked, limit)],
