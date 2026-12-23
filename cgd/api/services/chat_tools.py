@@ -37,6 +37,9 @@ MIN_TABLE_ROWS = 5
 MAX_TABLE_ROWS = 500
 # Most genes a description search returns
 FIND_GENES_MAX = 500
+# Endings dropped from description-search keywords, longest first
+WORD_ENDINGS = ("ances", "ences", "ance", "ence", "ants", "ents", "ions", "ing", "ant", "ent", "ion", "ed", "es",
+                "s")
 # Longest list sent to the Gene List Workbench in its URL (?genes=...)
 MAX_WORKBENCH_URL_GENES = 300
 # When the page shows a list as a table, the model gets only its first genes (so it summarizes instead of
@@ -205,6 +208,14 @@ def _organism_no(organism: Optional[str]) -> Optional[int]:
     return next((no for word, no in SPECIES_ORGANISM_NO.items() if word in text), None)
 
 
+def _stem(word: str) -> str:
+    """Drop a common English ending so a keyword matches its other forms: resistance -> resist (resistant)."""
+    for suffix in WORD_ENDINGS:
+        if word.endswith(suffix) and len(word) - len(suffix) >= 4:
+            return word[:-len(suffix)]
+    return word
+
+
 def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit: int = 15) -> dict:
     """Genes of one species whose description contains the keywords (default C. albicans), best matches first."""
     organism_no = _organism_no(organism)
@@ -214,13 +225,14 @@ def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit
     words = [w for w in keywords.lower().split() if len(w) > 2][:5]
     if not words:
         return {"error": "Give at least one keyword of three or more letters."}
+    stems = list(dict.fromkeys(_stem(w) for w in words))
     rows = (db.query(Feature.feature_name, Feature.gene_name, Feature.headline)
             .filter(Feature.organism_no == organism_no, Feature.feature_type == "ORF",
                     ~func.upper(Feature.feature_name).like("ORF19.%"),
                     ~func.upper(Feature.feature_name).like("ORF21.%"),
-                    or_(*[func.lower(Feature.headline).like(f"%{w}%") for w in words]))
+                    or_(*[func.lower(Feature.headline).like(f"%{w}%") for w in stems]))
             .limit(FIND_GENES_MAX).all())
-    ranked = sorted(rows, key=lambda r: (-sum(w in (r.headline or "").lower() for w in words),
+    ranked = sorted(rows, key=lambda r: (-sum(w in (r.headline or "").lower() for w in stems),
                                          r.gene_name is None, r.gene_name or "", r.feature_name))
     organism_name = db.query(Organism.organism_name).filter(Organism.organism_no == organism_no).scalar()
     title = f"Genes whose description mentions {' or '.join(words)}"
@@ -231,9 +243,12 @@ def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit
     return _with_tables({
         "organism": organism_name,
         "keywords": words,
+        "search": f"A text search of CGD gene descriptions for {' or '.join(words)} (other word forms included), "
+                  "not curated phenotype or GO annotations: a gene's description may mention a word without the "
+                  "gene being involved.",
         "matching_genes": len(rows),
         "genes": [{"gene": g or f, "systematic_name": f, "description": (h or "")[:120], "link": f"/locus/{f}",
-                   "keywords_matched": sum(w in (h or "").lower() for w in words)}
+                   "keywords_matched": sum(w in (h or "").lower() for w in stems)}
                   for f, g, h in _for_model(ranked, limit)],
     }, [table])
 

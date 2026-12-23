@@ -610,3 +610,8 @@ class TestSources:
 def test_links_with_spaces_around_the_path_are_repaired():
     reply = chat_service._clean_reply("GO: [cell adhesion]( /go/GO:0007155 ), [x]( /go/GO:1)", {"/go/GO:0007155"})
     assert reply == "GO: [cell adhesion](/go/GO:0007155), x"
+
+
+def test_description_search_keywords_match_other_word_forms():
+    assert [chat_tools._stem(w) for w in ("resistance", "resistant", "drug", "drugs", "adhesion", "biofilm")] == \
+        ["resist", "resist", "drug", "drug", "adhes", "biofilm"]
