@@ -700,3 +700,10 @@ def test_list_opening_matches_counts_with_or_without_commas():
     for written in ("1,234", "1234"):
         reply = f"*C. albicans* has {written} genes linked to proteins. Examples include:\n- **A** - x."
         assert chat_service._tidy_list_answer(reply, {opening}) == opening + " Examples include:\n- **A** - x."
+
+
+def test_descriptions_lose_their_html():
+    text = "Required for azole resistance; upregulates <i>ERG11</i> and <i>MDR1</i> &amp; MRR1"
+    assert chat_tools._plain(text) == "Required for azole resistance; upregulates ERG11 and MDR1 & MRR1"
+    table = chat_tools._gene_table(None, "Genes", None, [{"feature_name": None, "gene": "UPC2", "description": text}])
+    assert table["rows"][0]["description"] == "Required for azole resistance; upregulates ERG11 and MDR1 & MRR1"

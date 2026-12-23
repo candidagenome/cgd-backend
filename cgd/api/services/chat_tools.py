@@ -8,6 +8,7 @@ an optional organism argument ("auris", "C. glabrata") keeps one species.
 """
 from __future__ import annotations
 
+import html
 import json
 import logging
 import math
@@ -99,6 +100,14 @@ def _pick_organisms(results: dict, organism: Optional[str]) -> dict:
     return {name: data for name, data in results.items() if all(w in name.lower() for w in words)}
 
 
+HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _plain(text: Optional[str]) -> str:
+    """A CGD description as plain text: its inline HTML (<i>ERG11</i>) and entities removed."""
+    return html.unescape(HTML_TAG_RE.sub("", text or ""))
+
+
 def _as_dict(response) -> dict:
     return response.model_dump() if hasattr(response, "model_dump") else response
 
@@ -146,7 +155,7 @@ def _gene_table(db: Session, title: str, organism: Optional[str], genes: list[di
         fn = g.get("feature_name")
         feature_name, gene_name, headline = details.get((fn or "").upper(), (fn, g.get("gene"), None))
         row = {"gene": gene_name or feature_name or g.get("gene"), "systematic_name": feature_name,
-               "description": g.get("description") or headline or "",
+               "description": _plain(g.get("description") or headline),
                "link": f"/locus/{feature_name}" if feature_name else None}
         row.update({field: g.get(field) for field, _ in columns or []})
         rows.append(row)
@@ -197,7 +206,7 @@ def search_cgd(db: Session, query: str, organism: Optional[str] = None, limit: i
         rows = []
         for h in hits[:limit]:
             fields = {"name": h.get("name"), "organism": h.get("organism"),
-                      "description": (h.get("description") or "")[:200], "link": h.get("link")}
+                      "description": _plain(h.get("description"))[:200], "link": h.get("link")}
             rows.append({k: v for k, v in fields.items() if v})
         out[category] = rows
     return out
@@ -270,7 +279,7 @@ def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit
         "opening": f"*{species}* has {total:,} genes whose CGD descriptions mention {' or '.join(words)}.",
         "order": "Genes matching more of the words come first, then the most-studied (most papers in CGD).",
         "genes": [{"gene": r.gene_name or r.feature_name, "systematic_name": r.feature_name,
-                   "description": (r.headline or "")[:120], "link": f"/locus/{r.feature_name}",
+                   "description": _plain(r.headline)[:120], "link": f"/locus/{r.feature_name}",
                    "keywords_matched": sum(w in (r.headline or "").lower() for w in stems),
                    "papers": papers.get(r.feature_no, 0)}
                   for r in _for_model(ranked, limit)],
@@ -317,7 +326,7 @@ def get_gene(db: Session, gene: str, organism: Optional[str] = None) -> dict:
             "feature_type": d.get("feature_type"),
             "qualifier": d.get("feature_qualifier"),
             "name_description": d.get("name_description"),
-            "description": d.get("headline"),
+            "description": _plain(d.get("headline")),
             "aliases": aliases[:12],
             "s_cerevisiae_ortholog": sgd.get("gene_name") or sgd.get("feature_name") if sgd else None,
             "candida_orthologs": [
