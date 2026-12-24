@@ -27,7 +27,7 @@ def scripted_model(monkeypatch, replies):
     """Replace the model call with ``replies`` in order; return the list of message lists it received."""
     seen = []
 
-    def fake_call(messages, tools):
+    def fake_call(messages, tools, tool_choice=None):
         seen.append(list(messages))
         return replies.pop(0)
 
@@ -78,12 +78,46 @@ class TestChatLoop:
         assert seen[-1][-1]["content"].startswith("Answer now")
 
     def test_only_recent_history_is_sent(self, enabled, monkeypatch):
-        seen = scripted_model(monkeypatch, [{"content": "ok"}])
+        seen = scripted_model(monkeypatch, [{"content": "ok"}, {"content": "ok"}])
         history = [ChatMessage(role="user" if i % 2 == 0 else "assistant", content=f"m{i}") for i in range(15)]
         chat_service.chat(None, history)
         sent = seen[0]
         assert sent[0]["role"] == "system"
         assert [m["content"] for m in sent[1:]] == [f"m{i}" for i in range(15 - chat_service.MAX_HISTORY_MESSAGES, 15)]
+
+    def test_an_answer_without_lookups_gets_one_required_lookup(self, enabled, monkeypatch):
+        monkeypatch.setattr(chat_tools, "run_tool_with_tables",
+                            lambda db, name, args: (json.dumps({"link": "/go/GO:0030448"}), []))
+        choices = []
+
+        def fake_call(messages, tools, tool_choice=None):
+            choices.append(tool_choice)
+            return [{"content": "From the earlier reply: 112 genes."},
+                    {"content": "", "tool_calls": [tool_call("genes_with_go_term", {"goid": "GO:0030448"})]},
+                    {"content": "Annotated genes: [GO:0030448](/go/GO:0030448)."}][len(choices) - 1]
+
+        monkeypatch.setattr(chat_service, "_call_model", fake_call)
+        history = [ChatMessage(role="user", content="Hyphal growth genes?"),
+                   ChatMessage(role="assistant", content="112 genes."),
+                   ChatMessage(role="user", content="Hyphal growth genes?")]
+        result = chat_service.chat(None, history)
+        assert result.reply == "Annotated genes: [GO:0030448](/go/GO:0030448)."
+        assert choices == [None, "required", None]
+        assert [t.name for t in result.tools_used] == ["genes_with_go_term"]
+
+    def test_the_first_answer_stays_when_the_required_lookup_fails(self, enabled, monkeypatch):
+        def fake_call(messages, tools, tool_choice=None):
+            if tool_choice == "required":  # Groq refuses a reply without a lookup with an error
+                raise chat_service.ChatUnavailable("no tool called")
+            return {"content": "Hello."}
+
+        monkeypatch.setattr(chat_service, "_call_model", fake_call)
+        assert chat_service.chat(None, ask("hi")).reply == "Hello."
+
+    def test_the_off_topic_reply_needs_no_lookup(self, enabled, monkeypatch):
+        seen = scripted_model(monkeypatch, [{"content": chat_service.OFF_TOPIC_REPLY}])
+        assert chat_service.chat(None, ask("Write a poem")).reply == chat_service.OFF_TOPIC_REPLY
+        assert len(seen) == 1
 
     def test_disabled_without_model_url(self, monkeypatch):
         monkeypatch.setattr(chat_service.settings, "llm_base_url", None)
@@ -195,16 +229,17 @@ class TestEmptyAnswer:
         assert chat_service.chat(None, ask("ALS3?")).reply == "ALS3 is an adhesin."
         assert seen[-1][-1]["content"] == chat_service.FINAL_ANSWER_REQUEST
 
-    def test_empty_reply_without_lookups_is_not_retried_or_cached(self, enabled, monkeypatch):
-        seen = scripted_model(monkeypatch, [{"content": ""}, {"content": "Hello."}])
+    def test_empty_reply_without_lookups_is_not_cached(self, enabled, monkeypatch):
+        seen = scripted_model(monkeypatch, [{"content": ""}, {"content": ""},
+                                            {"content": "Hello."}, {"content": "Hello."}])
         assert chat_service.chat(None, ask("hi")).reply == chat_service.NO_ANSWER
-        assert len(seen) == 1
+        assert len(seen) == 2
         assert chat_service.chat(None, ask("hi")).reply == "Hello."
 
 
 class TestHistory:
     def test_long_earlier_answers_are_shortened(self, enabled, monkeypatch):
-        seen = scripted_model(monkeypatch, [{"content": "Fine."}])
+        seen = scripted_model(monkeypatch, [{"content": "Fine."}, {"content": "Fine."}])
         long_reply = "word " * 600
         history = [ChatMessage(role="user", content=f"q{i}") if i % 2 == 0
                    else ChatMessage(role="assistant", content=long_reply) for i in range(9)]
@@ -259,28 +294,28 @@ class TestSearchHelp:
 
 class TestCaching:
     def test_repeated_opening_question_reuses_the_answer(self, enabled, monkeypatch):
-        seen = scripted_model(monkeypatch, [{"content": "First answer."}])
+        seen = scripted_model(monkeypatch, [{"content": "First answer."}] * 2)
         first = chat_service.chat(None, ask("What is ALS3?"))
         again = chat_service.chat(None, ask("  what is ALS3 "))
         assert (first.reply, first.cached) == ("First answer.", False)
         assert (again.reply, again.cached) == ("First answer.", True)
-        assert len(seen) == 1
+        assert len(seen) == 2
 
     def test_follow_up_questions_are_not_cached(self, enabled, monkeypatch):
-        seen = scripted_model(monkeypatch, [{"content": "a"}, {"content": "b"}])
+        seen = scripted_model(monkeypatch, [{"content": "a"}] * 2 + [{"content": "b"}] * 2)
         history = [ChatMessage(role="user", content="What is ALS3?"),
                    ChatMessage(role="assistant", content="An adhesin."),
                    ChatMessage(role="user", content="And its orthologs?")]
         chat_service.chat(None, history)
         chat_service.chat(None, history)
-        assert len(seen) == 2
+        assert len(seen) == 4
 
     def test_cache_can_be_turned_off(self, enabled, monkeypatch):
         monkeypatch.setattr(chat_service.settings, "chat_cache_seconds", 0)
-        seen = scripted_model(monkeypatch, [{"content": "a"}, {"content": "b"}])
+        seen = scripted_model(monkeypatch, [{"content": "a"}] * 2 + [{"content": "b"}] * 2)
         chat_service.chat(None, ask("What is ALS3?"))
         assert chat_service.chat(None, ask("What is ALS3?")).reply == "b"
-        assert len(seen) == 2
+        assert len(seen) == 4
 
     def test_lookup_results_are_reused(self, monkeypatch):
         calls = []

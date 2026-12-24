@@ -104,6 +104,10 @@ Markdown tables): summarize, give the total and name at most five genes.
 - Never mention tool or function names; describe what you looked up in plain words. /no_think"""
 
 FINAL_ANSWER_REQUEST = "Answer now using only the lookup results above."
+# Asked once when the model answers without looking anything up (from an earlier reply or its own knowledge)
+LOOKUP_REQUEST = ("Look this up in CGD now and answer from the lookup results, not from earlier replies or your "
+                  "own knowledge.")
+OFF_TOPIC_REPLY = "I can only answer questions about the data in CGD."
 # Typographic dashes and non-breaking hyphens/spaces models write become a plain "-" and space, so answers
 # read like the rest of CGD and copied text (gene names, "single-species") searches as typed
 PLAIN_CHARACTERS = str.maketrans({"\u2014": "-", "\u2013": "-", "\u2011": "-", "\u2010": "-",
@@ -203,11 +207,13 @@ def is_enabled() -> bool:
     return bool(settings.llm_base_url)
 
 
-def _call_model(messages: list[dict], tools: Optional[list[dict]]) -> dict:
+def _call_model(messages: list[dict], tools: Optional[list[dict]], tool_choice: Optional[str] = None) -> dict:
     headers = {"Authorization": f"Bearer {settings.llm_api_key}"} if settings.llm_api_key else {}
     payload = {"model": settings.llm_model, "messages": messages, "temperature": 0.2}
     if tools:
         payload["tools"] = tools
+        if tool_choice:
+            payload["tool_choice"] = tool_choice
     url = f"{settings.llm_base_url.rstrip('/')}/chat/completions"
     try:
         for attempt in (1, 2):
@@ -440,6 +446,17 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     for _ in range(MAX_TOOL_ROUNDS):
         message = _call_model(messages, tools)
         calls = message.get("tool_calls") or []
+        if not calls and not used and OFF_TOPIC_REPLY not in (message.get("content") or ""):
+            # An answer without lookups repeats an earlier reply or the model's own knowledge, without the tables,
+            # links and checks a lookup brings: ask once more with a lookup required, keeping the first answer if
+            # the model still makes none (Groq then refuses the reply), the call fails or the model is busy
+            try:
+                retry = _call_model(messages + [{"role": "user", "content": LOOKUP_REQUEST}], tools, "required")
+            except (ChatUnavailable, ModelBusy):
+                retry = {}
+            if retry.get("tool_calls"):
+                messages.append({"role": "user", "content": LOOKUP_REQUEST})
+                message, calls = retry, retry["tool_calls"]
         if not calls:
             content = message.get("content")
             if not THINK_RE.sub("", content or "").strip() and used:
