@@ -287,22 +287,43 @@ def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit
 
 
 def genes_with_go_term(db: Session, goid: str, organism: Optional[str] = None, limit: int = 40) -> dict:
-    """Genes of one species annotated to a GO term or its descendants (default C. albicans)."""
+    """
+    Genes of one species annotated to a GO term or its descendants (default C. albicans), the most-studied
+    (most papers in CGD's literature guide) first.
+    """
     organism_no = _organism_no(organism)
     if organism_no is None:
         return {"error": f"Unknown organism {organism}."}
     d = _as_dict(go_service.get_go_term_genes(db, goid, organism_no))
-    genes = sorted(d.get("genes") or [],
-                   key=lambda g: (g.get("gene_name") is None, g.get("gene_name") or "", g["feature_name"]))
+    genes = d.get("genes") or []
+    papers = _paper_counts(db, [g["feature_no"] for g in genes])
+    details = _gene_details(db, organism_no, [g["feature_name"] for g in genes])
+    genes = sorted(genes, key=lambda g: (-papers.get(g["feature_no"], 0), g.get("gene_name") is None,
+                                         g.get("gene_name") or "", g["feature_name"]))
     term_id = d.get("goid") or goid
+    term = d.get("go_term") or term_id
+    children = " or its child terms" if (d.get("term_count") or 1) > 1 else ""
     organism_name = db.query(Organism.organism_name).filter(Organism.organism_no == organism_no).scalar()
-    table = _gene_table(db, f"Genes annotated to {d.get('go_term') or term_id} ({term_id}) or its child terms",
-                        organism_name, [{"feature_name": g["feature_name"], "gene": g.get("gene_name")} for g in genes],
+    species = " ".join((organism_name or "").split()[:2])
+    aspect = db.query(Go.go_aspect).filter(Go.goid == int(term_id.split(":")[-1])).scalar()
+    kind = {"P": "GO process", "F": "GO function", "C": "GO component"}.get(aspect, "GO term")
+
+    def description(g):
+        return (details.get(g["feature_name"].upper()) or (None, None, ""))[2] or ""
+
+    table = _gene_table(db, f"Genes annotated to {term} ({term_id}){children}", organism_name,
+                        [{"feature_name": g["feature_name"], "gene": g.get("gene_name"), "description": description(g)}
+                         for g in genes],
                         workbench=f"/gene-list-workbench?go={quote(term_id, safe=':')}&organism={organism_no}")
     return _with_tables({
         "goid": d.get("goid"), "term": d.get("go_term"), "organism_no": organism_no,
         "gene_count": len(genes), "includes_descendant_terms": d.get("term_count"),
-        "genes": [{"gene": g.get("gene_name") or g["feature_name"], "link": f"/locus/{g['feature_name']}"}
+        "opening": f"*{species}* has {len(genes):,} genes annotated to the {kind} "
+                   f"[{term} ({term_id})](/go/{term_id}){children}.",
+        "order": "The most-studied genes (most papers in CGD) come first.",
+        "genes": [{"gene": g.get("gene_name") or g["feature_name"], "systematic_name": g["feature_name"],
+                   "description": _plain(description(g))[:120], "link": f"/locus/{g['feature_name']}",
+                   "papers": papers.get(g["feature_no"], 0)}
                   for g in _for_model(genes, limit)],
         "link": f"/go/{term_id}",
     }, [table])

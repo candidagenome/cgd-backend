@@ -680,6 +680,48 @@ class TestListAnswers:
         assert [g["gene"] for g in out["genes"]] == ["TAC1B", "MDR1", "CAP1"]
         assert [g["papers"] for g in out["genes"]] == [25, 40, 3]
 
+    def test_go_term_genes_are_ranked_described_and_opened(self, monkeypatch):
+        class Query:
+            def __init__(self, col):
+                self.col = col
+
+            def filter(self, *args):
+                return self
+
+            def scalar(self):
+                return "P" if self.col is chat_tools.Go.go_aspect else "Candida albicans SC5314"
+
+        class DB:
+            def query(self, col):
+                return Query(col)
+
+        genes = [{"feature_no": 1, "feature_name": "C2_09390W_A", "gene_name": "ABG1"},
+                 {"feature_no": 2, "feature_name": "CR_07070C_A", "gene_name": "ALS3"},
+                 {"feature_no": 3, "feature_name": "C1_07230C_A", "gene_name": "EFG1"}]
+        data = {"goid": "GO:0030448", "go_term": "hyphal growth", "term_count": 1, "genes": genes}
+        monkeypatch.setattr(chat_tools.go_service, "get_go_term_genes", lambda db, goid, org: data)
+        monkeypatch.setattr(chat_tools, "_paper_counts", lambda db, nos: {1: 5, 2: 300, 3: 600})
+        monkeypatch.setattr(chat_tools, "_gene_details", lambda db, org, names: {
+            n.upper(): (n, None, f"<i>Description</i> of {n}") for n in names})
+        tables = []
+        monkeypatch.setattr(chat_tools, "_gene_table", lambda db, title, *a, **k: tables.append(title))
+        monkeypatch.setattr(chat_tools, "_organism_no", lambda org: 3)
+        out = chat_tools.genes_with_go_term(DB(), "GO:0030448")
+        assert out["opening"] == ("*Candida albicans* has 3 genes annotated to the GO process "
+                                  "[hyphal growth (GO:0030448)](/go/GO:0030448).")
+        assert [g["gene"] for g in out["genes"]] == ["EFG1", "ALS3", "ABG1"]
+        assert out["genes"][0]["description"] == "Description of C1_07230C_A"
+        # No child terms, so the title does not mention them
+        assert tables == ["Genes annotated to hyphal growth (GO:0030448)"]
+
+    def test_go_list_opening_replaces_the_model_sentence(self):
+        opening = ("*Candida albicans* has 112 genes annotated to the GO process "
+                   "[hyphal growth (GO:0030448)](/go/GO:0030448).")
+        reply = ("CGD links *112 *Candida albicans* genes* to hyphal growth in C. albicans. The GO definition "
+                 "reads: \"Growth of fungi.\"")
+        assert chat_service._tidy_list_answer(reply, {opening}) == (
+            opening + " The GO definition reads: \"Growth of fungi.\"")
+
     def test_list_answers_get_the_search_opening_and_no_orf_status(self):
         opening = "*Candida auris* has 43 genes whose CGD descriptions mention drug or resistance."
         reply = ("*Candida auris* has **43 genes** whose CGD descriptions mention drug-resistance phenotypes. "

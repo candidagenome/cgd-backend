@@ -72,9 +72,11 @@ orf19 name only when the lookup gives one.
 write "ALS3 is a Verified ORF" if at all, never "a verified cell-wall adhesin". What the protein is or does \
 has the protein as its subject, named: "Its protein, Als3, is a cell-wall adhesin", never "It is a cell-wall \
 adhesin" after a sentence about the gene or ORF.
-- Describe a description search as what it is: begin with its opening sentence exactly as given, never \
-"genes associated with" or "involved in" it, nor phenotypes. Never rank genes ("most cited", "most important") \
-unless a lookup ranks them: say "examples include".
+- Describe a description search or GO term gene list as what it is: begin with its opening sentence exactly as \
+given, never "genes associated with" or "involved in" it, nor phenotypes. Genes of a GO term are "annotated to" \
+it, never "needed for" or "required for" it (annotations include negative regulators), and do not repeat the GO \
+ID after its definition. Never rank genes ("most cited", "most important") unless a lookup ranks them: say \
+"examples include".
 - In answers about many genes, give each example one line: GENE (systematic name) - its description in brief, \
 without its ORF status or cited papers.
 - Write species names in italics (*Candida auris*, *C. auris*), genes in uppercase (ALS3) and proteins as Als3. \
@@ -123,7 +125,7 @@ REF_LABEL_RE = re.compile(r'"label": "((?:[^"\\]|\\.)*)", "link": "(/reference/[
 REF_CITATION_RE = re.compile(r'"citation": "((?:[^"\\]|\\.)*)", "pmid": (\d+|null), "link": "(/reference/[^"]+)"')
 LABEL_NUMBER_RE = re.compile(r"\d{4,}")
 MAIN_GO_RESULT_RE = re.compile(r'"main_go_processes": "((?:[^"\\]|\\.)*)"')
-# A description search's opening sentence ("*Candida auris* has 43 genes whose CGD descriptions mention ...")
+# A gene list's opening sentence ("*Candida auris* has 43 genes whose CGD descriptions mention ...")
 OPENING_RESULT_RE = re.compile(r'"opening": "((?:[^"\\]|\\.)*)"')
 # An ORF status sentence in a gene-list bullet ("CAP1 (B9J08_005344) - a Verified ORF. Its protein ...")
 ORF_STATUS_RE = re.compile(r"\b(?:It is )?an? (?:Verified|Uncharacterized|Dubious) ORF\.\s*", re.IGNORECASE)
@@ -356,7 +358,9 @@ def _tidy_list_answer(text: str, openings: set[str]) -> str:
         count = re.search(r"\bhas ([\d,]+) genes\b", opening)
         if count:
             number = "|".join({re.escape(count.group(1)), count.group(1).replace(",", "")})
-            first = re.compile(rf"^[^\n]*?(?<![\d,])(?:{number})(?![\d,])[^\n]*?\bgenes\b[^\n]*?\.(?=\s|$)")
+            # The sentence ends at a period that does not follow an abbreviated genus ("C. albicans")
+            first = re.compile(rf"^[^\n]*?(?<![\d,])(?:{number})(?![\d,])[^\n]*?\bgenes\b"
+                               rf"[^\n]*?(?<!\b[A-Z])\.(?=\s|$)")
             text = first.sub(lambda m: opening, text, count=1)
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
