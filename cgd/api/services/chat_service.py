@@ -127,6 +127,9 @@ LABEL_NUMBER_RE = re.compile(r"\d{4,}")
 MAIN_GO_RESULT_RE = re.compile(r'"main_go_processes": "((?:[^"\\]|\\.)*)"')
 # A gene list's opening sentence ("*Candida auris* has 43 genes whose CGD descriptions mention ...")
 OPENING_RESULT_RE = re.compile(r'"opening": "((?:[^"\\]|\\.)*)"')
+LIST_ITEM_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s")
+# A closing summary that turns a gene list into genes needed for something ("genes that CGD records as needed for")
+NECESSITY_RE = re.compile(r"\b(?:needed|required|essential|necessary) for\b", re.IGNORECASE)
 # An ORF status sentence in a gene-list bullet ("CAP1 (B9J08_005344) - a Verified ORF. Its protein ...")
 ORF_STATUS_RE = re.compile(r"\b(?:It is )?an? (?:Verified|Uncharacterized|Dubious) ORF\.\s*", re.IGNORECASE)
 # The model's own "Main GO processes" line, however it marks it up
@@ -362,7 +365,25 @@ def _tidy_list_answer(text: str, openings: set[str]) -> str:
             first = re.compile(rf"^[^\n]*?(?<![\d,])(?:{number})(?![\d,])[^\n]*?\bgenes\b"
                                rf"[^\n]*?(?<!\b[A-Z])\.(?=\s|$)")
             text = first.sub(lambda m: opening, text, count=1)
+        # The opening links the GO term, so a bare link to it at the end of a line (after the definition) repeats it
+        for goid in re.findall(r"\(/go/(GO:\d+)\)", opening):
+            text = re.sub(rf"(?<=\S)[ \t]*\[{goid}\]\(/go/{goid}\)[ \t]*$", "", text, flags=re.MULTILINE)
+    text = _drop_necessity_closer(text)
     return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _drop_necessity_closer(text: str) -> str:
+    """
+    Drop a summary paragraph after the example bullets that calls the genes needed or required for something:
+    the list is of genes annotated to a term or mentioning words, not genes shown to be needed (bullets keep CGD's
+    own wording).
+    """
+    lines = text.split("\n")
+    bullets = [i for i, line in enumerate(lines) if LIST_ITEM_RE.match(line)]
+    if not bullets:
+        return text
+    tail = [line for line in lines[bullets[-1] + 1:] if not NECESSITY_RE.search(line) or LIST_ITEM_RE.match(line)]
+    return "\n".join(lines[:bullets[-1] + 1] + tail)
 
 
 def _response(content: Optional[str], fallback: str, used: list[ToolUse], links: set[str],

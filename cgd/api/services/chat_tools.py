@@ -19,14 +19,15 @@ from collections import Counter, OrderedDict, defaultdict
 from typing import Any, Callable, Optional
 from urllib.parse import quote
 
-from sqlalchemy import func, or_
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from cgd.api.services import (
     genome_version_service, go_service, locus_service, pangenome_service, regulation_service, search_service,
 )
 from cgd.core.settings import settings
-from cgd.models.models import Feature, Go, GoPath, Organism, RefProperty, RefpropFeat
+from cgd.models.models import (Feature, Go, GoAnnotation, GoPath, GoRef, Organism, RefProperty,
+                               RefpropFeat)
 
 logger = logging.getLogger(__name__)
 
@@ -237,6 +238,23 @@ def _paper_counts(db: Session, feature_nos: list[int]) -> dict[int, int]:
     return counts
 
 
+def _term_paper_counts(db: Session, goid: str, feature_nos: list[int]) -> dict[int, int]:
+    """Feature number -> how many papers support its annotations to a GO term or the term's descendants."""
+    go_no = db.query(Go.go_no).filter(Go.goid == int(goid.split(":")[-1])).scalar()
+    if go_no is None:
+        return {}
+    terms = (GoAnnotation.go_no == go_no) | GoAnnotation.go_no.in_(
+        select(GoPath.child_go_no).where(GoPath.ancestor_go_no == go_no))
+    counts = {}
+    for i in range(0, len(feature_nos), 900):  # Oracle allows at most 1000 items in an IN list
+        rows = (db.query(GoAnnotation.feature_no, func.count(func.distinct(GoRef.reference_no)))
+                .join(GoRef, GoRef.go_annotation_no == GoAnnotation.go_annotation_no)
+                .filter(terms, GoAnnotation.feature_no.in_(feature_nos[i:i + 900]))
+                .group_by(GoAnnotation.feature_no).all())
+        counts.update(dict(rows))
+    return counts
+
+
 def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit: int = 15) -> dict:
     """
     Genes of one species whose description contains the keywords (default C. albicans): those matching more
@@ -288,19 +306,20 @@ def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit
 
 def genes_with_go_term(db: Session, goid: str, organism: Optional[str] = None, limit: int = 40) -> dict:
     """
-    Genes of one species annotated to a GO term or its descendants (default C. albicans), the most-studied
-    (most papers in CGD's literature guide) first.
+    Genes of one species annotated to a GO term or its descendants (default C. albicans): those with the most
+    papers for the term first, then the most-studied (most papers in CGD's literature guide).
     """
     organism_no = _organism_no(organism)
     if organism_no is None:
         return {"error": f"Unknown organism {organism}."}
     d = _as_dict(go_service.get_go_term_genes(db, goid, organism_no))
     genes = d.get("genes") or []
-    papers = _paper_counts(db, [g["feature_no"] for g in genes])
-    details = _gene_details(db, organism_no, [g["feature_name"] for g in genes])
-    genes = sorted(genes, key=lambda g: (-papers.get(g["feature_no"], 0), g.get("gene_name") is None,
-                                         g.get("gene_name") or "", g["feature_name"]))
     term_id = d.get("goid") or goid
+    papers = _paper_counts(db, [g["feature_no"] for g in genes])
+    term_papers = _term_paper_counts(db, term_id, [g["feature_no"] for g in genes])
+    details = _gene_details(db, organism_no, [g["feature_name"] for g in genes])
+    genes = sorted(genes, key=lambda g: (-term_papers.get(g["feature_no"], 0), -papers.get(g["feature_no"], 0),
+                                         g.get("gene_name") is None, g.get("gene_name") or "", g["feature_name"]))
     term = d.get("go_term") or term_id
     children = " or its child terms" if (d.get("term_count") or 1) > 1 else ""
     organism_name = db.query(Organism.organism_name).filter(Organism.organism_no == organism_no).scalar()
@@ -320,10 +339,10 @@ def genes_with_go_term(db: Session, goid: str, organism: Optional[str] = None, l
         "gene_count": len(genes), "includes_descendant_terms": d.get("term_count"),
         "opening": f"*{species}* has {len(genes):,} genes annotated to the {kind} "
                    f"[{term} ({term_id})](/go/{term_id}){children}.",
-        "order": "The most-studied genes (most papers in CGD) come first.",
+        "order": "Genes with the most papers for this term come first, then the most-studied (most papers in CGD).",
         "genes": [{"gene": g.get("gene_name") or g["feature_name"], "systematic_name": g["feature_name"],
                    "description": _plain(description(g))[:120], "link": f"/locus/{g['feature_name']}",
-                   "papers": papers.get(g["feature_no"], 0)}
+                   "papers_for_term": term_papers.get(g["feature_no"], 0), "papers": papers.get(g["feature_no"], 0)}
                   for g in _for_model(genes, limit)],
         "link": f"/go/{term_id}",
     }, [table])

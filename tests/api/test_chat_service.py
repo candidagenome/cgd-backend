@@ -701,6 +701,8 @@ class TestListAnswers:
         data = {"goid": "GO:0030448", "go_term": "hyphal growth", "term_count": 1, "genes": genes}
         monkeypatch.setattr(chat_tools.go_service, "get_go_term_genes", lambda db, goid, org: data)
         monkeypatch.setattr(chat_tools, "_paper_counts", lambda db, nos: {1: 5, 2: 300, 3: 600})
+        # Papers for the term itself rank first: ABG1 and EFG1 tie on them, so total papers break the tie
+        monkeypatch.setattr(chat_tools, "_term_paper_counts", lambda db, goid, nos: {1: 2, 2: 1, 3: 2})
         monkeypatch.setattr(chat_tools, "_gene_details", lambda db, org, names: {
             n.upper(): (n, None, f"<i>Description</i> of {n}") for n in names})
         tables = []
@@ -709,7 +711,8 @@ class TestListAnswers:
         out = chat_tools.genes_with_go_term(DB(), "GO:0030448")
         assert out["opening"] == ("*Candida albicans* has 3 genes annotated to the GO process "
                                   "[hyphal growth (GO:0030448)](/go/GO:0030448).")
-        assert [g["gene"] for g in out["genes"]] == ["EFG1", "ALS3", "ABG1"]
+        assert [g["gene"] for g in out["genes"]] == ["EFG1", "ABG1", "ALS3"]
+        assert [g["papers_for_term"] for g in out["genes"]] == [2, 2, 1]
         assert out["genes"][0]["description"] == "Description of C1_07230C_A"
         # No child terms, so the title does not mention them
         assert tables == ["Genes annotated to hyphal growth (GO:0030448)"]
@@ -721,6 +724,19 @@ class TestListAnswers:
                  "reads: \"Growth of fungi.\"")
         assert chat_service._tidy_list_answer(reply, {opening}) == (
             opening + " The GO definition reads: \"Growth of fungi.\"")
+
+    def test_go_list_drops_the_repeated_go_link_and_a_needed_for_closer(self):
+        opening = ("*Candida albicans* has 112 genes annotated to the GO process "
+                   "[hyphal growth (GO:0030448)](/go/GO:0030448).")
+        reply = (opening + " The GO definition reads: \u201cGrowth of fungi.\u201d [GO:0030448](/go/GO:0030448)\n\n"
+                 "Examples include:\n- [EFG1](/locus/CR_07890W_A) - required for hyphal growth.\n"
+                 "- [ALS1](/locus/C6_03700W_A) - adhesin.\n\n"
+                 "These genes are among those that CGD records as being needed for hyphal growth.\n\n"
+                 "See the table for all of them.")
+        assert chat_service._tidy_list_answer(reply, {opening}) == (
+            opening + " The GO definition reads: \u201cGrowth of fungi.\u201d\n\n"
+            "Examples include:\n- [EFG1](/locus/CR_07890W_A) - required for hyphal growth.\n"
+            "- [ALS1](/locus/C6_03700W_A) - adhesin.\n\nSee the table for all of them.")
 
     def test_list_answers_get_the_search_opening_and_no_orf_status(self):
         opening = "*Candida auris* has 43 genes whose CGD descriptions mention drug or resistance."
