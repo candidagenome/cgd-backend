@@ -473,6 +473,9 @@ class TestGeneTables:
         org = result["Candida albicans SC5314"]
         assert org["documented_regulator_count"] == 6 and org["predicted_only_regulator_count"] == 1
         assert org["documented_target_count"] == 3
+        assert org["opening"] == ("In *Candida albicans*, CGD documents 6 transcription factors that regulate EFG1; "
+                                  "1 more is only predicted from binding motifs and not in this list.")
+        assert regs["columns"][-1]["header"] == "Papers"
 
     def test_model_sees_only_a_few_genes_of_a_table(self):
         assert chat_tools._for_model(list(range(60)), 25) == list(range(chat_tools.TABLE_MODEL_ROWS))
@@ -763,7 +766,7 @@ class TestListAnswers:
         assert title == "Genes annotated to hyphal growth (GO:0030448)"
         # ALS3's "contributes to" brings the qualifier column
         assert [h for _, h in columns] == ["Evidence", "Qualifier", "References"]
-        assert (efg1["evidence"], efg1["qualifier"], efg1["pmids"]) == ("IGI, IMP", "", "PMID 102, PMID 104")
+        assert (efg1["go_evidence"], efg1["qualifier"], efg1["pmids"]) == ("IGI, IMP", "", "PMID 102, PMID 104")
         assert chat_tools._pmids({11: 101, 12: None}) == "PMID 101, 1 other"
 
     def test_go_lists_rank_genes_mentioning_the_term_and_write_the_example_bullets(self, monkeypatch):
@@ -932,6 +935,21 @@ class TestListAnswers:
         reply = "*Candida albicans* has **1,303** genes whose CGD descriptions mention hyphal growth. More."
         assert chat_service._tidy_list_answer(reply, openings) == (
             "*Candida albicans* has 1,303 genes whose CGD descriptions mention required or hyphal. More.")
+
+    def test_regulation_answers_get_their_opening_and_caveat(self, enabled, monkeypatch):
+        opening = ("In *Candida albicans*, CGD documents 62 transcription factors that regulate EFG1, including EFG1 "
+                   "itself; 3 more are only predicted from binding motifs and not in this list.")
+        table = {"title": "Transcription factors that regulate EFG1", "organism": "Candida albicans SC5314",
+                 "total": 62, "columns": [{"field": "gene", "header": "Gene"}], "rows": [], "workbench": None}
+        result = json.dumps({"Candida albicans SC5314": {"opening": opening}})
+        monkeypatch.setattr(chat_tools, "run_tool_with_tables", lambda db, name, args: (result, [table]))
+        scripted_model(monkeypatch, [
+            {"content": "", "tool_calls": [tool_call("get_regulation", {"gene": "EFG1"})]},
+            {"content": "EFG1 is regulated by many transcription factors. CGD documents **62** transcription-factor "
+                        "regulators of EFG1. Examples include BRG1."},
+        ])
+        reply = chat_service.chat(None, ask("Which transcription factors regulate EFG1?")).reply
+        assert reply == f"{opening} {chat_service.REGULATION_NOTE} Examples include BRG1."
 
     def test_list_answers_get_the_search_opening_and_no_orf_status(self):
         opening = "*Candida auris* has 43 genes whose CGD descriptions mention drug or resistance."

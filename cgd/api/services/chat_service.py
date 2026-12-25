@@ -134,6 +134,9 @@ OPENING_RESULT_RE = re.compile(r'"opening": "((?:[^"\\]|\\.)*)"')
 # The line a gene list's lookup gives to introduce the example bullets (it says how they were ranked)
 EXAMPLES_INTRO_RESULT_RE = re.compile(r'"examples_intro": "((?:[^"\\]|\\.)*)"')
 # Follows a GO process list's opening: annotation is not the same as being required
+# Follows a regulation list's opening: activation and repression are experimental findings, not fixed roles
+REGULATION_NOTE = ("Activation and repression come from expression experiments, often under one condition; the "
+                   "gene's regulation tab gives each experiment's condition.")
 GO_PROCESS_NOTE = ("Annotation links a gene to the process; it includes genes required for it, genes that regulate "
                    "it and genes with other roles in it.")
 LIST_ITEM_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s")
@@ -368,34 +371,46 @@ def _tidy_list_answer(text: str, openings: set[str], intros: Optional[set[str]] 
     """
     text = DESCRIPTION_CITES_RE.sub("", text)
     text = ORF_STATUS_RE.sub("", text)
-    # The lookup whose count the model's first sentence gives (the earliest in the answer when there are several)
-    found = []
-    for opening in openings:
-        count = re.search(r"\bhas ([\d,]+) genes\b", opening)
-        if not count:
-            continue
-        number = "|".join({re.escape(count.group(1)), count.group(1).replace(",", "")})
-        # The sentence ends at a period that does not follow an abbreviated genus ("C. albicans")
-        first = re.compile(rf"^[^\n]*?(?<![\d,])(?:{number})(?![\d,])[^\n]*?\bgenes\b"
-                           rf"[^\n]*?(?<!\b[A-Z])\.(?=\s|$)")
-        match = first.search(text)
-        if match:
-            found.append((match.start(), opening, first))
-    if found:
-        _, opening, first = min(found, key=lambda f: f[0])
-        full = opening
-        if "annotated to the GO process" in opening and GO_PROCESS_NOTE not in text:
-            full = f"{opening} {GO_PROCESS_NOTE}"
-        text = first.sub(lambda m: full, text, count=1)
-        # The opening links the GO term, so a bare link to it at the end of a line (after the definition) repeats it
-        for goid in re.findall(r"\(/go/(GO:\d+)\)", opening):
-            text = re.sub(rf"(?<=\S)[ \t]*\[{goid}\]\(/go/{goid}\)[ \t]*$", "", text, flags=re.MULTILINE)
+    text = _apply_opening(text, openings)
     if examples:
         text = _replace_examples(text, examples, next(iter(intros)) if intros and len(intros) == 1 else None)
     if intros and len(intros) == 1:
         text = _replace_examples_intro(text, next(iter(intros)))
     text = _drop_necessity_closer(text)
     return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _apply_opening(text: str, openings: set[str]) -> str:
+    """
+    The lookup's own opening sentence in place of the model's version of it (the first line up to the sentence
+    giving the count), so the answer always says what was counted; GO process and regulation openings get their
+    caveat. With several lookups, the one whose count appears first in the answer.
+    """
+    found = []
+    for opening in openings:
+        count = re.search(r"\b(?:has|documents) ([\d,]+) (?:genes|transcription factors)\b", opening)
+        if not count:
+            continue
+        number = "|".join({re.escape(count.group(1)), count.group(1).replace(",", "")})
+        # The sentence ends at a period that does not follow an abbreviated genus ("C. albicans")
+        first = re.compile(rf"^[^\n]*?(?<![\d,])(?:{number})(?![\d,])[^\n]*?"
+                           rf"\b(?:genes|regulators|transcription[- ]factors)\b[^\n]*?(?<!\b[A-Z])\.(?=\s|$)")
+        match = first.search(text)
+        if match:
+            found.append((match.start(), opening, first))
+    if not found:
+        return text
+    _, opening, first = min(found, key=lambda f: f[0])
+    full = opening
+    if "annotated to the GO process" in opening and GO_PROCESS_NOTE not in text:
+        full = f"{opening} {GO_PROCESS_NOTE}"
+    elif "transcription factors that regulate" in opening and REGULATION_NOTE not in text:
+        full = f"{opening} {REGULATION_NOTE}"
+    text = first.sub(lambda m: full, text, count=1)
+    # The opening links the GO term, so a bare link to it at the end of a line (after the definition) repeats it
+    for goid in re.findall(r"\(/go/(GO:\d+)\)", opening):
+        text = re.sub(rf"(?<=\S)[ \t]*\[{goid}\]\(/go/{goid}\)[ \t]*$", "", text, flags=re.MULTILINE)
+    return text
 
 
 def _replace_examples(text: str, examples: list[str], intro: Optional[str]) -> str:
@@ -453,6 +468,8 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
               references: Optional[dict] = None, main_go: Optional[set] = None,
               openings: Optional[set] = None, intros: Optional[set] = None) -> ChatResponse:
     reply = _clean_reply(content, links, gene_links, references, main_go)
+    if openings and not (tables and any(t.name in GENE_LIST_TOOLS for t in used)):
+        reply = _apply_opening(reply, openings)  # a regulation answer: its opening only
     if tables and any(t.name in GENE_LIST_TOOLS for t in used):
         examples = [t["examples"] for t in tables if t.get("examples")]
         reply = _tidy_list_answer(reply, openings or set(), intros, examples[0] if len(examples) == 1 else None)

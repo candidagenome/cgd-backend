@@ -449,13 +449,14 @@ def genes_with_go_term(db: Session, goid: str, organism: Optional[str] = None, l
         return ", ".join(sorted(support.get(g["feature_no"], {}).get("evidence", ())))
 
     rows = [{"feature_name": g["feature_name"], "gene": g.get("gene_name"), "description": description(g),
-             "evidence": evidence(g),
+             "go_evidence": evidence(g),
              "qualifier": ", ".join(sorted(support.get(g["feature_no"], {}).get("qualifiers", ()))),
              "pmids": _pmids(support.get(g["feature_no"], {}).get("papers", {})),
              "pmid_links": _pmid_links(support.get(g["feature_no"], {}))}
             for g in genes]
     # Qualifiers ("contributes to") are rare on process annotations: a column only when some gene has one
-    columns = [("evidence", "Evidence")] + ([("qualifier", "Qualifier")] if any(r["qualifier"] for r in rows) else [])
+    qualifier = [("qualifier", "Qualifier")] if any(r["qualifier"] for r in rows) else []
+    columns = [("go_evidence", "Evidence")] + qualifier
     table = _gene_table(db, f"Genes annotated to {term} ({term_id}){children}", organism_name, rows,
                         columns + [("pmids", "References")],
                         workbench=f"/gene-list-workbench?go={quote(term_id, safe=':')}&organism={organism_no}")
@@ -722,7 +723,7 @@ def get_regulation(db: Session, gene: str, organism: Optional[str] = None) -> di
              "role": _role(r.get("activator"), r.get("repressor")),
              "evidence": _evidence(r.get("binding_evidence"), r.get("expression_evidence")),
              "references": r.get("reference_count")} for r in documented],
-            [("role", "Regulation"), ("evidence", "Evidence"), ("references", "References")]))
+            [("role", "Regulation"), ("evidence", "Evidence"), ("references", "Papers")]))
         organism_no = _organism_no(org)
         target_genes = [t for t in targets.get("targets") or [] if t.get("documented")]
         tables.append(_gene_table(db, f"Genes regulated by {name}", org, [
@@ -731,7 +732,17 @@ def get_regulation(db: Session, gene: str, organism: Optional[str] = None) -> di
              "evidence": _evidence(t.get("binding"), t.get("expression"))} for t in target_genes],
             [("role", "Regulation"), ("evidence", "Evidence")],
             workbench=f"/gene-list-workbench?regulator={quote(name)}&organism={organism_no}" if organism_no else None))
+        predicted = len(regulators) - len(documented)
+        itself = any((r["tf"].get("display_name") or "").upper() == name for r in documented)
+        species = " ".join(org.split()[:2])
+        opening = (f"In *{species}*, CGD documents {len(documented):,} transcription factors that regulate {name}"
+                   + (f", including {name} itself" if itself else "")
+                   + (f"; {predicted:,} more {'is' if predicted == 1 else 'are'} only predicted from binding motifs "
+                      "and not in this list" if predicted else "") + ".")
         out[org] = {
+            "opening": opening if documented else None,
+            "direction_note": "Activator and repressor come from expression experiments, often under one condition: "
+                              "say a direction is what an experiment found, not a fixed role.",
             "documented_regulators": [
                 {"tf": r["tf"].get("display_name") or r["tf"].get("name"),
                  "binding_evidence": r.get("binding_evidence"), "expression_evidence": r.get("expression_evidence"),
