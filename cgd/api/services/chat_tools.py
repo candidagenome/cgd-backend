@@ -335,6 +335,10 @@ def _pmids(papers: dict) -> str:
     return text
 
 
+def _have(n: int) -> str:
+    return "has" if n == 1 else "have"
+
+
 def _term_words(term: str) -> list[str]:
     """The distinctive words of a GO term name ("hyphal growth" -> hyphal), for finding genes whose description
     mentions it."""
@@ -432,6 +436,9 @@ def genes_with_go_term(db: Session, goid: str, organism: Optional[str] = None, l
                 g.get("gene_name") is None, g.get("gene_name") or "", g["feature_name"])
 
     genes = sorted(genes, key=relevance)
+    ranks = [relevance(g) for g in genes]
+    mention_count = sum(1 for r in ranks if not r[0])
+    mutant_count = sum(1 for r in ranks if not r[1])
     children = " or its child terms" if (d.get("term_count") or 1) > 1 else ""
     organism_name = db.query(Organism.organism_name).filter(Organism.organism_no == organism_no).scalar()
     species = " ".join((organism_name or "").split()[:2])
@@ -469,6 +476,10 @@ def genes_with_go_term(db: Session, goid: str, organism: Optional[str] = None, l
         "order": "Genes whose descriptions mention the term come first, then those with mutant evidence (IMP, IGI), "
                  "then those with the most papers for this term, then the most-studied (most papers in CGD).",
         "examples_intro": intro,
+        "composition": (f"Of the {len(genes):,} genes, "
+                        + (f"{mention_count:,} {_have(mention_count)} CGD descriptions that mention "
+                           f"{' or '.join(words)} and " if words else "")
+                        + f"{mutant_count:,} {_have(mutant_count)} mutant evidence (IMP or IGI)."),
         "genes": [{"gene": g.get("gene_name") or g["feature_name"], "systematic_name": g["feature_name"],
                    "description": _brief(description(g)), "link": f"/locus/{g['feature_name']}",
                    "evidence": evidence(g), "papers_for_term": term_papers.get(g["feature_no"], 0),

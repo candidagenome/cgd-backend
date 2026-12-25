@@ -811,6 +811,8 @@ class TestListAnswers:
         assert made[0][1]["pmid_links"] == [{"label": "PMID 11", "link": "/reference/CAL1"},
                                             {"label": "PMID 12", "link": "/reference/CAL2"}]
         assert out["examples_intro"].startswith("Examples, those whose CGD descriptions mention hyphal first")
+        assert out["composition"] == ("Of the 3 genes, 1 has CGD descriptions that mention hyphal and 2 have mutant "
+                                      "evidence (IMP or IGI).")
         assert chat_tools._term_words("single-species biofilm formation") == ["biofilm"]
 
     def test_server_example_bullets_replace_the_model_list(self):
