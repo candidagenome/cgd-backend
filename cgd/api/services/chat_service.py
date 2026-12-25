@@ -146,7 +146,7 @@ LINK_ONLY_RE = re.compile(r"^\s*\[[^\]]+\]\([^)]+\)\.?\s*$")
 # A closing summary that turns a gene list into genes needed for something ("genes that CGD records as needed for")
 NECESSITY_RE = re.compile(r"\b(?:needed|required|essential|necessary) for\b", re.IGNORECASE)
 # A closing remark that gestures at the rest of a list without numbers ("and many more")
-VAGUE_REST_RE = re.compile(r"\b(?:many|numerous|several) (?:more|others)\b", re.IGNORECASE)
+VAGUE_REST_RE = re.compile(r"\b(?:many|numerous|several) (?:more|others)\b|\bfull list\b", re.IGNORECASE)
 # An ORF status sentence in a gene-list bullet ("CAP1 (B9J08_005344) - a Verified ORF. Its protein ...")
 ORF_STATUS_RE = re.compile(r"\b(?:It is )?an? (?:Verified|Uncharacterized|Dubious) ORF\.\s*", re.IGNORECASE)
 # The model's own "Main GO processes" line, however it marks it up
@@ -434,12 +434,20 @@ def _apply_opening(text: str, openings: set[str]) -> tuple[str, Optional[str]]:
 def _replace_examples(text: str, examples: list[str], intro: Optional[str]) -> str:
     """
     The lookup's example bullets (the top of its table, in CGD's wording) in place of the model's: its first list,
-    and any lines of its own about single genes ("[BRG1](/locus/...) is an activator of EFG1.") or bare links.
+    and any lines of its own about single genes ("[BRG1](/locus/...) is an activator of EFG1."), restating the
+    examples (naming two or more of them) or holding only a link.
     Without a model list, the bullets follow the model's line introducing examples (ending in a colon), or the
     opening paragraph with the intro line.
     """
+    genes = re.findall(r"^- \[([^\]]+)\]", "\n".join(examples), re.MULTILINE)
+
+    def restates_examples(line: str) -> bool:
+        """The model's own version of the examples: a line naming two or more of the example genes."""
+        return sum(1 for g in genes if re.search(rf"\b{re.escape(g)}\b", line)) >= 2
+
     lines = [line for i, line in enumerate(text.split("\n"))
-             if i == 0 or LIST_ITEM_RE.match(line) or not (GENE_LINE_RE.match(line) or LINK_ONLY_RE.match(line))]
+             if i == 0 or LIST_ITEM_RE.match(line)
+             or not (GENE_LINE_RE.match(line) or LINK_ONLY_RE.match(line) or restates_examples(line))]
     first = next((i for i, line in enumerate(lines) if LIST_ITEM_RE.match(line)), None)
     if first is None:
         colon = next((i for i, line in enumerate(lines) if i > 0 and line.rstrip().endswith(":")), None)

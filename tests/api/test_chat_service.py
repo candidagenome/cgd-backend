@@ -992,6 +992,18 @@ class TestListAnswers:
             "EFG1 (CR_07890W_A) encodes a bHLH transcription factor.\n\n"
             f"{opening} {chat_service.REGULATION_NOTE} Examples:\n- BRG1")
 
+    def test_the_models_inline_examples_and_full_list_pointer_go(self):
+        opening = "In *Candida albicans*, CGD documents 62 transcription factors that regulate EFG1."
+        intro = "Examples (documented regulators with the most papers):"
+        tables = [{"opening": opening, "examples_intro": intro,
+                   "examples": ["- [EFG1](/locus/CR_07890W_A) (CR_07890W_A) - activator",
+                                "- [BRG1](/locus/C1_05140W_A) (C1_05140W_A) - activator"]}]
+        reply = ("CGD documents 62 transcription factors that regulate EFG1.\n\n"
+                 "Examples of documented regulators are [EFG1](/locus/CR_07890W_A), **BRG1 (C1_05140W_A)**.\n\n"
+                 "For the full list see the regulation tab: [/locus/EFG1?tab=regulation](/locus/EFG1?tab=regulation).")
+        assert chat_service._tidy_list_answer(reply, {opening}, tables=tables, require_opening=True) == (
+            f"{opening} {chat_service.REGULATION_NOTE}\n\n{intro}\n" + "\n".join(tables[0]["examples"]))
+
     def test_a_gene_answer_with_a_regulation_lookup_is_left_alone(self):
         opening = "In *Candida albicans*, CGD documents 62 transcription factors that regulate EFG1."
         reply = ("EFG1 is a bHLH transcription factor.\n\n"
