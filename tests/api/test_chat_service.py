@@ -3,6 +3,7 @@ Tests for the chat assistant loop (chat_service) and its lookup helpers
 (chat_tools), with the model replaced by scripted replies.
 """
 import json
+import re
 from collections import namedtuple
 
 import pytest
@@ -962,7 +963,7 @@ class TestListAnswers:
     def test_the_examples_of_the_list_the_answer_opens_with_are_used(self):
         albicans = "In *Candida albicans*, CGD documents 62 transcription factors that regulate EFG1."
         glabrata = "In *Candida glabrata*, CGD documents 13 transcription factors that regulate EFG1."
-        intro = "Examples, the documented regulators with the most papers:"
+        intro = "Examples (documented regulators with the most papers):"
         tables = [{"opening": albicans, "examples_intro": intro, "examples": ["- BRG1 - activator"]},
                   {"opening": glabrata, "examples_intro": intro, "examples": ["- TEC1 - activator"]}]
         reply = ("CGD documents 13 transcription factors that regulate EFG1 in C. glabrata.\n\n"
@@ -971,6 +972,15 @@ class TestListAnswers:
                  "CGD's description cites: [A et al. 2020, PMID 1](/reference/CAL1)")
         assert chat_service._tidy_list_answer(reply, {albicans, glabrata}, tables=tables) == (
             f"{glabrata} {chat_service.REGULATION_NOTE}\n\n{intro}\n- TEC1 - activator")
+
+    def test_the_models_own_example_sentences_and_bare_links_go(self):
+        examples = ["- [BRG1](/locus/C1_05140W_A) (C1_05140W_A) - activator; 4 papers"]
+        reply = ("Opening with 62 regulators.\n\n[BRG1](/locus/C1_05140W_A) is an activator of "
+                 "[EFG1](/locus/CR_07890W_A).\n\n[CAS5](/locus/C4_05880C_A) is an activator.\n\n"
+                 "[EFG1 regulation](/locus/EFG1?tab=regulation)\n\nSee the table.")
+        out = chat_service._replace_examples(reply, examples, "Examples:")
+        assert re.sub(r"\n{3,}", "\n\n", out) == (
+            "Opening with 62 regulators.\n\nExamples:\n" + examples[0] + "\n\nSee the table.")
 
     def test_a_gene_answer_with_a_regulation_lookup_is_left_alone(self):
         opening = "In *Candida albicans*, CGD documents 62 transcription factors that regulate EFG1."

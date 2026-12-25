@@ -58,7 +58,7 @@ EXAMPLE_GENES = 3
 EXAMPLE_DESCRIPTION_CHARS = 160
 # A regulation answer's example bullets: how many, and the line before them
 REGULATION_EXAMPLES = 5
-REGULATION_EXAMPLES_INTRO = "Examples, the documented regulators with the most papers:"
+REGULATION_EXAMPLES_INTRO = "Examples (documented regulators with the most papers):"
 # Evidence codes from mutant phenotypes or genetic interactions: the gene was shown to matter for the process
 MUTANT_EVIDENCE = {"IMP", "IGI"}
 # Words of GO term names too general to show a description is about the term

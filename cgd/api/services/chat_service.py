@@ -140,6 +140,9 @@ REGULATION_NOTE = ("Activation and repression come from expression experiments, 
 GO_PROCESS_NOTE = ("Annotation links a gene to the process; it includes genes required for it, genes that regulate "
                    "it and genes with other roles in it.")
 LIST_ITEM_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s")
+# A line of the model's own about one gene ("[BRG1](/locus/C1_05140W_A) is an activator of EFG1."), or a bare link
+GENE_LINE_RE = re.compile(r"^\s*(?:\*\*)?\[[^\]]+\]\(/locus/[^)]+\)")
+LINK_ONLY_RE = re.compile(r"^\s*\[[^\]]+\]\([^)]+\)\.?\s*$")
 # A closing summary that turns a gene list into genes needed for something ("genes that CGD records as needed for")
 NECESSITY_RE = re.compile(r"\b(?:needed|required|essential|necessary) for\b", re.IGNORECASE)
 # A closing remark that gestures at the rest of a list without numbers ("and many more")
@@ -428,13 +431,19 @@ def _apply_opening(text: str, openings: set[str]) -> tuple[str, Optional[str]]:
 
 def _replace_examples(text: str, examples: list[str], intro: Optional[str]) -> str:
     """
-    The lookup's example bullets (the top of its table, in CGD's wording) in place of the model's first list, or
-    after the opening paragraph, with the intro line, when the model wrote none.
+    The lookup's example bullets (the top of its table, in CGD's wording) in place of the model's: its first list,
+    and any lines of its own about single genes ("[BRG1](/locus/...) is an activator of EFG1.") or bare links.
+    Without a model list, the bullets follow the model's line introducing examples (ending in a colon), or the
+    opening paragraph with the intro line.
     """
-    lines = text.split("\n")
+    lines = [line for i, line in enumerate(text.split("\n"))
+             if i == 0 or LIST_ITEM_RE.match(line) or not (GENE_LINE_RE.match(line) or LINK_ONLY_RE.match(line))]
     first = next((i for i, line in enumerate(lines) if LIST_ITEM_RE.match(line)), None)
     if first is None:
-        paragraphs = text.split("\n\n", 1)
+        colon = next((i for i, line in enumerate(lines) if i > 0 and line.rstrip().endswith(":")), None)
+        if colon is not None:
+            return "\n".join(lines[:colon + 1] + examples + lines[colon + 1:])
+        paragraphs = "\n".join(lines).split("\n\n", 1)
         block = "\n".join(([intro] if intro else []) + examples)
         return "\n\n".join([paragraphs[0], block] + paragraphs[1:])
     last = first
