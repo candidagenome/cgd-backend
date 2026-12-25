@@ -142,6 +142,8 @@ GO_PROCESS_NOTE = ("Annotation links a gene to the process; it includes genes re
 LIST_ITEM_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s")
 # A closing summary that turns a gene list into genes needed for something ("genes that CGD records as needed for")
 NECESSITY_RE = re.compile(r"\b(?:needed|required|essential|necessary) for\b", re.IGNORECASE)
+# A closing remark that gestures at the rest of a list without numbers ("and many more")
+VAGUE_REST_RE = re.compile(r"\b(?:many|numerous|several) (?:more|others)\b", re.IGNORECASE)
 # An ORF status sentence in a gene-list bullet ("CAP1 (B9J08_005344) - a Verified ORF. Its protein ...")
 ORF_STATUS_RE = re.compile(r"\b(?:It is )?an? (?:Verified|Uncharacterized|Dubious) ORF\.\s*", re.IGNORECASE)
 # The model's own "Main GO processes" line, however it marks it up
@@ -363,15 +365,25 @@ def _collect_tables(tables: list[dict], new: list[dict], links: set[str], gene_l
 
 
 def _tidy_list_answer(text: str, openings: set[str], intros: Optional[set[str]] = None,
-                      examples: Optional[list[str]] = None) -> str:
+                      examples: Optional[list[str]] = None, tables: Optional[list[dict]] = None,
+                      require_opening: bool = False) -> str:
     """
     An answer about a gene list (its table carries the sources): no "CGD's description cites" lines or ORF
     statuses in the example bullets, and the search's own opening sentence instead of the model's version of it
     (the sentence giving the gene count), so the answer always says what was searched.
     """
-    text = DESCRIPTION_CITES_RE.sub("", text)
-    text = ORF_STATUS_RE.sub("", text)
-    text = _apply_opening(text, openings)
+    opened, chosen = _apply_opening(text, openings)
+    if require_opening and chosen is None:  # not an answer about the list (e.g. what a gene does)
+        return text
+    text = ORF_STATUS_RE.sub("", DESCRIPTION_CITES_RE.sub("", opened))
+    # The examples (and their intro line) of the table the answer opens with, or of the only table that has some
+    with_examples = [t for t in tables or [] if t.get("examples")]
+    match = [t for t in with_examples if chosen and t.get("opening") == chosen]
+    if not match and len(with_examples) == 1:
+        match = with_examples
+    if match:
+        examples = match[0]["examples"]
+        intros = {match[0]["examples_intro"]} if match[0].get("examples_intro") else intros
     if examples:
         text = _replace_examples(text, examples, next(iter(intros)) if intros and len(intros) == 1 else None)
     if intros and len(intros) == 1:
@@ -380,11 +392,12 @@ def _tidy_list_answer(text: str, openings: set[str], intros: Optional[set[str]] 
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
-def _apply_opening(text: str, openings: set[str]) -> str:
+def _apply_opening(text: str, openings: set[str]) -> tuple[str, Optional[str]]:
     """
     The lookup's own opening sentence in place of the model's version of it (the first line up to the sentence
     giving the count), so the answer always says what was counted; GO process and regulation openings get their
-    caveat. With several lookups, the one whose count appears first in the answer.
+    caveat. With several lookups, the one whose count appears first in the answer. Returns the text and the
+    opening used (None when the answer gives no lookup's count).
     """
     found = []
     for opening in openings:
@@ -399,7 +412,7 @@ def _apply_opening(text: str, openings: set[str]) -> str:
         if match:
             found.append((match.start(), opening, first))
     if not found:
-        return text
+        return text, None
     _, opening, first = min(found, key=lambda f: f[0])
     full = opening
     if "annotated to the GO process" in opening and GO_PROCESS_NOTE not in text:
@@ -410,7 +423,7 @@ def _apply_opening(text: str, openings: set[str]) -> str:
     # The opening links the GO term, so a bare link to it at the end of a line (after the definition) repeats it
     for goid in re.findall(r"\(/go/(GO:\d+)\)", opening):
         text = re.sub(rf"(?<=\S)[ \t]*\[{goid}\]\(/go/{goid}\)[ \t]*$", "", text, flags=re.MULTILINE)
-    return text
+    return text, opening
 
 
 def _replace_examples(text: str, examples: list[str], intro: Optional[str]) -> str:
@@ -459,7 +472,8 @@ def _drop_necessity_closer(text: str) -> str:
     bullets = [i for i, line in enumerate(lines) if LIST_ITEM_RE.match(line)]
     if not bullets:
         return text
-    tail = [line for line in lines[bullets[-1] + 1:] if not NECESSITY_RE.search(line) or LIST_ITEM_RE.match(line)]
+    tail = [line for line in lines[bullets[-1] + 1:]
+            if LIST_ITEM_RE.match(line) or not (NECESSITY_RE.search(line) or VAGUE_REST_RE.search(line))]
     return "\n".join(lines[:bullets[-1] + 1] + tail)
 
 
@@ -468,11 +482,11 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
               references: Optional[dict] = None, main_go: Optional[set] = None,
               openings: Optional[set] = None, intros: Optional[set] = None) -> ChatResponse:
     reply = _clean_reply(content, links, gene_links, references, main_go)
-    if openings and not (tables and any(t.name in GENE_LIST_TOOLS for t in used)):
-        reply = _apply_opening(reply, openings)  # a regulation answer: its opening only
     if tables and any(t.name in GENE_LIST_TOOLS for t in used):
-        examples = [t["examples"] for t in tables if t.get("examples")]
-        reply = _tidy_list_answer(reply, openings or set(), intros, examples[0] if len(examples) == 1 else None)
+        reply = _tidy_list_answer(reply, openings or set(), intros, tables=tables)
+    elif tables and openings:
+        # A regulation lookup: tidied as a gene list only when the answer gives its count (a list answer)
+        reply = _tidy_list_answer(reply, openings, intros, tables=tables, require_opening=True)
     return ChatResponse(reply=reply or fallback,
                         tools_used=used,
                         sources=[Source(**s) for s in sources],

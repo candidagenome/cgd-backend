@@ -56,6 +56,9 @@ MODEL_DESCRIPTION_CHARS = 300
 # A GO list answer's example bullets: how many, and the length of their descriptions (whole clauses)
 EXAMPLE_GENES = 3
 EXAMPLE_DESCRIPTION_CHARS = 160
+# A regulation answer's example bullets: how many, and the line before them
+REGULATION_EXAMPLES = 5
+REGULATION_EXAMPLES_INTRO = "Examples, the documented regulators with the most papers:"
 # Evidence codes from mutant phenotypes or genetic interactions: the gene was shown to matter for the process
 MUTANT_EVIDENCE = {"IMP", "IGI"}
 # Words of GO term names too general to show a description is about the term
@@ -474,11 +477,14 @@ def genes_with_go_term(db: Session, goid: str, organism: Optional[str] = None, l
     curated = len(_as_dict(go_service.get_go_term_genes(db, term_id, organism_no,
                                                         include_computational=False)).get("genes") or [])
     curated_note = f", {curated:,} of them manually curated" if curated < len(genes) else ""
+    opening = (f"*{species}* has {len(genes):,} genes annotated to the {kind} "
+               f"[{term} ({term_id})](/go/{term_id}){children}{curated_note}.")
+    if table:
+        table.update({"opening": opening, "examples_intro": intro})
     return _with_tables(_fit_genes({
         "goid": d.get("goid"), "term": d.get("go_term"), "organism_no": organism_no,
         "gene_count": len(genes), "includes_descendant_terms": d.get("term_count"),
-        "opening": f"*{species}* has {len(genes):,} genes annotated to the {kind} "
-                   f"[{term} ({term_id})](/go/{term_id}){children}{curated_note}.",
+        "opening": opening,
         "order": "Genes whose descriptions mention the term come first, then those with mutant evidence (IMP, IGI), "
                  "then those with the most papers for this term, then the most-studied (most papers in CGD).",
         "examples_intro": intro,
@@ -718,12 +724,13 @@ def get_regulation(db: Session, gene: str, organism: Optional[str] = None) -> di
         regulators = sorted(d.get("regulators") or [], key=lambda r: -(r.get("reference_count") or 0))
         targets = d.get("tf_targets") or {}
         documented = [r for r in regulators if r.get("documented")]
-        tables.append(_gene_table(db, f"Transcription factors that regulate {name}", org, [
+        regulator_table = _gene_table(db, f"Transcription factors that regulate {name}", org, [
             {"feature_name": r["tf"].get("feature_name"), "gene": r["tf"].get("display_name"),
              "role": _role(r.get("activator"), r.get("repressor")),
              "evidence": _evidence(r.get("binding_evidence"), r.get("expression_evidence")),
              "references": r.get("reference_count")} for r in documented],
-            [("role", "Regulation"), ("evidence", "Evidence"), ("references", "Papers")]))
+            [("role", "Regulation"), ("evidence", "Evidence"), ("references", "Papers")])
+        tables.append(regulator_table)
         organism_no = _organism_no(org)
         target_genes = [t for t in targets.get("targets") or [] if t.get("documented")]
         tables.append(_gene_table(db, f"Genes regulated by {name}", org, [
@@ -739,8 +746,14 @@ def get_regulation(db: Session, gene: str, organism: Optional[str] = None) -> di
                    + (f", including {name} itself" if itself else "")
                    + (f"; {predicted:,} more {'is' if predicted == 1 else 'are'} only predicted from binding motifs "
                       "and not in this list" if predicted else "") + ".")
+        if regulator_table and documented:
+            # The answer's example bullets: direction and evidence kept apart, as in the table
+            regulator_table.update({
+                "opening": opening, "examples_intro": REGULATION_EXAMPLES_INTRO,
+                "examples": [_regulator_bullet(r) for r in regulator_table["rows"][:REGULATION_EXAMPLES]]})
         out[org] = {
             "opening": opening if documented else None,
+            "examples_intro": REGULATION_EXAMPLES_INTRO if documented else None,
             "direction_note": "Activator and repressor come from expression experiments, often under one condition: "
                               "say a direction is what an experiment found, not a fixed role.",
             "documented_regulators": [
@@ -760,6 +773,19 @@ def get_regulation(db: Session, gene: str, organism: Optional[str] = None) -> di
             "regulation_page": f"/locus/{gene}?tab=regulation",
         }
     return _with_tables(out, tables)
+
+
+def _regulator_bullet(row: dict) -> str:
+    """One regulator as an example bullet: "- [BRG1](/locus/C1_05140W_A) (C1_05140W_A) - activator; evidence: ..."."""
+    gene = f"[{row['gene']}]({row['link']})" if row.get("link") else str(row["gene"])
+    systematic = row.get("systematic_name")
+    name = f" ({systematic})" if systematic and systematic != row["gene"] else ""
+    facts = [row.get("role") or "direction not recorded"]
+    if row.get("evidence"):
+        facts.append(f"evidence: {row['evidence']}")
+    if row.get("references"):
+        facts.append(f"{row['references']} paper{'s' if row['references'] != 1 else ''}")
+    return f"- {gene}{name} - {'; '.join(facts)}"
 
 
 def get_orthologs(db: Session, gene: str, organism: Optional[str] = None) -> dict:

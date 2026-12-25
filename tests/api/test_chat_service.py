@@ -951,6 +951,34 @@ class TestListAnswers:
         reply = chat_service.chat(None, ask("Which transcription factors regulate EFG1?")).reply
         assert reply == f"{opening} {chat_service.REGULATION_NOTE} Examples include BRG1."
 
+    def test_regulator_bullets_keep_direction_and_evidence_apart(self):
+        row = {"gene": "WOR1", "systematic_name": "C1_10150W_A", "link": "/locus/C1_10150W_A",
+               "role": "repressor", "evidence": "DNA binding", "references": 4}
+        assert chat_tools._regulator_bullet(row) == (
+            "- [WOR1](/locus/C1_10150W_A) (C1_10150W_A) - repressor; evidence: DNA binding; 4 papers")
+        assert chat_tools._regulator_bullet({"gene": "TF9", "role": "", "references": 1}) == (
+            "- TF9 - direction not recorded; 1 paper")
+
+    def test_the_examples_of_the_list_the_answer_opens_with_are_used(self):
+        albicans = "In *Candida albicans*, CGD documents 62 transcription factors that regulate EFG1."
+        glabrata = "In *Candida glabrata*, CGD documents 13 transcription factors that regulate EFG1."
+        intro = "Examples, the documented regulators with the most papers:"
+        tables = [{"opening": albicans, "examples_intro": intro, "examples": ["- BRG1 - activator"]},
+                  {"opening": glabrata, "examples_intro": intro, "examples": ["- TEC1 - activator"]}]
+        reply = ("CGD documents 13 transcription factors that regulate EFG1 in C. glabrata.\n\n"
+                 "Examples of regulators are:\n- **TEC1** binds and activates it.\n\n"
+                 "Other regulators include X and many more.\n\n"
+                 "CGD's description cites: [A et al. 2020, PMID 1](/reference/CAL1)")
+        assert chat_service._tidy_list_answer(reply, {albicans, glabrata}, tables=tables) == (
+            f"{glabrata} {chat_service.REGULATION_NOTE}\n\n{intro}\n- TEC1 - activator")
+
+    def test_a_gene_answer_with_a_regulation_lookup_is_left_alone(self):
+        opening = "In *Candida albicans*, CGD documents 62 transcription factors that regulate EFG1."
+        reply = ("EFG1 is a bHLH transcription factor.\n\n"
+                 "CGD's description cites: [A et al. 2020, PMID 1](/reference/CAL1)")
+        assert chat_service._tidy_list_answer(reply, {opening}, tables=[{"opening": opening}],
+                                              require_opening=True) == reply
+
     def test_list_answers_get_the_search_opening_and_no_orf_status(self):
         opening = "*Candida auris* has 43 genes whose CGD descriptions mention drug or resistance."
         reply = ("*Candida auris* has **43 genes** whose CGD descriptions mention drug-resistance phenotypes. "
