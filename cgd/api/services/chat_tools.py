@@ -47,6 +47,10 @@ MAX_WORKBENCH_URL_GENES = 300
 # When the page shows a list as a table, the model gets only its first genes (so it summarizes instead of
 # retyping the list, which the user already sees) and this note
 TABLE_MODEL_ROWS = 8
+# Words of a question that are not about the genes ("required for", "which genes"): left out of description searches
+QUESTION_WORDS = {"the", "and", "for", "with", "that", "are", "which", "what", "genes", "gene", "required", "needed",
+                  "involved", "candida", "albicans", "auris", "glabrata", "role", "roles", "play", "plays", "have",
+                  "has", "from", "into"}
 # Longest gene description in a gene list the model gets (whole clauses only)
 MODEL_DESCRIPTION_CHARS = 300
 # A GO list answer's example bullets: how many, and the length of their descriptions (whole clauses)
@@ -347,9 +351,19 @@ def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit
     if organism_no is None:
         return {"error": f"Unknown organism {organism}; use albicans, auris, glabrata, parapsilosis, "
                          f"dubliniensis or tropicalis."}
-    words = [w for w in keywords.lower().split() if len(w) > 2][:5]
+    words = [w for w in re.findall(r"[a-z0-9][a-z0-9-]*", keywords.lower())
+             if len(w) > 2 and w not in QUESTION_WORDS][:5]
     if not words:
         return {"error": "Give at least one keyword of three or more letters."}
+    # Words naming a GO term ("hyphal growth"): its curated gene list answers better than a text search
+    goid = (db.query(Go.goid).filter(func.lower(Go.go_term) == " ".join(words))
+            .order_by(Go.go_aspect.desc()).limit(1).scalar())  # P(rocess) before F(unction) and C(omponent)
+    if goid:
+        result = genes_with_go_term(db, f"GO:{goid:07d}", organism)
+        if not result.get("error") and result.get("gene_count"):  # none annotated in this species: search text
+            result["search"] = (f"The keywords name the GO term {result.get('term')}, so these are the genes "
+                                "curators annotated to it, not a text search of descriptions.")
+            return result
     stems = list(dict.fromkeys(_stem(w) for w in words))
     matching = (db.query(Feature.feature_no, Feature.feature_name, Feature.gene_name, Feature.headline)
                 .filter(Feature.organism_no == organism_no, Feature.feature_type == "ORF",
@@ -1032,6 +1046,8 @@ def sources(name: str, arguments: dict, result: str) -> list[dict]:
         return [{"label": f"{gene} {label}", "link": link} for link in links]
     if not isinstance(data, dict) or data.get("error") or data.get("found") is False:
         return []
+    if name == "find_genes" and data.get("goid"):  # a description search answered by a GO term's gene list
+        name = "genes_with_go_term"
     if name in SEARCH_SOURCES:
         query = arguments.get("query") or arguments.get("keywords") or ""
         return [{"label": f"{SEARCH_SOURCES[name]}: {query}" if query else SEARCH_SOURCES[name], "link": None}]

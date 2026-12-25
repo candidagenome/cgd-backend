@@ -368,17 +368,25 @@ def _tidy_list_answer(text: str, openings: set[str], intros: Optional[set[str]] 
     """
     text = DESCRIPTION_CITES_RE.sub("", text)
     text = ORF_STATUS_RE.sub("", text)
-    if len(openings) == 1:
-        opening = next(iter(openings))
+    # The lookup whose count the model's first sentence gives (the earliest in the answer when there are several)
+    found = []
+    for opening in openings:
         count = re.search(r"\bhas ([\d,]+) genes\b", opening)
-        if count:
-            number = "|".join({re.escape(count.group(1)), count.group(1).replace(",", "")})
-            # The sentence ends at a period that does not follow an abbreviated genus ("C. albicans")
-            first = re.compile(rf"^[^\n]*?(?<![\d,])(?:{number})(?![\d,])[^\n]*?\bgenes\b"
-                               rf"[^\n]*?(?<!\b[A-Z])\.(?=\s|$)")
-            if "annotated to the GO process" in opening and GO_PROCESS_NOTE not in text:
-                opening = f"{opening} {GO_PROCESS_NOTE}"
-            text = first.sub(lambda m: opening, text, count=1)
+        if not count:
+            continue
+        number = "|".join({re.escape(count.group(1)), count.group(1).replace(",", "")})
+        # The sentence ends at a period that does not follow an abbreviated genus ("C. albicans")
+        first = re.compile(rf"^[^\n]*?(?<![\d,])(?:{number})(?![\d,])[^\n]*?\bgenes\b"
+                           rf"[^\n]*?(?<!\b[A-Z])\.(?=\s|$)")
+        match = first.search(text)
+        if match:
+            found.append((match.start(), opening, first))
+    if found:
+        _, opening, first = min(found, key=lambda f: f[0])
+        full = opening
+        if "annotated to the GO process" in opening and GO_PROCESS_NOTE not in text:
+            full = f"{opening} {GO_PROCESS_NOTE}"
+        text = first.sub(lambda m: full, text, count=1)
         # The opening links the GO term, so a bare link to it at the end of a line (after the definition) repeats it
         for goid in re.findall(r"\(/go/(GO:\d+)\)", opening):
             text = re.sub(rf"(?<=\S)[ \t]*\[{goid}\]\(/go/{goid}\)[ \t]*$", "", text, flags=re.MULTILINE)

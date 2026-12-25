@@ -683,10 +683,13 @@ class TestListAnswers:
 
     def test_description_search_gives_the_opening_sentence(self, monkeypatch):
         class Query:
-            def __init__(self, rows):
-                self.rows = rows
+            def __init__(self, rows, cols):
+                self.rows, self.cols = rows, cols
 
             def filter(self, *args):
+                return self
+
+            def order_by(self, *args):
                 return self
 
             def limit(self, n):
@@ -695,8 +698,8 @@ class TestListAnswers:
             def all(self):
                 return self.rows
 
-            def scalar(self):
-                return "Candida auris B8441"
+            def scalar(self):  # no GO term is named "drug resistance"
+                return None if self.cols[0] is chat_tools.Go.goid else "Candida auris B8441"
 
         Row = namedtuple("Row", "feature_no feature_name gene_name headline")
         rows = [Row(1, "B9J08_001", "CAP1", "Putative transcription factor; drug response"),
@@ -705,7 +708,7 @@ class TestListAnswers:
 
         class DB:
             def query(self, *cols):
-                return Query(rows)
+                return Query(rows, cols)
 
         monkeypatch.setattr(chat_tools, "_gene_table", lambda *a, **k: None)
         monkeypatch.setattr(chat_tools, "_paper_counts", lambda db, nos: {1: 3, 2: 40, 3: 25})
@@ -886,6 +889,44 @@ class TestListAnswers:
         fitted = chat_tools._fit_genes(result)
         assert 5 <= len(fitted["genes"]) < 10
         assert len(json.dumps(fitted)) + len(json.dumps({"note": chat_tools.TABLE_NOTE})) <= chat_tools.MAX_RESULT_CHARS
+
+    def test_description_search_words_naming_a_go_term_give_its_gene_list(self, monkeypatch):
+        class DB:
+            def query(self, col):
+                return self
+
+            def filter(self, *args):
+                return self
+
+            def order_by(self, *args):
+                return self
+
+            def limit(self, n):
+                return self
+
+            def scalar(self):
+                return 30448
+
+        asked = []
+
+        def go_list(db, goid, organism=None):
+            asked.append(goid)
+            return {"goid": goid, "term": "hyphal growth", "gene_count": 112, "opening": "x"}
+
+        monkeypatch.setattr(chat_tools, "genes_with_go_term", go_list)
+        out = chat_tools.find_genes(DB(), "genes required for hyphal growth")
+        assert asked == ["GO:0030448"] and out["gene_count"] == 112
+        assert "not a text search" in out["search"]
+        assert chat_tools.sources("find_genes", {"keywords": "hyphal growth"},
+                                  json.dumps({"goid": "GO:0030448", "link": "/go/GO:0030448"})) == [
+            {"label": "genes annotated to GO:0030448", "link": "/go/GO:0030448"}]
+
+    def test_the_opening_whose_count_the_answer_gives_is_used(self):
+        openings = {"*Candida albicans* has 802 genes whose CGD descriptions mention hyphal or growth.",
+                    "*Candida albicans* has 1,303 genes whose CGD descriptions mention required or hyphal."}
+        reply = "*Candida albicans* has **1,303** genes whose CGD descriptions mention hyphal growth. More."
+        assert chat_service._tidy_list_answer(reply, openings) == (
+            "*Candida albicans* has 1,303 genes whose CGD descriptions mention required or hyphal. More.")
 
     def test_list_answers_get_the_search_opening_and_no_orf_status(self):
         opening = "*Candida auris* has 43 genes whose CGD descriptions mention drug or resistance."
