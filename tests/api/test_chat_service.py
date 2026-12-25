@@ -737,11 +737,15 @@ class TestListAnswers:
         monkeypatch.setattr(chat_tools.go_service, "get_go_term_genes", lambda db, goid, org: data)
         monkeypatch.setattr(chat_tools, "_paper_counts", lambda db, nos: {1: 5, 2: 300, 3: 600})
         # Papers for the term itself rank first: ABG1 and EFG1 tie on them, so total papers break the tie
-        monkeypatch.setattr(chat_tools, "_term_paper_counts", lambda db, goid, nos: {1: 2, 2: 1, 3: 2})
+        monkeypatch.setattr(chat_tools, "_term_evidence", lambda db, goid, nos: {
+            1: {"evidence": {"IMP"}, "qualifiers": set(), "papers": {11: 101, 12: None}},
+            2: {"evidence": {"IDA"}, "qualifiers": {"contributes to"}, "papers": {13: 103}},
+            3: {"evidence": {"IMP", "IGI"}, "qualifiers": set(), "papers": {14: 104, 15: 102}}})
         monkeypatch.setattr(chat_tools, "_gene_details", lambda db, org, names: {
             n.upper(): (n, None, f"<i>Description</i> of {n}") for n in names})
         tables = []
-        monkeypatch.setattr(chat_tools, "_gene_table", lambda db, title, *a, **k: tables.append(title))
+        monkeypatch.setattr(chat_tools, "_gene_table", lambda db, title, org, genes, columns, **k: tables.append(
+            (title, genes[0], columns)))
         monkeypatch.setattr(chat_tools, "_organism_no", lambda org: 3)
         out = chat_tools.genes_with_go_term(DB(), "GO:0030448")
         assert out["opening"] == ("*Candida albicans* has 3 genes annotated to the GO process "
@@ -750,7 +754,37 @@ class TestListAnswers:
         assert [g["papers_for_term"] for g in out["genes"]] == [2, 2, 1]
         assert out["genes"][0]["description"] == "Description of C1_07230C_A"
         # No child terms, so the title does not mention them
-        assert tables == ["Genes annotated to hyphal growth (GO:0030448)"]
+        title, efg1, columns = tables[0]
+        assert title == "Genes annotated to hyphal growth (GO:0030448)"
+        # ALS3's "contributes to" brings the qualifier column
+        assert [h for _, h in columns] == ["Evidence", "Qualifier", "References"]
+        assert (efg1["evidence"], efg1["qualifier"], efg1["pmids"]) == ("IGI, IMP", "", "PMID 102, PMID 104")
+        assert chat_tools._pmids({11: 101, 12: None}) == "PMID 101, 1 other"
+
+    def test_go_table_has_no_qualifier_column_when_no_gene_has_one(self, monkeypatch):
+        monkeypatch.setattr(chat_tools.go_service, "get_go_term_genes", lambda db, goid, org: {
+            "goid": "GO:1", "go_term": "t", "term_count": 1,
+            "genes": [{"feature_no": 1, "feature_name": "C1_1W_A", "gene_name": "G1"}]})
+        monkeypatch.setattr(chat_tools, "_paper_counts", lambda db, nos: {})
+        monkeypatch.setattr(chat_tools, "_gene_details", lambda db, org, names: {})
+        monkeypatch.setattr(chat_tools, "_term_evidence", lambda db, goid, nos: {
+            1: {"evidence": {"IMP"}, "qualifiers": set(), "papers": {1: 5}}})
+        monkeypatch.setattr(chat_tools, "_organism_no", lambda org: 3)
+        seen = []
+        monkeypatch.setattr(chat_tools, "_gene_table", lambda db, title, org, genes, columns, **k: seen.append(columns))
+
+        class DB:
+            def query(self, col):
+                return self
+
+            def filter(self, *args):
+                return self
+
+            def scalar(self):
+                return None
+
+        chat_tools.genes_with_go_term(DB(), "GO:1")
+        assert [h for _, h in seen[0]] == ["Evidence", "References"]
 
     def test_go_list_opening_replaces_the_model_sentence(self):
         opening = ("*Candida albicans* has 112 genes annotated to the GO process "

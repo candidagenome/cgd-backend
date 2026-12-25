@@ -26,8 +26,8 @@ from cgd.api.services import (
     genome_version_service, go_service, locus_service, pangenome_service, regulation_service, search_service,
 )
 from cgd.core.settings import settings
-from cgd.models.models import (Feature, Go, GoAnnotation, GoPath, GoRef, Organism, RefProperty,
-                               RefpropFeat)
+from cgd.models.models import (Feature, Go, GoAnnotation, GoPath, GoQualifier, GoRef, Organism, Reference,
+                               RefProperty, RefpropFeat)
 
 logger = logging.getLogger(__name__)
 
@@ -263,21 +263,50 @@ def _paper_counts(db: Session, feature_nos: list[int]) -> dict[int, int]:
     return counts
 
 
-def _term_paper_counts(db: Session, goid: str, feature_nos: list[int]) -> dict[int, int]:
-    """Feature number -> how many papers support its annotations to a GO term or the term's descendants."""
+def _term_evidence(db: Session, goid: str, feature_nos: list[int]) -> dict[int, dict]:
+    """
+    Feature number -> the support for its annotations to a GO term or the term's descendants: evidence codes,
+    qualifiers ("contributes to") and papers (reference_no -> PubMed ID). References qualified NOT are left out,
+    as on the GO term page.
+    """
     go_no = db.query(Go.go_no).filter(Go.goid == int(goid.split(":")[-1])).scalar()
     if go_no is None:
         return {}
     terms = (GoAnnotation.go_no == go_no) | GoAnnotation.go_no.in_(
         select(GoPath.child_go_no).where(GoPath.ancestor_go_no == go_no))
-    counts = {}
+    by_ref: dict[int, dict] = {}
     for i in range(0, len(feature_nos), 900):  # Oracle allows at most 1000 items in an IN list
-        rows = (db.query(GoAnnotation.feature_no, func.count(func.distinct(GoRef.reference_no)))
+        rows = (db.query(GoAnnotation.feature_no, GoAnnotation.go_evidence, GoRef.go_ref_no, GoRef.reference_no,
+                         Reference.pubmed, GoQualifier.qualifier)
                 .join(GoRef, GoRef.go_annotation_no == GoAnnotation.go_annotation_no)
-                .filter(terms, GoAnnotation.feature_no.in_(feature_nos[i:i + 900]))
-                .group_by(GoAnnotation.feature_no).all())
-        counts.update(dict(rows))
-    return counts
+                .join(Reference, Reference.reference_no == GoRef.reference_no)
+                .outerjoin(GoQualifier, GoQualifier.go_ref_no == GoRef.go_ref_no)
+                .filter(terms, GoAnnotation.feature_no.in_(feature_nos[i:i + 900])).all())
+        for r in rows:
+            ref = by_ref.setdefault(r.go_ref_no, {"feature_no": r.feature_no, "evidence": r.go_evidence,
+                                                  "reference_no": r.reference_no, "pubmed": r.pubmed,
+                                                  "qualifiers": set()})
+            if r.qualifier:
+                ref["qualifiers"].add(r.qualifier)
+    support: dict[int, dict] = {}
+    for ref in by_ref.values():
+        if any(q.upper() == "NOT" for q in ref["qualifiers"]):
+            continue
+        entry = support.setdefault(ref["feature_no"], {"evidence": set(), "qualifiers": set(), "papers": {}})
+        entry["evidence"].add(ref["evidence"])
+        entry["qualifiers"].update(ref["qualifiers"])
+        entry["papers"][ref["reference_no"]] = ref["pubmed"]
+    return support
+
+
+def _pmids(papers: dict) -> str:
+    """A gene's papers for a GO term as text: "PMID 1, PMID 2" (papers without a PubMed ID counted)."""
+    ids = sorted({p for p in papers.values() if p})
+    others = sum(1 for p in papers.values() if not p)
+    text = ", ".join(f"PMID {p}" for p in ids)
+    if others:
+        text += f"{', ' if text else ''}{others} other{'s' if others > 1 else ''}"
+    return text
 
 
 def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit: int = 15) -> dict:
@@ -342,7 +371,8 @@ def genes_with_go_term(db: Session, goid: str, organism: Optional[str] = None, l
     genes = d.get("genes") or []
     term_id = d.get("goid") or goid
     papers = _paper_counts(db, [g["feature_no"] for g in genes])
-    term_papers = _term_paper_counts(db, term_id, [g["feature_no"] for g in genes])
+    support = _term_evidence(db, term_id, [g["feature_no"] for g in genes])
+    term_papers = {no: len(s["papers"]) for no, s in support.items()}
     details = _gene_details(db, organism_no, [g["feature_name"] for g in genes])
     genes = sorted(genes, key=lambda g: (-term_papers.get(g["feature_no"], 0), -papers.get(g["feature_no"], 0),
                                          g.get("gene_name") is None, g.get("gene_name") or "", g["feature_name"]))
@@ -356,9 +386,18 @@ def genes_with_go_term(db: Session, goid: str, organism: Optional[str] = None, l
     def description(g):
         return (details.get(g["feature_name"].upper()) or (None, None, ""))[2] or ""
 
-    table = _gene_table(db, f"Genes annotated to {term} ({term_id}){children}", organism_name,
-                        [{"feature_name": g["feature_name"], "gene": g.get("gene_name"), "description": description(g)}
-                         for g in genes],
+    def evidence(g):
+        return ", ".join(sorted(support.get(g["feature_no"], {}).get("evidence", ())))
+
+    rows = [{"feature_name": g["feature_name"], "gene": g.get("gene_name"), "description": description(g),
+             "evidence": evidence(g),
+             "qualifier": ", ".join(sorted(support.get(g["feature_no"], {}).get("qualifiers", ()))),
+             "pmids": _pmids(support.get(g["feature_no"], {}).get("papers", {}))}
+            for g in genes]
+    # Qualifiers ("contributes to") are rare on process annotations: a column only when some gene has one
+    columns = [("evidence", "Evidence")] + ([("qualifier", "Qualifier")] if any(r["qualifier"] for r in rows) else [])
+    table = _gene_table(db, f"Genes annotated to {term} ({term_id}){children}", organism_name, rows,
+                        columns + [("pmids", "References")],
                         workbench=f"/gene-list-workbench?go={quote(term_id, safe=':')}&organism={organism_no}")
     return _with_tables(_fit_genes({
         "goid": d.get("goid"), "term": d.get("go_term"), "organism_no": organism_no,
@@ -369,7 +408,8 @@ def genes_with_go_term(db: Session, goid: str, organism: Optional[str] = None, l
         "examples_intro": "Examples with the most CGD papers for this term:",
         "genes": [{"gene": g.get("gene_name") or g["feature_name"], "systematic_name": g["feature_name"],
                    "description": _brief(description(g)), "link": f"/locus/{g['feature_name']}",
-                   "papers_for_term": term_papers.get(g["feature_no"], 0), "papers": papers.get(g["feature_no"], 0)}
+                   "evidence": evidence(g), "papers_for_term": term_papers.get(g["feature_no"], 0),
+                   "papers": papers.get(g["feature_no"], 0)}
                   for g in _for_model(genes, limit)],
         "link": f"/go/{term_id}",
     }), [table])
