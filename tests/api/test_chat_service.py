@@ -737,7 +737,9 @@ class TestListAnswers:
                  {"feature_no": 2, "feature_name": "CR_07070C_A", "gene_name": "ALS3"},
                  {"feature_no": 3, "feature_name": "C1_07230C_A", "gene_name": "EFG1"}]
         data = {"goid": "GO:0030448", "go_term": "hyphal growth", "term_count": 1, "genes": genes}
-        monkeypatch.setattr(chat_tools.go_service, "get_go_term_genes", lambda db, goid, org: data)
+        # Without computational annotations ALS3 drops out: the opening gives the manually curated count
+        monkeypatch.setattr(chat_tools.go_service, "get_go_term_genes", lambda db, goid, org, **k: (
+            {**data, "genes": genes[:1] + genes[2:]} if k.get("include_computational") is False else data))
         monkeypatch.setattr(chat_tools, "_paper_counts", lambda db, nos: {1: 5, 2: 300, 3: 600})
         # Papers for the term itself rank first: ABG1 and EFG1 tie on them, so total papers break the tie
         monkeypatch.setattr(chat_tools, "_term_evidence", lambda db, goid, nos: {
@@ -752,7 +754,7 @@ class TestListAnswers:
         monkeypatch.setattr(chat_tools, "_organism_no", lambda org: 3)
         out = chat_tools.genes_with_go_term(DB(), "GO:0030448")
         assert out["opening"] == ("*Candida albicans* has 3 genes annotated to the GO process "
-                                  "[hyphal growth (GO:0030448)](/go/GO:0030448).")
+                                  "[hyphal growth (GO:0030448)](/go/GO:0030448), 2 of them manually curated.")
         assert [g["gene"] for g in out["genes"]] == ["EFG1", "ABG1", "ALS3"]
         assert [g["papers_for_term"] for g in out["genes"]] == [2, 2, 1]
         assert out["genes"][0]["description"] == "Description of C1_07230C_A"
@@ -768,7 +770,7 @@ class TestListAnswers:
         genes = [{"feature_no": 1, "feature_name": "C2_00140W_A", "gene_name": "NDT80"},
                  {"feature_no": 2, "feature_name": "C5_01100C_A", "gene_name": "CLN3"},
                  {"feature_no": 3, "feature_name": "C1_00001W_A", "gene_name": None}]
-        monkeypatch.setattr(chat_tools.go_service, "get_go_term_genes", lambda db, goid, org: {
+        monkeypatch.setattr(chat_tools.go_service, "get_go_term_genes", lambda db, goid, org, **k: {
             "goid": "GO:0030448", "go_term": "hyphal growth", "term_count": 1, "genes": genes})
         monkeypatch.setattr(chat_tools, "_paper_counts", lambda db, nos: {1: 72, 2: 37, 3: 1})
         descriptions = {"C2_00140W_A": "Transcription factor; required for drug resistance",
@@ -810,7 +812,8 @@ class TestListAnswers:
         assert tbl["examples"][2] == "- [C1_00001W_A](/locus/C1_00001W_A) - Protein of unknown function"
         assert made[0][1]["pmid_links"] == [{"label": "PMID 11", "link": "/reference/CAL1"},
                                             {"label": "PMID 12", "link": "/reference/CAL2"}]
-        assert out["examples_intro"].startswith("Examples, those whose CGD descriptions mention hyphal first")
+        assert out["examples_intro"] == ("Examples, ranked by relevance (description mentions hyphal, then mutant "
+                                         "evidence and CGD papers for this term):")
         assert out["composition"] == ("Of the 3 genes, 1 has CGD descriptions that mention hyphal and 2 have mutant "
                                       "evidence (IMP or IGI).")
         assert chat_tools._term_words("single-species biofilm formation") == ["biofilm"]
@@ -824,7 +827,7 @@ class TestListAnswers:
             "Opening.\n\nExamples:\n" + examples[0] + "\n\nSee the table.")
 
     def test_go_table_has_no_qualifier_column_when_no_gene_has_one(self, monkeypatch):
-        monkeypatch.setattr(chat_tools.go_service, "get_go_term_genes", lambda db, goid, org: {
+        monkeypatch.setattr(chat_tools.go_service, "get_go_term_genes", lambda db, goid, org, **k: {
             "goid": "GO:1", "go_term": "t", "term_count": 1,
             "genes": [{"feature_no": 1, "feature_name": "C1_1W_A", "gene_name": "G1"}]})
         monkeypatch.setattr(chat_tools, "_paper_counts", lambda db, nos: {})

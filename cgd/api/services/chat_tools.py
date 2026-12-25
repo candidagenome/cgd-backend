@@ -466,13 +466,18 @@ def genes_with_go_term(db: Session, goid: str, organism: Optional[str] = None, l
             + (f" ({g['feature_name']})" if g.get("gene_name") else "")
             + (f" - {_brief(description(g), EXAMPLE_DESCRIPTION_CHARS)}" if description(g) else "")
             for g in genes[:EXAMPLE_GENES]]
-    intro = (f"Examples, those whose CGD descriptions mention {' or '.join(words)} first, then by CGD papers "
-             f"for this term:" if words else "Examples with the most CGD papers for this term:")
+    intro = (f"Examples, ranked by relevance (description mentions {' or '.join(words)}, then mutant evidence and "
+             f"CGD papers for this term):" if words
+             else "Examples, ranked by mutant evidence and CGD papers for this term:")
+    # The GO term page's headline count is manually curated genes: give it too when computational ones add more
+    curated = len(_as_dict(go_service.get_go_term_genes(db, term_id, organism_no,
+                                                        include_computational=False)).get("genes") or [])
+    curated_note = f", {curated:,} of them manually curated" if curated < len(genes) else ""
     return _with_tables(_fit_genes({
         "goid": d.get("goid"), "term": d.get("go_term"), "organism_no": organism_no,
         "gene_count": len(genes), "includes_descendant_terms": d.get("term_count"),
         "opening": f"*{species}* has {len(genes):,} genes annotated to the {kind} "
-                   f"[{term} ({term_id})](/go/{term_id}){children}.",
+                   f"[{term} ({term_id})](/go/{term_id}){children}{curated_note}.",
         "order": "Genes whose descriptions mention the term come first, then those with mutant evidence (IMP, IGI), "
                  "then those with the most papers for this term, then the most-studied (most papers in CGD).",
         "examples_intro": intro,
