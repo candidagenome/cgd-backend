@@ -1004,6 +1004,11 @@ class TestListAnswers:
         assert chat_service._tidy_list_answer(reply, {opening}, tables=tables, require_opening=True) == (
             f"{opening} {chat_service.REGULATION_NOTE}\n\n{intro}\n" + "\n".join(tables[0]["examples"]))
 
+    def test_the_cites_line_naming_the_gene_goes_too(self):
+        text = ("Examples:\n- BRG1\n\nCGD\u2019s description of EFG1 cites: [Lin et al. 2013, PMID 23637598]"
+                "(/reference/CAL1), [Stoldt et al. 1997, PMID 9155024](/reference/CAL2).")
+        assert chat_service.DESCRIPTION_CITES_RE.sub("", text).strip() == "Examples:\n- BRG1"
+
     def test_a_gene_answer_with_a_regulation_lookup_is_left_alone(self):
         opening = "In *Candida albicans*, CGD documents 62 transcription factors that regulate EFG1."
         reply = ("EFG1 is a bHLH transcription factor.\n\n"

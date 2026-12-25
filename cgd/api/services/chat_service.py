@@ -117,7 +117,7 @@ NO_ANSWER = "Sorry, I have no answer for that."
 UNFINISHED = "Sorry, I could not finish that answer."
 # Lookups whose gene lists are shown as tables: answers about them cite no papers per example gene
 GENE_LIST_TOOLS = {"find_genes", "genes_with_go_term"}
-DESCRIPTION_CITES_RE = re.compile(r"[ \t]*\**CGD['\u2019]s description cites:?\**:?\**[ \t]*"
+DESCRIPTION_CITES_RE = re.compile(r"[ \t]*\**CGD['\u2019]s description(?: of [\w.-]+)? cites:?\**:?\**[ \t]*"
                                   r"(?:\[[^\]]+\]\([^)\s]+\)[,;]?[ \t]*(?:and[ \t]+)?)*\.?", re.IGNORECASE)
 THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
