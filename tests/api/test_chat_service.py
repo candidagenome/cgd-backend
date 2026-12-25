@@ -982,6 +982,16 @@ class TestListAnswers:
         assert re.sub(r"\n{3,}", "\n\n", out) == (
             "Opening with 62 regulators.\n\nExamples:\n" + examples[0] + "\n\nSee the table.")
 
+    def test_the_count_sentence_may_follow_a_paragraph_about_the_gene(self):
+        opening = ("In *Candida albicans*, CGD documents 62 transcription factors that regulate EFG1, including EFG1 "
+                   "itself; 3 more are only predicted from binding motifs and not in this list.")
+        reply = ("EFG1 (CR_07890W_A) encodes a bHLH transcription factor.\n\n"
+                 "CGD documents **62 transcription factors that regulate EFG1**, including EFG1 itself; three more "
+                 "are predicted. Examples:\n- BRG1")
+        assert chat_service._tidy_list_answer(reply, {opening}, require_opening=True) == (
+            "EFG1 (CR_07890W_A) encodes a bHLH transcription factor.\n\n"
+            f"{opening} {chat_service.REGULATION_NOTE} Examples:\n- BRG1")
+
     def test_a_gene_answer_with_a_regulation_lookup_is_left_alone(self):
         opening = "In *Candida albicans*, CGD documents 62 transcription factors that regulate EFG1."
         reply = ("EFG1 is a bHLH transcription factor.\n\n"
@@ -998,9 +1008,14 @@ class TestListAnswers:
             opening + " Notable examples are:\n- **CAP1 (B9J08_005344)** - Its protein, Cap1, is a putative "
             "transcription factor.\n- **AOX2** - Its protein is an oxidase.")
 
-    def test_opening_left_alone_when_the_count_is_not_in_the_first_line(self):
+    def test_opening_replaces_a_count_sentence_on_a_later_line(self):
         opening = "*Candida auris* has 43 genes whose CGD descriptions mention drug."
         reply = "Here is what CGD has.\nThere are 43 genes."
+        assert chat_service._tidy_list_answer(reply, {opening}) == f"Here is what CGD has.\n{opening}"
+
+    def test_opening_left_alone_when_no_line_gives_the_count(self):
+        opening = "*Candida auris* has 43 genes whose CGD descriptions mention drug."
+        reply = "Here is what CGD has.\nThere are several genes."
         assert chat_service._tidy_list_answer(reply, {opening}) == reply
 
 

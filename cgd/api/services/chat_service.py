@@ -397,8 +397,8 @@ def _tidy_list_answer(text: str, openings: set[str], intros: Optional[set[str]] 
 
 def _apply_opening(text: str, openings: set[str]) -> tuple[str, Optional[str]]:
     """
-    The lookup's own opening sentence in place of the model's version of it (the first line up to the sentence
-    giving the count), so the answer always says what was counted; GO process and regulation openings get their
+    The lookup's own opening sentence in place of the model's version of it (a line up to the sentence giving
+    the count), so the answer always says what was counted; GO process and regulation openings get their
     caveat. With several lookups, the one whose count appears first in the answer. Returns the text and the
     opening used (None when the answer gives no lookup's count).
     """
@@ -409,8 +409,10 @@ def _apply_opening(text: str, openings: set[str]) -> tuple[str, Optional[str]]:
             continue
         number = "|".join({re.escape(count.group(1)), count.group(1).replace(",", "")})
         # The sentence ends at a period that does not follow an abbreviated genus ("C. albicans")
+        # From the start of the paragraph (any line: the model may first write about the gene itself)
         first = re.compile(rf"^[^\n]*?(?<![\d,])(?:{number})(?![\d,])[^\n]*?"
-                           rf"\b(?:genes|regulators|transcription[- ]factors)\b[^\n]*?(?<!\b[A-Z])\.(?=\s|$)")
+                           rf"\b(?:genes|regulators|transcription[- ]factors)\b[^\n]*?(?<!\b[A-Z])\.(?=\s|$)",
+                           re.MULTILINE)
         match = first.search(text)
         if match:
             found.append((match.start(), opening, first))
