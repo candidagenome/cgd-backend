@@ -78,7 +78,7 @@ it, never "needed for" or "required for" it (annotations include negative regula
 ID after its definition. Never rank genes ("most cited", "most important") unless a lookup ranks them: say \
 "examples include".
 - In answers about many genes, give each example one line: GENE (systematic name) - its description in brief, \
-without its ORF status or cited papers.
+without its ORF status or cited papers, using only clauses from that description and adding nothing.
 - Write species names in italics (*Candida auris*, *C. auris*), genes in uppercase (ALS3) and proteins as Als3. \
 Fit the length to the question: one or two sentences for \
 a simple fact (a name, a count, a location). For what a gene does, a short paragraph, or one bullet point per \
@@ -131,6 +131,11 @@ LABEL_NUMBER_RE = re.compile(r"\d{4,}")
 MAIN_GO_RESULT_RE = re.compile(r'"main_go_processes": "((?:[^"\\]|\\.)*)"')
 # A gene list's opening sentence ("*Candida auris* has 43 genes whose CGD descriptions mention ...")
 OPENING_RESULT_RE = re.compile(r'"opening": "((?:[^"\\]|\\.)*)"')
+# The line a gene list's lookup gives to introduce the example bullets (it says how they were ranked)
+EXAMPLES_INTRO_RESULT_RE = re.compile(r'"examples_intro": "((?:[^"\\]|\\.)*)"')
+# Follows a GO process list's opening: annotation is not the same as being required
+GO_PROCESS_NOTE = ("Annotation links a gene to the process; it includes genes required for it, genes that regulate "
+                   "it and genes with other roles in it.")
 LIST_ITEM_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s")
 # A closing summary that turns a gene list into genes needed for something ("genes that CGD records as needed for")
 NECESSITY_RE = re.compile(r"\b(?:needed|required|essential|necessary) for\b", re.IGNORECASE)
@@ -354,7 +359,7 @@ def _collect_tables(tables: list[dict], new: list[dict], links: set[str], gene_l
             tables.append(table)
 
 
-def _tidy_list_answer(text: str, openings: set[str]) -> str:
+def _tidy_list_answer(text: str, openings: set[str], intros: Optional[set[str]] = None) -> str:
     """
     An answer about a gene list (its table carries the sources): no "CGD's description cites" lines or ORF
     statuses in the example bullets, and the search's own opening sentence instead of the model's version of it
@@ -370,12 +375,34 @@ def _tidy_list_answer(text: str, openings: set[str]) -> str:
             # The sentence ends at a period that does not follow an abbreviated genus ("C. albicans")
             first = re.compile(rf"^[^\n]*?(?<![\d,])(?:{number})(?![\d,])[^\n]*?\bgenes\b"
                                rf"[^\n]*?(?<!\b[A-Z])\.(?=\s|$)")
+            if "annotated to the GO process" in opening and GO_PROCESS_NOTE not in text:
+                opening = f"{opening} {GO_PROCESS_NOTE}"
             text = first.sub(lambda m: opening, text, count=1)
         # The opening links the GO term, so a bare link to it at the end of a line (after the definition) repeats it
         for goid in re.findall(r"\(/go/(GO:\d+)\)", opening):
             text = re.sub(rf"(?<=\S)[ \t]*\[{goid}\]\(/go/{goid}\)[ \t]*$", "", text, flags=re.MULTILINE)
+    if intros and len(intros) == 1:
+        text = _replace_examples_intro(text, next(iter(intros)))
     text = _drop_necessity_closer(text)
     return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _replace_examples_intro(text: str, intro: str) -> str:
+    """
+    The lookup's own line before the example bullets ("Examples with the most CGD papers for this term:") in
+    place of the model's ("A few of the most-studied genes are:"), so the answer says how the examples were chosen.
+    Only the last sentence of the line before the first bullet is replaced, and only when it ends with a colon.
+    """
+    lines = text.split("\n")
+    first = next((i for i, line in enumerate(lines) if LIST_ITEM_RE.match(line)), None)
+    if first is None:
+        return text
+    before = next((i for i in range(first - 1, -1, -1) if lines[i].strip()), None)
+    if before is None or not lines[before].rstrip().endswith(":"):
+        return text
+    sentences = re.split(r"(?<=[.!?])\s+(?=[A-Z*])", lines[before].rstrip())
+    lines[before] = " ".join(sentences[:-1] + [intro])
+    return "\n".join(lines)
 
 
 def _drop_necessity_closer(text: str) -> str:
@@ -395,10 +422,10 @@ def _drop_necessity_closer(text: str) -> str:
 def _response(content: Optional[str], fallback: str, used: list[ToolUse], links: set[str],
               gene_links: dict, tables: list[dict], sources: list[dict],
               references: Optional[dict] = None, main_go: Optional[set] = None,
-              openings: Optional[set] = None) -> ChatResponse:
+              openings: Optional[set] = None, intros: Optional[set] = None) -> ChatResponse:
     reply = _clean_reply(content, links, gene_links, references, main_go)
     if tables and any(t.name in GENE_LIST_TOOLS for t in used):
-        reply = _tidy_list_answer(reply, openings or set())
+        reply = _tidy_list_answer(reply, openings or set(), intros)
     return ChatResponse(reply=reply or fallback,
                         tools_used=used,
                         sources=[Source(**s) for s in sources],
@@ -442,6 +469,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     references: dict[str, dict] = {}
     main_go: set[str] = set()
     openings: set[str] = set()
+    intros: set[str] = set()
 
     for _ in range(MAX_TOOL_ROUNDS):
         message = _call_model(messages, tools)
@@ -464,7 +492,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
                 messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
                 content = _call_model(messages, None).get("content")
             return _response(content, NO_ANSWER, used, links, gene_links, tables, sources, references, main_go,
-                             openings)
+                             openings, intros)
         messages.append({"role": "assistant", "content": message.get("content") or "", "tool_calls": calls})
         for i, call in enumerate(calls):
             name = call.get("function", {}).get("name", "")
@@ -475,6 +503,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
             references.update(_reference_records(result))
             main_go.update(json.loads(f'"{x}"') for x in MAIN_GO_RESULT_RE.findall(result))
             openings.update(json.loads(f'"{x}"') for x in OPENING_RESULT_RE.findall(result))
+            intros.update(json.loads(f'"{x}"') for x in EXAMPLES_INTRO_RESULT_RE.findall(result))
             _collect_tables(tables, new_tables, links, gene_links)
             sources += [s for s in chat_tools.sources(name, args, result) if s not in sources]
             messages.append({"role": "tool", "tool_call_id": call.get("id") or f"call_{len(used)}_{i}",
@@ -484,4 +513,4 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
     message = _call_model(messages, None)
     return _response(message.get("content"), UNFINISHED, used, links, gene_links, tables, sources, references, main_go,
-                     openings)
+                     openings, intros)

@@ -47,6 +47,8 @@ MAX_WORKBENCH_URL_GENES = 300
 # When the page shows a list as a table, the model gets only its first genes (so it summarizes instead of
 # retyping the list, which the user already sees) and this note
 TABLE_MODEL_ROWS = 8
+# Longest gene description in a gene list the model gets (whole clauses only)
+MODEL_DESCRIPTION_CHARS = 300
 # Papers cited for a gene's description that the model gets (newest first)
 DESCRIPTION_REFERENCES = 4
 REF_NUMBER_RE = re.compile(r'href="#ref(\d+)"')
@@ -107,6 +109,29 @@ HTML_TAG_RE = re.compile(r"<[^>]+>")
 def _plain(text: Optional[str]) -> str:
     """A CGD description as plain text: its inline HTML (<i>ERG11</i>) and entities removed."""
     return html.unescape(HTML_TAG_RE.sub("", text or ""))
+
+
+def _brief(text: Optional[str], limit: int = MODEL_DESCRIPTION_CHARS) -> str:
+    """
+    A description for the model, cut only between clauses: a clause cut mid-way ("...; required for") invites the
+    model to finish it with a claim CGD does not make.
+    """
+    text = _plain(text)
+    if len(text) <= limit:
+        return text
+    cut = text.rfind("; ", 0, limit)
+    return text[:cut] if cut > 0 else text[:limit].rsplit(" ", 1)[0]
+
+
+def _fit_genes(result: dict, keep: int = 5) -> dict:
+    """
+    Drop genes from the end of a result's model list until it fits MAX_RESULT_CHARS with the table note
+    (keeping ``keep``), so the cut never falls inside a description.
+    """
+    budget = MAX_RESULT_CHARS - len(json.dumps({"note": TABLE_NOTE}))
+    while len(result["genes"]) > keep and len(json.dumps(result, default=str)) > budget:
+        result["genes"].pop()
+    return result
 
 
 def _as_dict(response) -> dict:
@@ -287,7 +312,7 @@ def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit
     table = _gene_table(db, title, organism_name,
                         [{"feature_name": r.feature_name, "gene": r.gene_name, "description": r.headline or ""}
                          for r in ranked])
-    return _with_tables({
+    return _with_tables(_fit_genes({
         "organism": organism_name,
         "keywords": words,
         "search": f"A text search of CGD gene descriptions for {' or '.join(words)} (other word forms included), "
@@ -296,12 +321,13 @@ def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit
         "matching_genes": total,
         "opening": f"*{species}* has {total:,} genes whose CGD descriptions mention {' or '.join(words)}.",
         "order": "Genes matching more of the words come first, then the most-studied (most papers in CGD).",
+        "examples_intro": "Examples, those matching the most words and with the most CGD papers first:",
         "genes": [{"gene": r.gene_name or r.feature_name, "systematic_name": r.feature_name,
-                   "description": _plain(r.headline)[:120], "link": f"/locus/{r.feature_name}",
+                   "description": _brief(r.headline), "link": f"/locus/{r.feature_name}",
                    "keywords_matched": sum(w in (r.headline or "").lower() for w in stems),
                    "papers": papers.get(r.feature_no, 0)}
                   for r in _for_model(ranked, limit)],
-    }, [table])
+    }), [table])
 
 
 def genes_with_go_term(db: Session, goid: str, organism: Optional[str] = None, limit: int = 40) -> dict:
@@ -334,18 +360,19 @@ def genes_with_go_term(db: Session, goid: str, organism: Optional[str] = None, l
                         [{"feature_name": g["feature_name"], "gene": g.get("gene_name"), "description": description(g)}
                          for g in genes],
                         workbench=f"/gene-list-workbench?go={quote(term_id, safe=':')}&organism={organism_no}")
-    return _with_tables({
+    return _with_tables(_fit_genes({
         "goid": d.get("goid"), "term": d.get("go_term"), "organism_no": organism_no,
         "gene_count": len(genes), "includes_descendant_terms": d.get("term_count"),
         "opening": f"*{species}* has {len(genes):,} genes annotated to the {kind} "
                    f"[{term} ({term_id})](/go/{term_id}){children}.",
         "order": "Genes with the most papers for this term come first, then the most-studied (most papers in CGD).",
+        "examples_intro": "Examples with the most CGD papers for this term:",
         "genes": [{"gene": g.get("gene_name") or g["feature_name"], "systematic_name": g["feature_name"],
-                   "description": _plain(description(g))[:120], "link": f"/locus/{g['feature_name']}",
+                   "description": _brief(description(g)), "link": f"/locus/{g['feature_name']}",
                    "papers_for_term": term_papers.get(g["feature_no"], 0), "papers": papers.get(g["feature_no"], 0)}
                   for g in _for_model(genes, limit)],
         "link": f"/go/{term_id}",
-    }, [table])
+    }), [table])
 
 
 def get_gene(db: Session, gene: str, organism: Optional[str] = None) -> dict:

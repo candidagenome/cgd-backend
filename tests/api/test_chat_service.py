@@ -758,7 +758,7 @@ class TestListAnswers:
         reply = ("CGD links *112 *Candida albicans* genes* to hyphal growth in C. albicans. The GO definition "
                  "reads: \"Growth of fungi.\"")
         assert chat_service._tidy_list_answer(reply, {opening}) == (
-            opening + " The GO definition reads: \"Growth of fungi.\"")
+            f"{opening} {chat_service.GO_PROCESS_NOTE} The GO definition reads: \"Growth of fungi.\"")
 
     def test_go_list_drops_the_repeated_go_link_and_a_needed_for_closer(self):
         opening = ("*Candida albicans* has 112 genes annotated to the GO process "
@@ -768,10 +768,33 @@ class TestListAnswers:
                  "- [ALS1](/locus/C6_03700W_A) - adhesin.\n\n"
                  "These genes are among those that CGD records as being needed for hyphal growth.\n\n"
                  "See the table for all of them.")
-        assert chat_service._tidy_list_answer(reply, {opening}) == (
-            opening + " The GO definition reads: \u201cGrowth of fungi.\u201d\n\n"
-            "Examples include:\n- [EFG1](/locus/CR_07890W_A) - required for hyphal growth.\n"
+        intro = "Examples with the most CGD papers for this term:"
+        assert chat_service._tidy_list_answer(reply, {opening}, {intro}) == (
+            f"{opening} {chat_service.GO_PROCESS_NOTE} The GO definition reads: \u201cGrowth of fungi.\u201d\n\n"
+            f"{intro}\n- [EFG1](/locus/CR_07890W_A) - required for hyphal growth.\n"
             "- [ALS1](/locus/C6_03700W_A) - adhesin.\n\nSee the table for all of them.")
+
+    def test_the_examples_intro_replaces_the_last_sentence_before_the_bullets(self):
+        intro = "Examples, those matching the most words and with the most CGD papers first:"
+        reply = "*C. auris* has 43 genes. Notable examples are:\n- **TAC1b** - activator.\n- **CAP1** - factor."
+        assert chat_service._replace_examples_intro(reply, intro) == (
+            f"*C. auris* has 43 genes. {intro}\n- **TAC1b** - activator.\n- **CAP1** - factor.")
+        # No colon before the bullets: left alone
+        plain = "Some genes.\n- **TAC1b** - activator."
+        assert chat_service._replace_examples_intro(plain, intro) == plain
+
+    def test_model_descriptions_are_cut_between_clauses(self):
+        text = ("Ortholog of Ndt80; meiosis-specific transcription factor; activator of CDR1 induction by antifungal "
+                "drugs; required for wild-type drug resistance")
+        assert chat_tools._brief(text, 120) == ("Ortholog of Ndt80; meiosis-specific transcription factor; activator "
+                                                "of CDR1 induction by antifungal drugs")
+        assert chat_tools._brief("<i>Short</i> one", 120) == "Short one"
+
+    def test_long_gene_lists_drop_genes_rather_than_cutting_a_description(self):
+        result = {"opening": "x", "genes": [{"description": "d" * 600} for _ in range(10)]}
+        fitted = chat_tools._fit_genes(result)
+        assert 5 <= len(fitted["genes"]) < 10
+        assert len(json.dumps(fitted)) + len(json.dumps({"note": chat_tools.TABLE_NOTE})) <= chat_tools.MAX_RESULT_CHARS
 
     def test_list_answers_get_the_search_opening_and_no_orf_status(self):
         opening = "*Candida auris* has 43 genes whose CGD descriptions mention drug or resistance."
