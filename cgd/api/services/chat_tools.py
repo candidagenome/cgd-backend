@@ -49,6 +49,16 @@ MAX_WORKBENCH_URL_GENES = 300
 TABLE_MODEL_ROWS = 8
 # Longest gene description in a gene list the model gets (whole clauses only)
 MODEL_DESCRIPTION_CHARS = 300
+# A GO list answer's example bullets: how many, and the length of their descriptions (whole clauses)
+EXAMPLE_GENES = 3
+EXAMPLE_DESCRIPTION_CHARS = 160
+# Evidence codes from mutant phenotypes or genetic interactions: the gene was shown to matter for the process
+MUTANT_EVIDENCE = {"IMP", "IGI"}
+# Words of GO term names too general to show a description is about the term
+GENERIC_TERM_WORDS = {"growth", "formation", "process", "response", "cellular", "regulation", "positive",
+                      "negative", "activity", "involved", "organism", "establishment", "maintenance", "single",
+                      "species", "protein", "complex", "metabolic", "biosynthetic", "catabolic", "development",
+                      "binding", "structural", "molecular", "function", "component", "other", "multi"}
 # Papers cited for a gene's description that the model gets (newest first)
 DESCRIPTION_REFERENCES = 4
 REF_NUMBER_RE = re.compile(r'href="#ref(\d+)"')
@@ -184,6 +194,7 @@ def _gene_table(db: Session, title: str, organism: Optional[str], genes: list[di
                "description": _plain(g.get("description") or headline),
                "link": f"/locus/{feature_name}" if feature_name else None}
         row.update({field: g.get(field) for field, _ in columns or []})
+        row.update({k: v for k, v in g.items() if k.endswith("_links")})  # e.g. pmid_links for the page
         rows.append(row)
     in_cgd = [r["systematic_name"] for r in rows if r["systematic_name"]]
     if workbench is None and organism_no and in_cgd and len(genes) <= MAX_WORKBENCH_URL_GENES:
@@ -277,7 +288,7 @@ def _term_evidence(db: Session, goid: str, feature_nos: list[int]) -> dict[int, 
     by_ref: dict[int, dict] = {}
     for i in range(0, len(feature_nos), 900):  # Oracle allows at most 1000 items in an IN list
         rows = (db.query(GoAnnotation.feature_no, GoAnnotation.go_evidence, GoRef.go_ref_no, GoRef.reference_no,
-                         Reference.pubmed, GoQualifier.qualifier)
+                         Reference.pubmed, Reference.dbxref_id, GoQualifier.qualifier)
                 .join(GoRef, GoRef.go_annotation_no == GoAnnotation.go_annotation_no)
                 .join(Reference, Reference.reference_no == GoRef.reference_no)
                 .outerjoin(GoQualifier, GoQualifier.go_ref_no == GoRef.go_ref_no)
@@ -285,6 +296,7 @@ def _term_evidence(db: Session, goid: str, feature_nos: list[int]) -> dict[int, 
         for r in rows:
             ref = by_ref.setdefault(r.go_ref_no, {"feature_no": r.feature_no, "evidence": r.go_evidence,
                                                   "reference_no": r.reference_no, "pubmed": r.pubmed,
+                                                  "dbxref_id": r.dbxref_id,
                                                   "qualifiers": set()})
             if r.qualifier:
                 ref["qualifiers"].add(r.qualifier)
@@ -292,11 +304,21 @@ def _term_evidence(db: Session, goid: str, feature_nos: list[int]) -> dict[int, 
     for ref in by_ref.values():
         if any(q.upper() == "NOT" for q in ref["qualifiers"]):
             continue
-        entry = support.setdefault(ref["feature_no"], {"evidence": set(), "qualifiers": set(), "papers": {}})
+        entry = support.setdefault(ref["feature_no"], {"evidence": set(), "qualifiers": set(), "papers": {},
+                                                       "pages": {}})
         entry["evidence"].add(ref["evidence"])
         entry["qualifiers"].update(ref["qualifiers"])
         entry["papers"][ref["reference_no"]] = ref["pubmed"]
+        entry["pages"][ref["reference_no"]] = ref["dbxref_id"]
     return support
+
+
+def _pmid_links(support: dict) -> list[dict]:
+    """A gene's papers for a GO term as links to their CGD reference pages, by PubMed ID."""
+    pages = support.get("pages", {})
+    return sorted(({"label": f"PMID {pmid}", "link": f"/reference/{pages[no]}"}
+                   for no, pmid in support.get("papers", {}).items() if pmid and pages.get(no)),
+                  key=lambda x: int(x["label"].split()[1]))
 
 
 def _pmids(papers: dict) -> str:
@@ -307,6 +329,13 @@ def _pmids(papers: dict) -> str:
     if others:
         text += f"{', ' if text else ''}{others} other{'s' if others > 1 else ''}"
     return text
+
+
+def _term_words(term: str) -> list[str]:
+    """The distinctive words of a GO term name ("hyphal growth" -> hyphal), for finding genes whose description
+    mentions it."""
+    words = re.findall(r"[a-z0-9]+", term.lower())
+    return list(dict.fromkeys(w for w in words if len(w) >= 5 and w not in GENERIC_TERM_WORDS))
 
 
 def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit: int = 15) -> dict:
@@ -374,17 +403,26 @@ def genes_with_go_term(db: Session, goid: str, organism: Optional[str] = None, l
     support = _term_evidence(db, term_id, [g["feature_no"] for g in genes])
     term_papers = {no: len(s["papers"]) for no, s in support.items()}
     details = _gene_details(db, organism_no, [g["feature_name"] for g in genes])
-    genes = sorted(genes, key=lambda g: (-term_papers.get(g["feature_no"], 0), -papers.get(g["feature_no"], 0),
-                                         g.get("gene_name") is None, g.get("gene_name") or "", g["feature_name"]))
     term = d.get("go_term") or term_id
+    words = _term_words(term)
+
+    def description(g):
+        return (details.get(g["feature_name"].upper()) or (None, None, ""))[2] or ""
+
+    def relevance(g):
+        """Description mentions the term, then mutant evidence, then papers for the term, then all papers."""
+        text = _plain(description(g)).lower()
+        return (not any(re.search(rf"\b{re.escape(_stem(w))}", text) for w in words),
+                not support.get(g["feature_no"], {}).get("evidence", set()) & MUTANT_EVIDENCE,
+                -term_papers.get(g["feature_no"], 0), -papers.get(g["feature_no"], 0),
+                g.get("gene_name") is None, g.get("gene_name") or "", g["feature_name"])
+
+    genes = sorted(genes, key=relevance)
     children = " or its child terms" if (d.get("term_count") or 1) > 1 else ""
     organism_name = db.query(Organism.organism_name).filter(Organism.organism_no == organism_no).scalar()
     species = " ".join((organism_name or "").split()[:2])
     aspect = db.query(Go.go_aspect).filter(Go.goid == int(term_id.split(":")[-1])).scalar()
     kind = {"P": "GO process", "F": "GO function", "C": "GO component"}.get(aspect, "GO term")
-
-    def description(g):
-        return (details.get(g["feature_name"].upper()) or (None, None, ""))[2] or ""
 
     def evidence(g):
         return ", ".join(sorted(support.get(g["feature_no"], {}).get("evidence", ())))
@@ -392,20 +430,31 @@ def genes_with_go_term(db: Session, goid: str, organism: Optional[str] = None, l
     rows = [{"feature_name": g["feature_name"], "gene": g.get("gene_name"), "description": description(g),
              "evidence": evidence(g),
              "qualifier": ", ".join(sorted(support.get(g["feature_no"], {}).get("qualifiers", ()))),
-             "pmids": _pmids(support.get(g["feature_no"], {}).get("papers", {}))}
+             "pmids": _pmids(support.get(g["feature_no"], {}).get("papers", {})),
+             "pmid_links": _pmid_links(support.get(g["feature_no"], {}))}
             for g in genes]
     # Qualifiers ("contributes to") are rare on process annotations: a column only when some gene has one
     columns = [("evidence", "Evidence")] + ([("qualifier", "Qualifier")] if any(r["qualifier"] for r in rows) else [])
     table = _gene_table(db, f"Genes annotated to {term} ({term_id}){children}", organism_name, rows,
                         columns + [("pmids", "References")],
                         workbench=f"/gene-list-workbench?go={quote(term_id, safe=':')}&organism={organism_no}")
+    if table:
+        # The answer's example bullets, written here so they match the top of the table and CGD's wording
+        table["examples"] = [
+            f"- [{g.get('gene_name') or g['feature_name']}](/locus/{g['feature_name']})"
+            + (f" ({g['feature_name']})" if g.get("gene_name") else "")
+            + (f" - {_brief(description(g), EXAMPLE_DESCRIPTION_CHARS)}" if description(g) else "")
+            for g in genes[:EXAMPLE_GENES]]
+    intro = (f"Examples, those whose CGD descriptions mention {' or '.join(words)} first, then by CGD papers "
+             f"for this term:" if words else "Examples with the most CGD papers for this term:")
     return _with_tables(_fit_genes({
         "goid": d.get("goid"), "term": d.get("go_term"), "organism_no": organism_no,
         "gene_count": len(genes), "includes_descendant_terms": d.get("term_count"),
         "opening": f"*{species}* has {len(genes):,} genes annotated to the {kind} "
                    f"[{term} ({term_id})](/go/{term_id}){children}.",
-        "order": "Genes with the most papers for this term come first, then the most-studied (most papers in CGD).",
-        "examples_intro": "Examples with the most CGD papers for this term:",
+        "order": "Genes whose descriptions mention the term come first, then those with mutant evidence (IMP, IGI), "
+                 "then those with the most papers for this term, then the most-studied (most papers in CGD).",
+        "examples_intro": intro,
         "genes": [{"gene": g.get("gene_name") or g["feature_name"], "systematic_name": g["feature_name"],
                    "description": _brief(description(g)), "link": f"/locus/{g['feature_name']}",
                    "evidence": evidence(g), "papers_for_term": term_papers.get(g["feature_no"], 0),

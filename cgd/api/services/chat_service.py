@@ -359,7 +359,8 @@ def _collect_tables(tables: list[dict], new: list[dict], links: set[str], gene_l
             tables.append(table)
 
 
-def _tidy_list_answer(text: str, openings: set[str], intros: Optional[set[str]] = None) -> str:
+def _tidy_list_answer(text: str, openings: set[str], intros: Optional[set[str]] = None,
+                      examples: Optional[list[str]] = None) -> str:
     """
     An answer about a gene list (its table carries the sources): no "CGD's description cites" lines or ORF
     statuses in the example bullets, and the search's own opening sentence instead of the model's version of it
@@ -381,10 +382,30 @@ def _tidy_list_answer(text: str, openings: set[str], intros: Optional[set[str]] 
         # The opening links the GO term, so a bare link to it at the end of a line (after the definition) repeats it
         for goid in re.findall(r"\(/go/(GO:\d+)\)", opening):
             text = re.sub(rf"(?<=\S)[ \t]*\[{goid}\]\(/go/{goid}\)[ \t]*$", "", text, flags=re.MULTILINE)
+    if examples:
+        text = _replace_examples(text, examples, next(iter(intros)) if intros and len(intros) == 1 else None)
     if intros and len(intros) == 1:
         text = _replace_examples_intro(text, next(iter(intros)))
     text = _drop_necessity_closer(text)
     return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _replace_examples(text: str, examples: list[str], intro: Optional[str]) -> str:
+    """
+    The lookup's example bullets (the top of its table, in CGD's wording) in place of the model's first list, or
+    after the opening paragraph, with the intro line, when the model wrote none.
+    """
+    lines = text.split("\n")
+    first = next((i for i, line in enumerate(lines) if LIST_ITEM_RE.match(line)), None)
+    if first is None:
+        paragraphs = text.split("\n\n", 1)
+        block = "\n".join(([intro] if intro else []) + examples)
+        return "\n\n".join([paragraphs[0], block] + paragraphs[1:])
+    last = first
+    while last + 1 < len(lines) and (LIST_ITEM_RE.match(lines[last + 1]) or not lines[last + 1].strip()
+                                     and last + 2 < len(lines) and LIST_ITEM_RE.match(lines[last + 2])):
+        last += 1
+    return "\n".join(lines[:first] + examples + lines[last + 1:])
 
 
 def _replace_examples_intro(text: str, intro: str) -> str:
@@ -425,7 +446,8 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
               openings: Optional[set] = None, intros: Optional[set] = None) -> ChatResponse:
     reply = _clean_reply(content, links, gene_links, references, main_go)
     if tables and any(t.name in GENE_LIST_TOOLS for t in used):
-        reply = _tidy_list_answer(reply, openings or set(), intros)
+        examples = [t["examples"] for t in tables if t.get("examples")]
+        reply = _tidy_list_answer(reply, openings or set(), intros, examples[0] if len(examples) == 1 else None)
     return ChatResponse(reply=reply or fallback,
                         tools_used=used,
                         sources=[Source(**s) for s in sources],

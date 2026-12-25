@@ -761,6 +761,63 @@ class TestListAnswers:
         assert (efg1["evidence"], efg1["qualifier"], efg1["pmids"]) == ("IGI, IMP", "", "PMID 102, PMID 104")
         assert chat_tools._pmids({11: 101, 12: None}) == "PMID 101, 1 other"
 
+    def test_go_lists_rank_genes_mentioning_the_term_and_write_the_example_bullets(self, monkeypatch):
+        genes = [{"feature_no": 1, "feature_name": "C2_00140W_A", "gene_name": "NDT80"},
+                 {"feature_no": 2, "feature_name": "C5_01100C_A", "gene_name": "CLN3"},
+                 {"feature_no": 3, "feature_name": "C1_00001W_A", "gene_name": None}]
+        monkeypatch.setattr(chat_tools.go_service, "get_go_term_genes", lambda db, goid, org: {
+            "goid": "GO:0030448", "go_term": "hyphal growth", "term_count": 1, "genes": genes})
+        monkeypatch.setattr(chat_tools, "_paper_counts", lambda db, nos: {1: 72, 2: 37, 3: 1})
+        descriptions = {"C2_00140W_A": "Transcription factor; required for drug resistance",
+                        "C5_01100C_A": "G1 cyclin; depletion causes <i>hyphal</i> growth defects; farnesol regulated",
+                        "C1_00001W_A": "Protein of unknown function"}
+        monkeypatch.setattr(chat_tools, "_gene_details", lambda db, org, names: {
+            n.upper(): (n, None, descriptions[n]) for n in names})
+        monkeypatch.setattr(chat_tools, "_term_evidence", lambda db, goid, nos: {
+            1: {"evidence": {"IMP"}, "qualifiers": set(), "papers": {1: 11, 2: 12}, "pages": {1: "CAL1", 2: "CAL2"}},
+            2: {"evidence": {"IMP"}, "qualifiers": set(), "papers": {3: 13}, "pages": {3: "CAL3"}},
+            3: {"evidence": {"IEA"}, "qualifiers": set(), "papers": {4: 14, 5: 15, 6: 16}, "pages": {}}})
+        monkeypatch.setattr(chat_tools, "_organism_no", lambda org: 3)
+        monkeypatch.setattr(chat_tools, "EXAMPLE_DESCRIPTION_CHARS", 60)
+        made = []
+
+        def table(db, title, org, rows, columns, **k):
+            made.append(rows)
+            return {"title": title, "rows": rows, "total": len(rows)}
+
+        monkeypatch.setattr(chat_tools, "_gene_table", table)
+
+        class DB:
+            def query(self, col):
+                return self
+
+            def filter(self, *args):
+                return self
+
+            def scalar(self):
+                return None
+
+        out = chat_tools.genes_with_go_term(DB(), "GO:0030448")
+        tbl = out["_tables"][0]
+        # Mentions hyphal first, then mutant evidence (NDT80 IMP) before more papers for the term (IEA only)
+        assert [r["gene"] for r in made[0]] == ["CLN3", "NDT80", None]
+        assert tbl["examples"][:2] == [
+            "- [CLN3](/locus/C5_01100C_A) (C5_01100C_A) - G1 cyclin; depletion causes hyphal growth defects",
+            "- [NDT80](/locus/C2_00140W_A) (C2_00140W_A) - Transcription factor; required for drug resistance"]
+        assert tbl["examples"][2] == "- [C1_00001W_A](/locus/C1_00001W_A) - Protein of unknown function"
+        assert made[0][1]["pmid_links"] == [{"label": "PMID 11", "link": "/reference/CAL1"},
+                                            {"label": "PMID 12", "link": "/reference/CAL2"}]
+        assert out["examples_intro"].startswith("Examples, those whose CGD descriptions mention hyphal first")
+        assert chat_tools._term_words("single-species biofilm formation") == ["biofilm"]
+
+    def test_server_example_bullets_replace_the_model_list(self):
+        examples = ["- [CLN3](/locus/C5_01100C_A) (C5_01100C_A) - G1 cyclin"]
+        reply = "Opening.\n\nA few examples:\n- **EFG1** - factor.\n\n- **NDT80** - factor.\n\nSee the table."
+        assert chat_service._replace_examples(reply, examples, "Examples:") == (
+            "Opening.\n\nA few examples:\n" + examples[0] + "\n\nSee the table.")
+        assert chat_service._replace_examples("Opening.\n\nSee the table.", examples, "Examples:") == (
+            "Opening.\n\nExamples:\n" + examples[0] + "\n\nSee the table.")
+
     def test_go_table_has_no_qualifier_column_when_no_gene_has_one(self, monkeypatch):
         monkeypatch.setattr(chat_tools.go_service, "get_go_term_genes", lambda db, goid, org: {
             "goid": "GO:1", "go_term": "t", "term_count": 1,
