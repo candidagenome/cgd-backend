@@ -72,11 +72,21 @@ class TestChatLoop:
     def test_stops_after_max_rounds_and_asks_for_answer(self, enabled, monkeypatch):
         monkeypatch.setattr(chat_tools, "run_tool_with_tables", lambda db, name, args: ("{}", []))
         looping = {"content": "", "tool_calls": [tool_call("search_cgd", {"query": "x"})]}
-        seen = scripted_model(monkeypatch, [looping] * chat_service.MAX_TOOL_ROUNDS + [{"content": "Done."}])
+        replies = [looping] * chat_service.MAX_TOOL_ROUNDS + [{"content": "Done."}]
+        seen, choices = [], []
+
+        def fake_call(messages, tools, tool_choice=None):
+            seen.append(list(messages))
+            choices.append((bool(tools), tool_choice))
+            return replies.pop(0)
+
+        monkeypatch.setattr(chat_service, "_call_model", fake_call)
         result = chat_service.chat(None, ask("x"))
         assert result.reply == "Done."
         assert len(result.tools_used) == chat_service.MAX_TOOL_ROUNDS
         assert seen[-1][-1]["content"].startswith("Answer now")
+        # The last call forbids lookups (Bedrock's gpt-oss makes one anyway when the tool list is just left out)
+        assert choices[-1] == (True, "none")
 
     def test_only_recent_history_is_sent(self, enabled, monkeypatch):
         seen = scripted_model(monkeypatch, [{"content": "ok"}, {"content": "ok"}])

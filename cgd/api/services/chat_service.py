@@ -236,8 +236,7 @@ def _call_model(messages: list[dict], tools: Optional[list[dict]], tool_choice: 
             wait = _retry_after_seconds(resp)
             logger.warning("chat model rate limited (attempt %d), retry after %.0fs", attempt, wait)
             if attempt == 2 or wait > MAX_RETRY_WAIT_SECONDS:
-                raise ModelBusy("The assistant is busy right now (its free model allows only a few questions "
-                                "a minute). Please try again in a minute.", wait)
+                raise ModelBusy("The assistant is busy right now. Please try again in a minute.", wait)
             time.sleep(wait)
         resp.raise_for_status()
         data = resp.json()
@@ -570,7 +569,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
             if not THINK_RE.sub("", content or "").strip() and used:
                 # Some models end with only their hidden reasoning after the lookups: ask once for the answer
                 messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
-                content = _call_model(messages, None).get("content")
+                content = _call_model(messages, tools, "none").get("content")
             return _response(content, NO_ANSWER, used, links, gene_links, tables, sources, references, main_go,
                              openings, intros)
         messages.append({"role": "assistant", "content": message.get("content") or "", "tool_calls": calls})
@@ -589,8 +588,9 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
             messages.append({"role": "tool", "tool_call_id": call.get("id") or f"call_{len(used)}_{i}",
                              "name": name, "content": result})
 
-    # Out of lookup rounds: ask for an answer from what has been gathered
+    # Out of lookup rounds: ask for an answer from what has been gathered. Lookups are forbidden rather than left
+    # out: without the tool list, Bedrock's gpt-oss still answers with a lookup call and no text
     messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
-    message = _call_model(messages, None)
+    message = _call_model(messages, tools, "none")
     return _response(message.get("content"), UNFINISHED, used, links, gene_links, tables, sources, references, main_go,
                      openings, intros)
