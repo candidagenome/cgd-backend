@@ -930,7 +930,7 @@ class TestListAnswers:
         assert chat_service._tidy_list_answer(reply, {opening}, {intro}) == (
             f"{opening} {chat_service.GO_PROCESS_NOTE} The GO definition reads: \u201cGrowth of fungi.\u201d\n\n"
             f"{intro}\n- [EFG1](/locus/CR_07890W_A) - required for hyphal growth.\n"
-            "- [ALS1](/locus/C6_03700W_A) - adhesin.\n\nSee the table for all of them.")
+            "- [ALS1](/locus/C6_03700W_A) - adhesin.")  # nothing of the model's follows the bullets
 
     def test_the_examples_intro_replaces_the_last_sentence_before_the_bullets(self):
         intro = "Examples, those matching the most words and with the most CGD papers first:"
@@ -1166,6 +1166,36 @@ def test_single_gene_replies_get_their_emphasis_tidied(enabled, monkeypatch):
         {"content": "ALS3 is **an adhesin** that binds *S. gordonii*.**"},
     ])
     assert chat_service.chat(None, ask("ALS3?")).reply == "ALS3 is an adhesin that binds *S. gordonii*."
+
+
+def test_model_claims_after_the_go_opening_go():
+    opening = ("*Candida albicans* has 112 genes annotated to the GO process [hyphal growth (GO:0030448)]"
+               '(/go/GO:0030448). In 53 of them, the CGD description mentions "hyphal"; 111 have mutant evidence '
+               "(IMP or IGI).")
+    intro = "Examples, ranked by relevance (description mentions hyphal, then most papers):"
+    reply = (f"{opening} The CGD descriptions of many of these genes state that they are required for, or essential "
+             "to, hyphal development. They cover C. albicans morphology. Examples include:\n- **CDC42** - GTPase.")
+    out = chat_service._tidy_list_answer(reply, {opening}, {intro})
+    head = out.split("\n")[0]
+    assert "many of these" not in head
+    assert head.endswith(f"(IMP or IGI). They cover C. albicans morphology. {intro}")
+
+
+def test_a_complete_set_pointer_after_the_bullets_goes():
+    opening = "In *Candida albicans*, CGD documents 62 transcription factors that regulate EFG1."
+    reply = (f"{opening}\n\n- **BRG1** - activator\n\nFor the complete set of regulators see the EFG1 regulation "
+             "tab: [/locus/EFG1?tab=regulation](/locus/EFG1?tab=regulation).")
+    out = chat_service._tidy_list_answer(reply, {opening}, require_opening=True)
+    assert "complete set" not in out and out.endswith("- **BRG1** - activator")
+
+
+def test_nothing_follows_the_server_bullets():
+    opening = "*Candida albicans* has 112 genes annotated to the GO process [hyphal growth](/go/GO:0030448)."
+    examples = ["- [CDC42](/locus/C1_08450C_A) (C1_08450C_A) - Rho-type GTPase"]
+    for closer in ("These genes are among those whose CGD entries indicate a requirement for hyphal growth.",
+                   "(Other regulators are listed on the regulation tab for EFG1.)"):
+        reply = f"{opening}\n\nExamples:\n- **CDC42** - GTPase.\n\n{closer}"
+        assert chat_service._tidy_list_answer(reply, {opening}, examples=examples).endswith(examples[0])
 
 
 def test_an_unlinked_cites_line_goes_whole():

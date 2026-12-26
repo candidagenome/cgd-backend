@@ -144,13 +144,10 @@ LIST_ITEM_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s")
 # A line of the model's own about one gene ("[BRG1](/locus/C1_05140W_A) is an activator of EFG1."), or a bare link
 GENE_LINE_RE = re.compile(r"^\s*(?:\*\*)?\[[^\]]+\]\(/locus/[^)]+\)")
 LINK_ONLY_RE = re.compile(r"^\s*\[[^\]]+\]\([^)]+\)\.?\s*$")
-# A closing summary that turns a gene list into genes needed for something ("genes that CGD records as needed for")
+# A sentence that turns a gene list into genes needed for something ("genes that CGD records as needed for")
 NECESSITY_RE = re.compile(r"\b(?:needed|required|essential|necessary) for\b", re.IGNORECASE)
-# A closing remark that gestures at the rest of a list without numbers ("and many more")
-VAGUE_REST_RE = re.compile(r"\b(?:many|numerous|several) (?:more|others)\b|\bfull list\b", re.IGNORECASE)
-# A references line of the model's own after a list ("**Reference:** regulation data for EFG1 - ..."): the table and
-# the Sources line give these
-REFERENCE_LINE_RE = re.compile(r"^\s*\**(?:References?|Sources?|See also)\**:", re.IGNORECASE)
+# A sentence of the model's own that sizes up the list in words ("many of these genes"), not the lookup's numbers
+VAGUE_AMOUNT_RE = re.compile(r"\b(?:many|most|majority|several|numerous)\b", re.IGNORECASE)
 # Emphasis kept in a gene answer: bold at the start of a line ("**ALS3** (CR_07070C_A)"), on the Main GO label or an
 # ORF status, and italics on species names (*Candida albicans*, *C. auris*, *Streptococcus gordonii*)
 KEPT_BOLD_RE = re.compile(r"^[ \t]*(?:[-•][ \t]+)?\*\*[^*\n]+\*\*|\*\*(?:Main GO processes:?|Verified|Uncharacterized|"
@@ -161,9 +158,6 @@ MD_LINK_PART_RE = re.compile(r"\[[^\]\n]*\]\([^)\s]+\)")
 HEADING_LINE_RE = re.compile(r"^\s*(?:\*\*[^*\n]+\*\*:?|#{1,6} [^\n]+)\s*$")
 # Where a GO list opening's composition sentence starts (after the count sentence)
 COMPOSITION_START = re.compile(r"(?<=\.) (?=In [\d,]+ of them,|Of these,)")
-# A summary paragraph of the model's own after the list ("Thus, EFG1 is controlled by a large network ...")
-SUMMARY_CLOSER_RE = re.compile(r"^\s*(?:\*\*)?(?:Thus|Overall|In summary|In short|In sum|In conclusion|"
-                               r"Together|Taken together|Collectively)\b", re.IGNORECASE)
 # An ORF status sentence in a gene-list bullet ("CAP1 (B9J08_005344) - a Verified ORF. Its protein ...")
 ORF_STATUS_RE = re.compile(r"\b(?:It is )?an? (?:Verified|Uncharacterized|Dubious) ORF\.\s*", re.IGNORECASE)
 # The model's own "Main GO processes" line, however it marks it up
@@ -411,7 +405,8 @@ def _tidy_list_answer(text: str, openings: set[str], intros: Optional[set[str]] 
         text = _replace_examples(text, examples, next(iter(intros)) if intros and len(intros) == 1 else None)
     if intros and len(intros) == 1:
         text = _replace_examples_intro(text, next(iter(intros)))
-    text = _drop_necessity_closer(text)
+    text = _drop_lead_claims(text, chosen)
+    text = _drop_after_examples(text, examples)
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
@@ -538,22 +533,44 @@ def _replace_examples_intro(text: str, intro: str) -> str:
     return "\n".join(lines)
 
 
-def _drop_necessity_closer(text: str) -> str:
+def _drop_lead_claims(text: str, opening: Optional[str]) -> str:
     """
-    Drop a summary paragraph after the example bullets that calls the genes needed or required for something
-    (the list is of genes annotated to a term or mentioning words, not genes shown to be needed; bullets keep CGD's
-    own wording), gestures at the rest of the list, sums the list up in the model's own words ("Thus, most act
-    as activators"), which no lookup says, or lists references the table and Sources line already give.
+    Drop the model's own sentences after the lookup's opening (and its caveat and counts) on the opening's line that
+    call the genes needed or required or size the list up in words ("many of these genes are required for hyphal
+    development"): the opening already gives the numbers. A sentence ending in a colon (the examples intro) stays.
+    """
+    if not opening:
+        return text
+    count = re.search(r"\b(?:has|documents) [\d,]+ (?:genes|transcription factors)\b", opening)
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        if not count or count.group(0) not in line:
+            continue
+        # The opening's own text runs to the last of its parts found on the line
+        parts = [opening, GO_PROCESS_NOTE, REGULATION_NOTE] + COMPOSITION_START.split(opening, maxsplit=1)[1:]
+        end = max((line.find(p) + len(p) for p in parts if p in line), default=-1)
+        if end < 0:
+            return text
+        rest = re.split(r"(?<![A-Z]\.)(?<=[.!?])\s+", line[end:].strip()) if line[end:].strip() else []
+        kept = [r for r in rest if r.rstrip().endswith(":")
+                or not (NECESSITY_RE.search(r) or VAGUE_AMOUNT_RE.search(r))]
+        lines[i] = " ".join([line[:end]] + kept)
+        break
+    return "\n".join(lines)
+
+
+def _drop_after_examples(text: str, examples: Optional[list[str]]) -> str:
+    """
+    Drop everything the model writes after the example bullets: the table follows them, and every closer seen there
+    was filler or a claim no lookup makes ("These genes ... indicate a requirement for hyphal growth", "Thus, most
+    act as activators", "For the complete set see ...", a "Reference:" line). The server writes the opening, counts,
+    intro and bullets, so nothing of the answer is lost. Without the server's bullets, the model's last list ends it.
     """
     lines = text.split("\n")
-    bullets = [i for i, line in enumerate(lines) if LIST_ITEM_RE.match(line)]
-    if not bullets:
-        return text
-    tail = [line for line in lines[bullets[-1] + 1:]
-            if LIST_ITEM_RE.match(line)
-            or not (NECESSITY_RE.search(line) or VAGUE_REST_RE.search(line) or SUMMARY_CLOSER_RE.match(line)
-                    or REFERENCE_LINE_RE.match(line))]
-    return "\n".join(lines[:bullets[-1] + 1] + tail)
+    ends = [i for i, line in enumerate(lines) if examples and line in examples]
+    if not ends:
+        ends = [i for i, line in enumerate(lines) if LIST_ITEM_RE.match(line)]
+    return "\n".join(lines[:ends[-1] + 1]) if ends else text
 
 
 def _response(content: Optional[str], fallback: str, used: list[ToolUse], links: set[str],
