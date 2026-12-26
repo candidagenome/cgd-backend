@@ -689,6 +689,26 @@ def test_a_one_paragraph_gene_answer_keeps_its_text_around_the_main_go_line():
         "PMID 7864896.")
 
 
+def test_systematic_names_no_lookup_gave_go():
+    known = {"cr_07070c_a", "orf19.1816"}
+    reply = ("ALS3 (CR_07070C_A, orf19.1816) is an adhesin. Enter a name (e.g., orf19.xxx) to get the ortholog, "
+             "e.g., CDC28 (orf19.1234); ERG11 (C5_00660C_A, orf19.922) too. See [ALS3](/locus/CR_07070C_A).")
+    assert chat_service._drop_unknown_ids(reply, known) == (
+        "ALS3 (CR_07070C_A, orf19.1816) is an adhesin. Enter a name to get the ortholog, e.g., CDC28; ERG11 too. "
+        "See [ALS3](/locus/CR_07070C_A).")
+
+
+def test_lookup_ids_survive_the_id_check(enabled, monkeypatch):
+    monkeypatch.setattr(chat_tools, "run_tool_with_tables", lambda db, name, args: (
+        json.dumps({"gene_name": "ALS3", "feature_name": "CR_07070C_A", "aliases": ["orf19.1816"],
+                    "link": "/locus/CR_07070C_A"}), []))
+    scripted_model(monkeypatch, [
+        {"content": "", "tool_calls": [tool_call("get_gene", {"gene": "ALS3"})]},
+        {"content": "ALS3 (CR_07070C_A, orf19.1816) binds ALS9 (orf19.5742)."},
+    ])
+    assert chat_service.chat(None, ask("ALS3?")).reply == "ALS3 (CR_07070C_A, orf19.1816) binds ALS9."
+
+
 def test_a_row_of_bare_links_goes():
     links = {"/locus/C5_00660C_A", "/go/GO:0071466", "/go/GO:0008398", "/download"}
     reply = ("ERG11 is a lanosterol demethylase.\n\n[Download Data](/download)\n\n"

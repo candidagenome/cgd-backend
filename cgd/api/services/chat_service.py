@@ -188,6 +188,12 @@ PAREN_PATH_RE = re.compile(r"[ \t]*(?<!\])\((/[^\s()]+?)\)")
 # ...."): only that sentence goes, as the model may write the whole answer as one paragraph
 GO_PROSE_SENTENCE_RE = re.compile(r"[ \t]*(?<![^\s])[^.\n]*\bannotated to (?:the )?(?:GO )?biological[- ]"
                                   r"process(?:es)?\b[^\n]*?\.(?=\s|$)", re.IGNORECASE)
+# Systematic gene names: C. albicans (orf19.N, C1_08450C_A), C. auris, C. glabrata, C. parapsilosis, C. tropicalis,
+# C. dubliniensis and S. cerevisiae; "orf19.xxx" is a placeholder the model writes
+SYSTEMATIC_ID_RE = re.compile(r"\b(?:orf19\.[\w.]*\w|C[1-7R]_\d{5}[CW]_[AB]|B9J08_\d{6}|CAGL0[A-M]\d{5}g|CPAR2_\d{6}|"
+                              r"CTRG_\d{5}|Cd36_\d{5}|Y[A-P][LR]\d{3}[WC](?:-[A-Z])?)\b", re.IGNORECASE)
+# What is left of a parenthesis once an unknown name goes ("(e.g., )", "( )")
+EMPTY_PAREN_RE = re.compile(r"[ \t]*\((?:\s*(?:e\.g\.|i\.e\.)?[\s,;]*)\)")
 # A row of bare links of the model's own ("[ERG11](/locus/...) | [GO:0071466](/go/...) | [GO:0008398](/go/...)")
 LINK_ROW_RE = re.compile(r"^[ \t]*\[[^\]\n]+\]\([^)\s]+\)(?:[ \t]*[|\u00b7\u2022][ \t]*\[[^\]\n]+\]\([^)\s]+\))+"
                          r"[ \t]*\.?[ \t]*(?:\n|$)", re.MULTILINE)
@@ -325,7 +331,8 @@ def _reference_label(label: str, record: Optional[dict]) -> str:
 
 
 def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Optional[dict] = None,
-                 references: Optional[dict] = None, main_go: Optional[set] = None) -> str:
+                 references: Optional[dict] = None, main_go: Optional[set] = None,
+                 known_ids: Optional[set] = None) -> str:
     """
     Drop the model's reasoning block and unlink any link that no lookup returned. Bold gene names from the
     lookups' gene lists (``gene_links``: upper-case name -> locus link) and plain CGD paths become links. A paper's
@@ -393,10 +400,29 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
 
     text = BARE_PATH_RE.sub(bare_path, text)
     text = LINK_ROW_RE.sub("", text).strip()
+    if known_ids is not None:
+        in_links = {i.lower() for path in allowed_links for i in SYSTEMATIC_ID_RE.findall(path)}
+        text = _drop_unknown_ids(text, known_ids | in_links)
     if gene_links:
         text = BOLD_NAME_RE.sub(lambda m: f"[{m.group(1)}]({gene_links[m.group(1).upper()]})"
                                 if m.group(1).upper() in gene_links else m.group(0), text)
     return text
+
+
+def _drop_unknown_ids(text: str, known: set[str]) -> str:
+    """
+    Remove systematic gene names that no lookup returned (and nothing in the conversation gave), like the links
+    the link guard drops: the model invents example IDs ("CDC28 (orf19.1234)"). Link targets are left alone.
+    """
+    def drop(m):
+        return m.group(0) if m.group(1).lower() in known else ""
+
+    parts = re.split(r"(\]\([^)\s]+\))", text)  # odd parts are link targets
+    for i in range(0, len(parts), 2):
+        part = re.sub(rf"(?:,[ \t]*)?({SYSTEMATIC_ID_RE.pattern})", drop, parts[i], flags=re.IGNORECASE)
+        part = re.sub(r"\([ \t]*,[ \t]*", "(", part)
+        parts[i] = EMPTY_PAREN_RE.sub("", part)
+    return "".join(parts)
 
 
 def _collect_tables(tables: list[dict], new: list[dict], links: set[str], gene_links: dict) -> None:
@@ -616,8 +642,9 @@ def _drop_after_examples(text: str, examples: Optional[list[str]]) -> str:
 def _response(content: Optional[str], fallback: str, used: list[ToolUse], links: set[str],
               gene_links: dict, tables: list[dict], sources: list[dict],
               references: Optional[dict] = None, main_go: Optional[set] = None,
-              openings: Optional[set] = None, intros: Optional[set] = None) -> ChatResponse:
-    reply = _clean_reply(content, links, gene_links, references, main_go)
+              openings: Optional[set] = None, intros: Optional[set] = None,
+              known_ids: Optional[set] = None) -> ChatResponse:
+    reply = _clean_reply(content, links, gene_links, references, main_go, known_ids)
     if tables and any(t.name in GENE_LIST_TOOLS for t in used):
         reply = _tidy_list_answer(reply, openings or set(), intros, tables=tables)
     elif tables and openings:
@@ -662,6 +689,8 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
                  for m in recent]
     tools = chat_tools.tool_schemas()
     asked = " ".join(m.content for m in recent if m.role == "user")
+    # Systematic names the answer may give: those the conversation or a lookup gave
+    known_ids = {i.lower() for m in recent for i in SYSTEMATIC_ID_RE.findall(m.content)}
     used: list[ToolUse] = []
     links: set[str] = set()
     gene_links: dict[str, str] = {}
@@ -693,7 +722,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
                 messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
                 content = _call_model(messages, tools, "none").get("content")
             return _response(content, NO_ANSWER, used, links, gene_links, tables, sources, references, main_go,
-                             openings, intros)
+                             openings, intros, known_ids)
         messages.append({"role": "assistant", "content": message.get("content") or "", "tool_calls": calls})
         for i, call in enumerate(calls):
             name = call.get("function", {}).get("name", "")
@@ -709,6 +738,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
             openings.update(json.loads(f'"{x}"') for x in OPENING_RESULT_RE.findall(result))
             intros.update(json.loads(f'"{x}"') for x in EXAMPLES_INTRO_RESULT_RE.findall(result))
             _collect_tables(tables, new_tables, links, gene_links)
+            known_ids.update(i.lower() for i in SYSTEMATIC_ID_RE.findall(result + json.dumps(new_tables)))
             sources += [s for s in chat_tools.sources(name, args, result) if s not in sources]
             messages.append({"role": "tool", "tool_call_id": call.get("id") or f"call_{len(used)}_{i}",
                              "name": name, "content": result})
@@ -718,4 +748,4 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
     message = _call_model(messages, tools, "none")
     return _response(message.get("content"), UNFINISHED, used, links, gene_links, tables, sources, references, main_go,
-                     openings, intros)
+                     openings, intros, known_ids)
