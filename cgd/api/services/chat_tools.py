@@ -269,6 +269,17 @@ def _stem(word: str) -> str:
     return word
 
 
+def asked_keywords(keywords: str, question: str) -> str:
+    """
+    The description-search words that the question itself uses (in any word form), so the same question always
+    searches the same words; all of them when the question uses none (e.g. a follow-up like "and in C. glabrata?").
+    """
+    asked = question.lower()
+    words = re.findall(r"[A-Za-z0-9][A-Za-z0-9-]*", keywords)
+    kept = [w for w in words if _stem(w.lower()) in asked]
+    return " ".join(kept) if kept else keywords
+
+
 def _paper_counts(db: Session, feature_nos: list[int]) -> dict[int, int]:
     """Feature number -> how many papers CGD's literature guide links to the gene."""
     counts = {}
@@ -391,6 +402,15 @@ def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit
     table = _gene_table(db, title, organism_name,
                         [{"feature_name": r.feature_name, "gene": r.gene_name, "description": r.headline or ""}
                          for r in ranked])
+    opening = f"*{species}* has {total:,} genes whose CGD descriptions mention {' or '.join(words)}."
+    intro = "Examples, those matching the most words and with the most CGD papers first:"
+    if table:
+        # The answer's example bullets, written here so they match the top of the table and CGD's wording
+        table.update({"opening": opening, "examples_intro": intro, "examples": [
+            f"- [{r.gene_name or r.feature_name}](/locus/{r.feature_name})"
+            + (f" ({r.feature_name})" if r.gene_name else "")
+            + (f" - {_brief(r.headline, EXAMPLE_DESCRIPTION_CHARS)}" if r.headline else "")
+            for r in ranked[:EXAMPLE_GENES]]})
     return _with_tables(_fit_genes({
         "organism": organism_name,
         "keywords": words,
@@ -398,9 +418,9 @@ def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit
                   "not curated phenotype or GO annotations: a gene's description may mention a word without the "
                   "gene being involved.",
         "matching_genes": total,
-        "opening": f"*{species}* has {total:,} genes whose CGD descriptions mention {' or '.join(words)}.",
+        "opening": opening,
         "order": "Genes matching more of the words come first, then the most-studied (most papers in CGD).",
-        "examples_intro": "Examples, those matching the most words and with the most CGD papers first:",
+        "examples_intro": intro,
         "genes": [{"gene": r.gene_name or r.feature_name, "systematic_name": r.feature_name,
                    "description": _brief(r.headline), "link": f"/locus/{r.feature_name}",
                    "keywords_matched": sum(w in (r.headline or "").lower() for w in stems),

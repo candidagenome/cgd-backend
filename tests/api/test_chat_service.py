@@ -732,6 +732,48 @@ class TestListAnswers:
         assert [g["gene"] for g in out["genes"]] == ["TAC1B", "MDR1", "CAP1"]
         assert [g["papers"] for g in out["genes"]] == [25, 40, 3]
 
+    def test_description_search_writes_linked_example_bullets(self, monkeypatch):
+        class Query:
+            def __init__(self, cols):
+                self.cols = cols
+
+            def filter(self, *args):
+                return self
+
+            def order_by(self, *args):
+                return self
+
+            def limit(self, n):
+                return self
+
+            def all(self):
+                return rows
+
+            def scalar(self):
+                return None if self.cols[0] is chat_tools.Go.goid else "Candida auris B8441"
+
+        Row = namedtuple("Row", "feature_no feature_name gene_name headline")
+        rows = [Row(1, "B9J08_001", "CAP1", "Putative transcription factor; drug response"),
+                Row(2, "B9J08_002", None, "Efflux pump; <i>drug</i> resistance"),
+                Row(3, "B9J08_003", "TAC1B", "Activator of drug-responsive genes; drug resistance mutations"),
+                Row(4, "B9J08_004", "CDR2", "Putative efflux transporter; drug transport")]
+
+        class DB:
+            def query(self, *cols):
+                return Query(cols)
+
+        monkeypatch.setattr(chat_tools, "_gene_table", lambda *a, **k: {"rows": [], "total": 4})
+        monkeypatch.setattr(chat_tools, "_paper_counts", lambda db, nos: {1: 3, 2: 40, 3: 25, 4: 1})
+        _, tables = chat_tools.run_tool_with_tables(DB(), "find_genes", {"keywords": "drug resistance",
+                                                                         "organism": "auris"})
+        table = tables[0]
+        assert table["opening"] == "*Candida auris* has 4 genes whose CGD descriptions mention drug or resistance."
+        assert table["examples_intro"].startswith("Examples, those matching the most words")
+        assert table["examples"] == [
+            "- [B9J08_002](/locus/B9J08_002) - Efflux pump; drug resistance",
+            "- [TAC1B](/locus/B9J08_003) (B9J08_003) - Activator of drug-responsive genes; drug resistance mutations",
+            "- [CAP1](/locus/B9J08_001) (B9J08_001) - Putative transcription factor; drug response"]
+
     def test_go_term_genes_are_ranked_described_and_opened(self, monkeypatch):
         class Query:
             def __init__(self, col):
@@ -1040,10 +1082,62 @@ class TestListAnswers:
         reply = "Here is what CGD has.\nThere are 43 genes."
         assert chat_service._tidy_list_answer(reply, {opening}) == f"Here is what CGD has.\n{opening}"
 
-    def test_opening_left_alone_when_no_line_gives_the_count(self):
+    def test_opening_goes_first_when_no_line_gives_the_count(self):
         opening = "*Candida auris* has 43 genes whose CGD descriptions mention drug."
         reply = "Here is what CGD has.\nThere are several genes."
-        assert chat_service._tidy_list_answer(reply, {opening}) == reply
+        assert chat_service._tidy_list_answer(reply, {opening}) == f"{opening}\n\n{reply}"
+
+    def test_go_opening_and_caveat_go_first_when_the_answer_starts_with_examples(self):
+        opening = "*Candida albicans* has 112 genes annotated to the GO process [hyphal growth](/go/GO:0030448)."
+        reply = "Examples:\n- **CDC42** - Rho-type GTPase."
+        assert chat_service._tidy_list_answer(reply, {opening}) == (
+            f"{opening} {chat_service.GO_PROCESS_NOTE}\n\n{reply}")
+
+    def test_without_a_count_several_openings_are_left_out(self):
+        openings = {"*Candida auris* has 43 genes whose CGD descriptions mention drug.",
+                    "*Candida auris* has 9 genes whose CGD descriptions mention efflux."}
+        reply = "Here is what CGD has.\nThere are several genes."
+        assert chat_service._tidy_list_answer(reply, openings) == reply
+
+    def test_a_summary_paragraph_after_the_bullets_goes(self):
+        opening = "*Candida auris* has 43 genes whose CGD descriptions mention drug."
+        reply = (f"{opening} Examples:\n- **CAP1** - a transcription factor.\n- **MDR1** - an efflux pump.\n\n"
+                 "Thus, most of these genes act as activators.\n\nOverall, a large network.")
+        assert chat_service._tidy_list_answer(reply, {opening}) == (
+            f"{opening} Examples:\n- **CAP1** - a transcription factor.\n- **MDR1** - an efflux pump.")
+
+
+def test_an_unlinked_cites_line_goes_whole():
+    opening = "In *Candida albicans*, CGD documents 62 transcription factors that regulate EFG1."
+    reply = ("EFG1 binds E-box motifs. **CGD's description cites:** **Lin et al. 2013** (PMID 23637598) and "
+             f"**Stoldt et al. 1997** (PMID 9155024).\n\n{opening}")
+    assert chat_service._tidy_list_answer(reply, {opening}, require_opening=True).startswith(
+        "EFG1 binds E-box motifs.\n\nIn *Candida albicans*")
+
+
+def test_description_search_keeps_the_words_the_question_uses():
+    question = "Which Candida auris genes are involved in drug resistance?"
+    assert chat_tools.asked_keywords("drug resistance transporter", question) == "drug resistance"
+    assert chat_tools.asked_keywords("Resistant azoles", "azole resistance genes?") == "Resistant azoles"
+    # A follow-up that names no search words keeps the model's
+    assert chat_tools.asked_keywords("efflux pump", "And in C. glabrata?") == "efflux pump"
+
+
+def test_the_description_search_runs_with_the_question_words(enabled, monkeypatch):
+    searched = []
+
+    def run(db, name, args):
+        searched.append(args["keywords"])
+        return "{}", []
+
+    monkeypatch.setattr(chat_tools, "run_tool_with_tables", run)
+    scripted_model(monkeypatch, [
+        {"content": "", "tool_calls": [tool_call("find_genes", {"keywords": "drug resistance transporter"})]},
+        {"content": "Done."},
+    ])
+    result = chat_service.chat(None, ask("Which C. auris genes are involved in drug resistance?"))
+    assert searched == ["drug resistance"]
+    assert result.tools_used[0].arguments["keywords"] == "drug resistance"
 
 
 def test_list_opening_matches_counts_with_or_without_commas():

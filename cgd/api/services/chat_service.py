@@ -117,8 +117,9 @@ NO_ANSWER = "Sorry, I have no answer for that."
 UNFINISHED = "Sorry, I could not finish that answer."
 # Lookups whose gene lists are shown as tables: answers about them cite no papers per example gene
 GENE_LIST_TOOLS = {"find_genes", "genes_with_go_term"}
-DESCRIPTION_CITES_RE = re.compile(r"[ \t]*\**CGD['\u2019]s description(?: of [\w.-]+)? cites:?\**:?\**[ \t]*"
-                                  r"(?:\[[^\]]+\]\([^)\s]+\)[,;]?[ \t]*(?:and[ \t]+)?)*\.?", re.IGNORECASE)
+# The citations after the label run to the end of the line, linked or not ("**Lin et al. 2013** (PMID 23637598)")
+DESCRIPTION_CITES_RE = re.compile(r"[ \t]*\**CGD['\u2019]s description(?: of [\w.-]+)? cites:?\**:?\**[^\n]*",
+                                  re.IGNORECASE)
 THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
 # A Markdown link written with spaces around its path: [term]( /go/GO:1 )
@@ -147,6 +148,9 @@ LINK_ONLY_RE = re.compile(r"^\s*\[[^\]]+\]\([^)]+\)\.?\s*$")
 NECESSITY_RE = re.compile(r"\b(?:needed|required|essential|necessary) for\b", re.IGNORECASE)
 # A closing remark that gestures at the rest of a list without numbers ("and many more")
 VAGUE_REST_RE = re.compile(r"\b(?:many|numerous|several) (?:more|others)\b|\bfull list\b", re.IGNORECASE)
+# A summary paragraph of the model's own after the list ("Thus, EFG1 is controlled by a large network ...")
+SUMMARY_CLOSER_RE = re.compile(r"^\s*(?:\*\*)?(?:Thus|Overall|In summary|In short|In sum|In conclusion|"
+                               r"Together|Taken together|Collectively)\b", re.IGNORECASE)
 # An ORF status sentence in a gene-list bullet ("CAP1 (B9J08_005344) - a Verified ORF. Its protein ...")
 ORF_STATUS_RE = re.compile(r"\b(?:It is )?an? (?:Verified|Uncharacterized|Dubious) ORF\.\s*", re.IGNORECASE)
 # The model's own "Main GO processes" line, however it marks it up
@@ -377,6 +381,10 @@ def _tidy_list_answer(text: str, openings: set[str], intros: Optional[set[str]] 
     opened, chosen = _apply_opening(text, openings)
     if require_opening and chosen is None:  # not an answer about the list (e.g. what a gene does)
         return text
+    if chosen is None and len(openings) == 1:
+        # The answer gives no count (it may start with the examples): the one lookup's opening goes first
+        chosen = next(iter(openings))
+        opened = f"{_opening_with_note(chosen, text)}\n\n{text}"
     text = ORF_STATUS_RE.sub("", DESCRIPTION_CITES_RE.sub("", opened))
     # The examples (and their intro line) of the table the answer opens with, or of the only table that has some
     with_examples = [t for t in tables or [] if t.get("examples")]
@@ -418,16 +426,21 @@ def _apply_opening(text: str, openings: set[str]) -> tuple[str, Optional[str]]:
     if not found:
         return text, None
     _, opening, first = min(found, key=lambda f: f[0])
-    full = opening
-    if "annotated to the GO process" in opening and GO_PROCESS_NOTE not in text:
-        full = f"{opening} {GO_PROCESS_NOTE}"
-    elif "transcription factors that regulate" in opening and REGULATION_NOTE not in text:
-        full = f"{opening} {REGULATION_NOTE}"
+    full = _opening_with_note(opening, text)
     text = first.sub(lambda m: full, text, count=1)
     # The opening links the GO term, so a bare link to it at the end of a line (after the definition) repeats it
     for goid in re.findall(r"\(/go/(GO:\d+)\)", opening):
         text = re.sub(rf"(?<=\S)[ \t]*\[{goid}\]\(/go/{goid}\)[ \t]*$", "", text, flags=re.MULTILINE)
     return text, opening
+
+
+def _opening_with_note(opening: str, text: str) -> str:
+    """A GO process or regulation opening with its caveat, unless the answer already has it."""
+    if "annotated to the GO process" in opening and GO_PROCESS_NOTE not in text:
+        return f"{opening} {GO_PROCESS_NOTE}"
+    if "transcription factors that regulate" in opening and REGULATION_NOTE not in text:
+        return f"{opening} {REGULATION_NOTE}"
+    return opening
 
 
 def _replace_examples(text: str, examples: list[str], intro: Optional[str]) -> str:
@@ -482,16 +495,18 @@ def _replace_examples_intro(text: str, intro: str) -> str:
 
 def _drop_necessity_closer(text: str) -> str:
     """
-    Drop a summary paragraph after the example bullets that calls the genes needed or required for something:
-    the list is of genes annotated to a term or mentioning words, not genes shown to be needed (bullets keep CGD's
-    own wording).
+    Drop a summary paragraph after the example bullets that calls the genes needed or required for something
+    (the list is of genes annotated to a term or mentioning words, not genes shown to be needed; bullets keep CGD's
+    own wording), gestures at the rest of the list, or sums the list up in the model's own words ("Thus, most act
+    as activators"), which no lookup says.
     """
     lines = text.split("\n")
     bullets = [i for i, line in enumerate(lines) if LIST_ITEM_RE.match(line)]
     if not bullets:
         return text
     tail = [line for line in lines[bullets[-1] + 1:]
-            if LIST_ITEM_RE.match(line) or not (NECESSITY_RE.search(line) or VAGUE_REST_RE.search(line))]
+            if LIST_ITEM_RE.match(line)
+            or not (NECESSITY_RE.search(line) or VAGUE_REST_RE.search(line) or SUMMARY_CLOSER_RE.match(line))]
     return "\n".join(lines[:bullets[-1] + 1] + tail)
 
 
@@ -540,6 +555,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     messages += [{"role": m.role, "content": _shorten_reply(m.content) if m.role == "assistant" else m.content}
                  for m in recent]
     tools = chat_tools.tool_schemas()
+    asked = " ".join(m.content for m in recent if m.role == "user")
     used: list[ToolUse] = []
     links: set[str] = set()
     gene_links: dict[str, str] = {}
@@ -576,6 +592,9 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
         for i, call in enumerate(calls):
             name = call.get("function", {}).get("name", "")
             args = _parse_arguments(call.get("function", {}).get("arguments"))
+            if name == "find_genes" and isinstance(args.get("keywords"), str):
+                # The words the user asked about, not ones the model added ("transporter" for drug resistance)
+                args["keywords"] = chat_tools.asked_keywords(args["keywords"], asked)
             used.append(ToolUse(name=name, arguments=args))
             result, new_tables = chat_tools.run_tool_with_tables(db, name, args)
             links.update(TOOL_LINK_RE.findall(result))
