@@ -520,7 +520,8 @@ class TestAnswerTables:
         ])
         result = chat_service.chat(None, ask("Which TFs regulate EFG1?"))
         assert [t.title for t in result.tables] == ["Regulators of EFG1"]
-        assert result.reply == ("Regulators include [TF0](/locus/C1_00) and [TF1](/locus/C1_01); **EFG1** itself.\n"
+        # EFG1 is in no table, so it stays text (its mid-sentence bold goes with the emphasis tidy)
+        assert result.reply == ("Regulators include [TF0](/locus/C1_00) and [TF1](/locus/C1_01); EFG1 itself.\n"
                                 "Source: [/locus/EFG1?tab=regulation](/locus/EFG1?tab=regulation).")
 
     def test_unknown_paths_stay_plain_text(self):
@@ -1140,6 +1141,31 @@ def test_model_lines_after_the_server_bullets_go():
     out = chat_service._tidy_list_answer(reply, {opening}, examples=examples)
     assert out.endswith("\n".join(examples))
     assert "Cln3" not in out and "Reference" not in out
+
+
+def test_gene_answers_keep_only_useful_emphasis():
+    text = ("**ALS3** (CR_07070C_A, orf19.1816) is a **Verified** ORF in *Candida albicans*.\n\n"
+            "Its protein, **Als3**, mediates **epithelial adhesion** and *binds the SspB adhesin of *Streptococcus "
+            "gordonii** in mixed-species biofilms; it is** repressed in flow-model biofilms**.\n\n"
+            "**Main GO processes:** [cell-cell adhesion](/go/GO:0098609).\n\n"
+            "CGD's description cites: **[Nobile et al. 2012, PMID 22265407](/reference/CAL1)**.\n"
+            "- **EFG1** - a *C. albicans* regulator\n* a bullet")
+    assert chat_service._tidy_emphasis(text) == (
+        "**ALS3** (CR_07070C_A, orf19.1816) is a **Verified** ORF in *Candida albicans*.\n\n"
+        "Its protein, Als3, mediates epithelial adhesion and binds the SspB adhesin of *Streptococcus gordonii* in "
+        "mixed-species biofilms; it is repressed in flow-model biofilms.\n\n"
+        "**Main GO processes:** [cell-cell adhesion](/go/GO:0098609).\n\n"
+        "CGD's description cites: [Nobile et al. 2012, PMID 22265407](/reference/CAL1).\n"
+        "- **EFG1** - a *C. albicans* regulator\n* a bullet")
+
+
+def test_single_gene_replies_get_their_emphasis_tidied(enabled, monkeypatch):
+    monkeypatch.setattr(chat_tools, "run_tool_with_tables", lambda db, name, args: ("{}", []))
+    scripted_model(monkeypatch, [
+        {"content": "", "tool_calls": [tool_call("get_gene", {"gene": "ALS3"})]},
+        {"content": "ALS3 is **an adhesin** that binds *S. gordonii*.**"},
+    ])
+    assert chat_service.chat(None, ask("ALS3?")).reply == "ALS3 is an adhesin that binds *S. gordonii*."
 
 
 def test_an_unlinked_cites_line_goes_whole():

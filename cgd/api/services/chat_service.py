@@ -151,6 +151,12 @@ VAGUE_REST_RE = re.compile(r"\b(?:many|numerous|several) (?:more|others)\b|\bful
 # A references line of the model's own after a list ("**Reference:** regulation data for EFG1 - ..."): the table and
 # the Sources line give these
 REFERENCE_LINE_RE = re.compile(r"^\s*\**(?:References?|Sources?|See also)\**:", re.IGNORECASE)
+# Emphasis kept in a gene answer: bold at the start of a line ("**ALS3** (CR_07070C_A)"), on the Main GO label or an
+# ORF status, and italics on species names (*Candida albicans*, *C. auris*, *Streptococcus gordonii*)
+KEPT_BOLD_RE = re.compile(r"^[ \t]*(?:[-•][ \t]+)?\*\*[^*\n]+\*\*|\*\*(?:Main GO processes:?|Verified|Uncharacterized|"
+                          r"Dubious)\*\*", re.MULTILINE)
+SPECIES_ITALICS_RE = re.compile(r"(?<!\*)\*(?:[A-Z][a-z]+|[A-Z]\.) [a-z]+(?: [a-z]+)?\*")
+MD_LINK_PART_RE = re.compile(r"\[[^\]\n]*\]\([^)\s]+\)")
 # A heading line of the model's own: all bold, or a markdown heading
 HEADING_LINE_RE = re.compile(r"^\s*(?:\*\*[^*\n]+\*\*:?|#{1,6} [^\n]+)\s*$")
 # Where a GO list opening's composition sentence starts (after the count sentence)
@@ -490,6 +496,26 @@ def _replace_examples(text: str, examples: list[str], intro: Optional[str]) -> s
     return "\n".join(lines[:first] + examples + lines[last + 1:])
 
 
+def _tidy_emphasis(text: str) -> str:
+    """
+    Bold and italics in a gene answer only where they help (the gene name opening a line, the Main GO label, an
+    ORF status, species names): the model sometimes bolds phrases mid-sentence and leaves markers unclosed, which
+    the page then shows as stray asterisks. Every other asterisk goes; list bullets ("* item") stay.
+    """
+    kept: list[str] = []
+
+    def keep(m):
+        kept.append(m.group(0))
+        return f"\x00{len(kept) - 1}\x00"
+
+    for pattern in (MD_LINK_PART_RE, KEPT_BOLD_RE, SPECIES_ITALICS_RE):
+        text = pattern.sub(keep, text)
+    text = re.sub(r"(?m)^([ \t]*)\*(?=[ \t])", "\\1\x01", text)  # bullets
+    text = text.replace("*", "").replace("\x01", "*")
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    return re.sub(r"\x00(\d+)\x00", lambda m: kept[int(m.group(1))], text)
+
+
 def _replace_examples_intro(text: str, intro: str) -> str:
     """
     The lookup's own line before the example bullets ("Examples with the most CGD papers for this term:") in
@@ -539,7 +565,10 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
         reply = _tidy_list_answer(reply, openings or set(), intros, tables=tables)
     elif tables and openings:
         # A regulation lookup: tidied as a gene list only when the answer gives its count (a list answer)
-        reply = _tidy_list_answer(reply, openings, intros, tables=tables, require_opening=True)
+        tidied = _tidy_list_answer(reply, openings, intros, tables=tables, require_opening=True)
+        reply = tidied if tidied != reply else _tidy_emphasis(reply)
+    else:
+        reply = _tidy_emphasis(reply)
     return ChatResponse(reply=reply or fallback,
                         tools_used=used,
                         sources=[Source(**s) for s in sources],
