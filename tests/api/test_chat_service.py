@@ -677,6 +677,26 @@ def test_the_main_go_line_replaces_the_model_prose_version():
         f"ERG11 is a Verified ORF.\n\n{line}\n\nCGD's description cites: Kelly et al. 1995.")
 
 
+def test_a_one_paragraph_gene_answer_keeps_its_text_around_the_main_go_line():
+    line = "**Main GO processes:** [cell growth mode switching](/go/GO:0036187)."
+    reply = ("ERG11 (C5_00660C_A) is a Verified ORF. Its protein, Erg11, is a lanosterol 14-alpha-demethylase. It is "
+             "annotated to the biological processes cellular response to xenobiotic stimulus and endosome "
+             "organization. Its molecular functions include heme binding. CGD's description cites: Kelly et al. "
+             "1995, PMID 7864896.")
+    assert chat_service._clean_reply(reply, {"/go/GO:0036187"}, main_go={line}) == (
+        "ERG11 (C5_00660C_A) is a Verified ORF. Its protein, Erg11, is a lanosterol 14-alpha-demethylase. Its "
+        f"molecular functions include heme binding.\n\n{line}\n\nCGD's description cites: Kelly et al. 1995, "
+        "PMID 7864896.")
+
+
+def test_a_row_of_bare_links_goes():
+    links = {"/locus/C5_00660C_A", "/go/GO:0071466", "/go/GO:0008398", "/download"}
+    reply = ("ERG11 is a lanosterol demethylase.\n\n[Download Data](/download)\n\n"
+             "[ERG11](/locus/C5_00660C_A) | [GO:0071466](/go/GO:0071466) | [GO:0008398](/go/GO:0008398)")
+    assert chat_service._clean_reply(reply, links) == (
+        "ERG11 is a lanosterol demethylase.\n\n[Download Data](/download)")
+
+
 def test_real_cgd_pages_are_linked_with_their_titles(monkeypatch):
     monkeypatch.setattr(chat_tools, "site_pages", lambda: {"/ortholog-converter": "Ortholog Converter",
                                                            "/help/repeat-te": "Repeat and TE Annotations"})

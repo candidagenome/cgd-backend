@@ -184,11 +184,14 @@ BOLD_NAME_RE = re.compile(r"(?<!\[)\*\*([A-Za-z][\w.-]{1,30})\*\*(?!\])")
 BARE_PATH_RE = re.compile(r"(?<![\w(\[/])(/(?:locus|go|reference|pangenome|strain-variation|help)/[^\s)\]]*)")
 # A path in parentheses outside a Markdown link ("downloaded as CSV/TSV(/ortholog-converter)")
 PAREN_PATH_RE = re.compile(r"[ \t]*(?<!\])\((/[^\s()]+?)\)")
-# The model's own prose version of the Main GO line ("It is annotated to the biological processes ...")
-GO_PROSE_LINE_RE = re.compile(r"^[^\n]*\bannotated to (?:the )?(?:GO )?biological[- ]process(?:es)?\b[^\n]*\n?",
-                              re.IGNORECASE | re.MULTILINE)
-CITES_LINE_START_RE = re.compile(r"^[ \t]*\**CGD['\u2019]s description(?: of [\w.-]+)? cites",
-                                 re.IGNORECASE | re.MULTILINE)
+# The model's own prose version of the Main GO line, as a sentence ("It is annotated to the biological processes
+# ...."): only that sentence goes, as the model may write the whole answer as one paragraph
+GO_PROSE_SENTENCE_RE = re.compile(r"[ \t]*(?<![^\s])[^.\n]*\bannotated to (?:the )?(?:GO )?biological[- ]"
+                                  r"process(?:es)?\b[^\n]*?\.(?=\s|$)", re.IGNORECASE)
+# A row of bare links of the model's own ("[ERG11](/locus/...) | [GO:0071466](/go/...) | [GO:0008398](/go/...)")
+LINK_ROW_RE = re.compile(r"^[ \t]*\[[^\]\n]+\]\([^)\s]+\)(?:[ \t]*[|\u00b7\u2022][ \t]*\[[^\]\n]+\]\([^)\s]+\))+"
+                         r"[ \t]*\.?[ \t]*(?:\n|$)", re.MULTILINE)
+CITES_START_RE = re.compile(r"[ \t]*\**CGD['\u2019]s description(?: of [\w.-]+)? cites", re.IGNORECASE)
 
 
 class ChatUnavailable(Exception):
@@ -359,9 +362,9 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
             text = MAIN_GO_LINE_RE.sub(lambda m: line, text)
         else:
             # The model wrote the terms as prose, or left them out: the server's line goes before the cites line
-            text = GO_PROSE_LINE_RE.sub("", text).rstrip()
-            cites = CITES_LINE_START_RE.search(text)
-            text = (f"{text[:cites.start()].rstrip()}\n\n{line}\n\n{text[cites.start():]}" if cites
+            text = re.sub(r"\n{3,}", "\n\n", GO_PROSE_SENTENCE_RE.sub("", text)).strip()
+            cites = CITES_START_RE.search(text)
+            text = (f"{text[:cites.start()].rstrip()}\n\n{line}\n\n{text[cites.start():].lstrip()}" if cites
                     else f"{text}\n\n{line}")
     text = SPACED_LINK_RE.sub(lambda m: f"]({m.group(1) or m.group(2)})", text)
     text = TOOL_NAME_RE.sub(lambda m: TOOL_WORDS[m.group(1).lower()], text)
@@ -389,6 +392,7 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
         return f"[{page_label(path, path)}]({path}){tail}" if known(path) else m.group(0)
 
     text = BARE_PATH_RE.sub(bare_path, text)
+    text = LINK_ROW_RE.sub("", text).strip()
     if gene_links:
         text = BOLD_NAME_RE.sub(lambda m: f"[{m.group(1)}]({gene_links[m.group(1).upper()]})"
                                 if m.group(1).upper() in gene_links else m.group(0), text)
