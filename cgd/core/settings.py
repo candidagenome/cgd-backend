@@ -153,6 +153,8 @@ class Settings(BaseSettings):
     chat_requests_per_day: int = Field(default=100, validation_alias="CHAT_REQUESTS_PER_DAY")
     chat_cache_seconds: int = Field(default=21600, validation_alias="CHAT_CACHE_SECONDS",
                                     description="How long answers to opening questions are reused (0 = off)")
+    chat_feedback_path: str = Field(default="logs/chat_feedback.jsonl", validation_alias="CHAT_FEEDBACK_PATH",
+                                    description="Thumbs up/down ratings of chat answers, one JSON object per line")
     # Text of the help and information pages, written by the frontend build (scripts/build-help-index.mjs)
     help_index_path: str = Field(
         default="/opt/cgd_frontend/dist/help-index.json",

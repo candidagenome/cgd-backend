@@ -1385,3 +1385,47 @@ def test_descriptions_lose_their_html():
     assert chat_tools._plain(text) == "Required for azole resistance; upregulates ERG11 and MDR1 & MRR1"
     table = chat_tools._gene_table(None, "Genes", None, [{"feature_name": None, "gene": "UPC2", "description": text}])
     assert table["rows"][0]["description"] == "Required for azole resistance; upregulates ERG11 and MDR1 & MRR1"
+
+
+class TestFeedback:
+    def feedback(self, **overrides):
+        from cgd.schemas.chat_schema import ChatFeedback
+        data = {"rating": "down", "comment": "Wrong count",
+                "messages": [{"role": "user", "content": "Hyphal genes?"},
+                             {"role": "assistant", "content": "112 genes."}],
+                "model": "openai.gpt-oss-120b", "tools_used": [{"name": "genes_with_go_term", "arguments": {}}]}
+        return ChatFeedback(**{**data, **overrides})
+
+    def request(self, ip):
+        return type("Req", (), {"headers": {"x-real-ip": ip}, "client": None})()
+
+    def test_ratings_are_appended_one_json_line_each(self, tmp_path, monkeypatch):
+        from cgd.api.routers import chat_router
+        path = tmp_path / "logs" / "chat_feedback.jsonl"
+        monkeypatch.setattr(chat_service.settings, "chat_feedback_path", str(path))
+        assert chat_router.chat_feedback(self.feedback(), self.request("1.1.1.1")) == {"saved": True}
+        chat_router.chat_feedback(self.feedback(rating="up", comment=None), self.request("1.1.1.1"))
+        lines = [json.loads(line) for line in path.read_text().splitlines()]
+        assert [(e["rating"], e["comment"]) for e in lines] == [("down", "Wrong count"), ("up", None)]
+        assert lines[0]["messages"][-1] == {"role": "assistant", "content": "112 genes."}
+        assert lines[0]["model"] == "openai.gpt-oss-120b" and lines[0]["time"]
+
+    def test_the_rated_message_must_be_an_answer(self, tmp_path, monkeypatch):
+        from fastapi import HTTPException
+        from cgd.api.routers import chat_router
+        monkeypatch.setattr(chat_service.settings, "chat_feedback_path", str(tmp_path / "f.jsonl"))
+        messages = [{"role": "assistant", "content": "Hi."}, {"role": "user", "content": "Hyphal genes?"}]
+        with pytest.raises(HTTPException) as err:
+            chat_router.chat_feedback(self.feedback(messages=messages), self.request("2.2.2.2"))
+        assert err.value.status_code == 422
+
+    def test_ratings_are_rate_limited_per_reader(self, tmp_path, monkeypatch):
+        from fastapi import HTTPException
+        from cgd.api.routers import chat_router
+        monkeypatch.setattr(chat_service.settings, "chat_feedback_path", str(tmp_path / "f.jsonl"))
+        monkeypatch.setattr(chat_service, "feedback_limiter", chat_service._RateLimiter())
+        for _ in range(chat_router.FEEDBACK_PER_MINUTE):
+            chat_router.chat_feedback(self.feedback(), self.request("3.3.3.3"))
+        with pytest.raises(HTTPException) as err:
+            chat_router.chat_feedback(self.feedback(), self.request("3.3.3.3"))
+        assert err.value.status_code == 429

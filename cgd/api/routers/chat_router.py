@@ -8,11 +8,14 @@ from sqlalchemy.orm import Session
 from cgd.api.services import chat_service
 from cgd.core.settings import settings
 from cgd.db.deps import get_db
-from cgd.schemas.chat_schema import ChatRequest, ChatResponse, ChatStatus
+from cgd.schemas.chat_schema import ChatFeedback, ChatRequest, ChatResponse, ChatStatus
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
+# Ratings per reader: enough to rate every answer of a long session, not enough to flood the log
+FEEDBACK_PER_MINUTE = 20
+FEEDBACK_PER_DAY = 300
 
 
 @router.get("/status", response_model=ChatStatus)
@@ -46,3 +49,19 @@ def chat(body: ChatRequest, request: Request, db: Session = Depends(get_db)):
         raise HTTPException(status_code=429, detail=str(exc))
     except chat_service.ChatUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc))
+
+
+@router.post("/feedback")
+def chat_feedback(body: ChatFeedback, request: Request):
+    """Rate an answer (thumbs up or down, with an optional comment); kept so CGD can improve the assistant."""
+    if body.messages[-1].role != "assistant":
+        raise HTTPException(status_code=422, detail="The last message must be the rated answer")
+    client = request.headers.get("x-real-ip") or (request.client.host if request.client else "unknown")
+    try:
+        chat_service.feedback_limiter.check(client, FEEDBACK_PER_MINUTE, FEEDBACK_PER_DAY)
+        chat_service.record_feedback(body)
+    except chat_service.RateLimited as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
+    except chat_service.ChatUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    return {"saved": True}

@@ -52,3 +52,18 @@ class ChatStatus(BaseModel):
     enabled: bool
     model: Optional[str] = None
     provider: Optional[str] = None  # host of the model server, e.g. api.groq.com; "local" for this machine
+
+
+class FeedbackMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(..., max_length=20000)
+
+
+class ChatFeedback(BaseModel):
+    """A reader's rating of one answer, with the conversation that led to it."""
+    rating: Literal["up", "down"]
+    comment: Optional[str] = Field(None, max_length=2000)
+    messages: list[FeedbackMessage] = Field(..., min_length=2, max_length=21,
+                                            description="Conversation up to and including the rated answer")
+    model: Optional[str] = Field(None, max_length=200)
+    tools_used: list[ToolUse] = Field([], max_length=30)

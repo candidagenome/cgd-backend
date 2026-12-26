@@ -10,12 +10,15 @@ no data rather than answer from memory.
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import math
+import os
 import re
 import time
 from collections import defaultdict, deque
+from datetime import datetime, timezone
 from typing import Optional
 
 import httpx
@@ -23,7 +26,7 @@ from sqlalchemy.orm import Session
 
 from cgd.api.services import chat_tools
 from cgd.core.settings import settings
-from cgd.schemas.chat_schema import ChatMessage, ChatResponse, GeneTable, Source, ToolUse
+from cgd.schemas.chat_schema import ChatFeedback, ChatMessage, ChatResponse, GeneTable, Source, ToolUse
 
 logger = logging.getLogger(__name__)
 # The API does not configure logging, so give this logger its own handler: its INFO lines (model token
@@ -237,6 +240,29 @@ class _RateLimiter:
 
 
 rate_limiter = _RateLimiter()
+feedback_limiter = _RateLimiter()
+
+
+def record_feedback(feedback: ChatFeedback) -> None:
+    """
+    Append a reader's rating, with the conversation, model and lookups behind the answer, to the feedback log
+    (one JSON object per line). Both API services write to it, so each line is written under a file lock.
+    """
+    entry = {"time": datetime.now(timezone.utc).isoformat(timespec="seconds"), **feedback.model_dump()}
+    path = settings.chat_feedback_path
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+    except OSError as exc:
+        logger.warning("chat feedback not saved: %s", exc)
+        raise ChatUnavailable("Your feedback could not be saved; please try again later.") from exc
+
+
 # Answers to opening questions (e.g. the example questions on the page), so repeats skip the model
 answer_cache = chat_tools.TTLCache(max_items=300)
 
