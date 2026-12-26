@@ -197,6 +197,8 @@ EMPTY_PAREN_RE = re.compile(r"[ \t]*\((?:\s*(?:e\.g\.|i\.e\.)?[\s,;]*)\)")
 # A row of bare links of the model's own ("[ERG11](/locus/...) | [GO:0071466](/go/...) | [GO:0008398](/go/...)")
 LINK_ROW_RE = re.compile(r"^[ \t]*\[[^\]\n]+\]\([^)\s]+\)(?:[ \t]*[|\u00b7\u2022][ \t]*\[[^\]\n]+\]\([^)\s]+\))+"
                          r"[ \t]*\.?[ \t]*(?:\n|$)", re.MULTILINE)
+# The model's own Main GO list inside a paragraph ("... by hypoxia. **Main GO processes:** cellular response to ... .")
+INLINE_MAIN_GO_RE = re.compile(r"[ \t]*\**Main GO (?:biological )?processes\**:?\**[^\n]*?\.(?=\s|$)", re.IGNORECASE)
 CITES_START_RE = re.compile(r"[ \t]*\**CGD['\u2019]s description(?: of [\w.-]+)? cites", re.IGNORECASE)
 
 
@@ -369,7 +371,8 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
             text = MAIN_GO_LINE_RE.sub(lambda m: line, text)
         else:
             # The model wrote the terms as prose, or left them out: the server's line goes before the cites line
-            text = re.sub(r"\n{3,}", "\n\n", GO_PROSE_SENTENCE_RE.sub("", text)).strip()
+            text = INLINE_MAIN_GO_RE.sub("", GO_PROSE_SENTENCE_RE.sub("", text))
+            text = re.sub(r"\n{3,}", "\n\n", text).strip()
             cites = CITES_START_RE.search(text)
             text = (f"{text[:cites.start()].rstrip()}\n\n{line}\n\n{text[cites.start():].lstrip()}" if cites
                     else f"{text}\n\n{line}")

@@ -744,6 +744,15 @@ def test_a_row_of_bare_links_goes():
         "ERG11 is a lanosterol demethylase.\n\n[Download Data](/download)")
 
 
+def test_a_main_go_sentence_inside_a_paragraph_gives_way_to_the_server_line():
+    line = "**Main GO processes:** [endosome organization](/go/GO:0007032)."
+    reply = ("ERG11 is regulated by hypoxia. **Main GO processes:** cellular response to xenobiotic stimulus, cell "
+             "growth mode switching, budding to filamentous, and endosome organization.\n\n"
+             "CGD's description cites: Kelly et al. 1995.")
+    assert chat_service._clean_reply(reply, {"/go/GO:0007032"}, main_go={line}) == (
+        f"ERG11 is regulated by hypoxia.\n\n{line}\n\nCGD's description cites: Kelly et al. 1995.")
+
+
 def test_real_cgd_pages_are_linked_with_their_titles(monkeypatch):
     monkeypatch.setattr(chat_tools, "site_pages", lambda: {"/ortholog-converter": "Ortholog Converter",
                                                            "/help/repeat-te": "Repeat and TE Annotations"})
