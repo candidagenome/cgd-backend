@@ -482,6 +482,11 @@ def _replace_examples(text: str, examples: list[str], intro: Optional[str]) -> s
         if colon is not None:
             return "\n".join(lines[:colon + 1] + examples + lines[colon + 1:])
         paragraphs = "\n".join(lines).split("\n\n", 1)
+        if intro and paragraphs[0].rstrip().endswith(":"):
+            # The model's own intro ends the opening ("... mention drug. Notable examples include:"): the lookup's
+            # intro line replaces it rather than following it
+            sentences = re.split(r"(?<![A-Z]\.)(?<=[.!?])\s+", paragraphs[0].rstrip())
+            paragraphs[0] = " ".join(sentences[:-1]) if len(sentences) > 1 else paragraphs[0]
         block = "\n".join(([intro] if intro else []) + examples)
         return "\n\n".join([paragraphs[0], block] + paragraphs[1:])
     last = first

@@ -1198,6 +1198,15 @@ def test_nothing_follows_the_server_bullets():
         assert chat_service._tidy_list_answer(reply, {opening}, examples=examples).endswith(examples[0])
 
 
+def test_the_model_intro_ending_the_opening_gives_way_to_the_lookup_intro():
+    opening = "*Candida auris* has 43 genes whose CGD descriptions mention drug or resistance."
+    intro = "Examples, those matching the most words and with the most CGD papers first:"
+    examples = ["- [TAC1b](/locus/B9J08_004820) (B9J08_004820) - Transcriptional activator"]
+    reply = "*C. auris* has 43 genes whose descriptions mention drug resistance. Notable examples include:"
+    assert chat_service._tidy_list_answer(reply, {opening}, {intro}, examples=examples) == (
+        f"{opening}\n\n{intro}\n{examples[0]}")
+
+
 def test_an_unlinked_cites_line_goes_whole():
     opening = "In *Candida albicans*, CGD documents 62 transcription factors that regulate EFG1."
     reply = ("EFG1 binds E-box motifs. **CGD's description cites:** **Lin et al. 2013** (PMID 23637598) and "
