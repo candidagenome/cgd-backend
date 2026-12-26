@@ -658,6 +658,48 @@ class TestSources:
         assert [t["goid"] for t in out["biological_process"]] == ["GO:2", "GO:3", "GO:1"]
 
 
+def test_a_gene_in_several_species_gets_one_main_go_line(monkeypatch):
+    def ann(goid):
+        return {"term": {"goid": goid, "display_name": goid, "aspect": "P"}, "evidence": {"code": "IMP"},
+                "references": [{}]}
+    details = {"annotations": [ann("GO:1")]}
+    monkeypatch.setattr(chat_tools.locus_service, "get_locus_go_details", lambda db, gene: {"results": {
+        "Candida glabrata CBS138": details, "Candida albicans SC5314": details, "Candida auris B8441": details}})
+    out = chat_tools.get_go_annotations(None, "ERG11")
+    assert [org for org, v in out.items() if "main_go_processes" in v] == ["Candida albicans SC5314"]
+
+
+def test_the_main_go_line_replaces_the_model_prose_version():
+    line = "**Main GO processes:** [cell growth mode switching](/go/GO:0036187)."
+    reply = ("ERG11 is a Verified ORF.\n\nIt is annotated to the biological processes cellular response to "
+             "xenobiotic stimulus and endosome organization.\n\nCGD's description cites: Kelly et al. 1995.")
+    assert chat_service._clean_reply(reply, {"/go/GO:0036187"}, main_go={line}) == (
+        f"ERG11 is a Verified ORF.\n\n{line}\n\nCGD's description cites: Kelly et al. 1995.")
+
+
+def test_real_cgd_pages_are_linked_with_their_titles(monkeypatch):
+    monkeypatch.setattr(chat_tools, "site_pages", lambda: {"/ortholog-converter": "Ortholog Converter",
+                                                           "/help/repeat-te": "Repeat and TE Annotations"})
+    reply = ("Use the converter, downloadable as CSV/TSV(/ortholog-converter). C. dubliniensis is closest "
+             "([repeat-te](/help/repeat-te)), see also [/help/repeat-te#species](/help/repeat-te#species) "
+             "and (/made/up).")
+    assert chat_service._clean_reply(reply, set()) == (
+        "Use the converter, downloadable as CSV/TSV ([Ortholog Converter](/ortholog-converter)). C. dubliniensis "
+        "is closest ([Repeat and TE Annotations](/help/repeat-te)), see also [Repeat and TE Annotations]"
+        "(/help/repeat-te#species) and.")
+
+
+def test_example_bullets_show_the_clauses_with_the_search_words():
+    mdr1 = ("Plasma membrane MDR/MFS multidrug efflux pump; methotrexate is preferred substrate; overexpression in "
+            "drug-resistant clinical isolates confers fluconazole resistance; repressed in young biofilms")
+    assert chat_tools._matching_clauses(mdr1, ["fluconazole", "resist"], 160) == (
+        "Plasma membrane MDR/MFS multidrug efflux pump; overexpression in drug-resistant clinical isolates confers "
+        "fluconazole resistance")
+    # No later clause with a search word: the usual clause-boundary cut
+    assert chat_tools._matching_clauses("Catalase; role in virulence", ["fluconazole"], 160) == (
+        "Catalase; role in virulence")
+
+
 def test_links_with_spaces_around_the_path_are_repaired():
     reply = chat_service._clean_reply("GO: [cell adhesion]( /go/GO:0007155 ), [x]( /go/GO:1)", {"/go/GO:0007155"})
     assert reply == "GO: [cell adhesion](/go/GO:0007155), x"
@@ -728,7 +770,8 @@ class TestListAnswers:
         monkeypatch.setattr(chat_tools, "_gene_table", lambda *a, **k: None)
         monkeypatch.setattr(chat_tools, "_paper_counts", lambda db, nos: {1: 3, 2: 40, 3: 25})
         out = chat_tools.find_genes(DB(), "drug resistance", "auris")
-        assert out["opening"] == "*Candida auris* has 3 genes whose CGD descriptions mention drug or resistance."
+        assert out["opening"] == ("*Candida auris* has 3 genes whose CGD descriptions mention drug or resistance; "
+                                  "1 mentions both.")
         # Both words before one word, then the most-studied
         assert [g["gene"] for g in out["genes"]] == ["TAC1B", "MDR1", "CAP1"]
         assert [g["papers"] for g in out["genes"]] == [25, 40, 3]
@@ -768,7 +811,8 @@ class TestListAnswers:
         _, tables = chat_tools.run_tool_with_tables(DB(), "find_genes", {"keywords": "drug resistance",
                                                                          "organism": "auris"})
         table = tables[0]
-        assert table["opening"] == "*Candida auris* has 4 genes whose CGD descriptions mention drug or resistance."
+        assert table["opening"] == ("*Candida auris* has 4 genes whose CGD descriptions mention drug or resistance; "
+                                    "2 mention both.")
         assert table["examples_intro"].startswith("Examples, those matching the most words")
         assert table["examples"] == [
             "- [B9J08_002](/locus/B9J08_002) - Efflux pump; drug resistance",

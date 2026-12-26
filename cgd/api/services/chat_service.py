@@ -182,6 +182,13 @@ CITATION_CODE_RE = re.compile(r"\s*【[^】]*】")
 BOLD_NAME_RE = re.compile(r"(?<!\[)\*\*([A-Za-z][\w.-]{1,30})\*\*(?!\])")
 # A CGD page path written as plain text (/locus/EFG1?tab=regulation), not already a link
 BARE_PATH_RE = re.compile(r"(?<![\w(\[/])(/(?:locus|go|reference|pangenome|strain-variation|help)/[^\s)\]]*)")
+# A path in parentheses outside a Markdown link ("downloaded as CSV/TSV(/ortholog-converter)")
+PAREN_PATH_RE = re.compile(r"[ \t]*(?<!\])\((/[^\s()]+?)\)")
+# The model's own prose version of the Main GO line ("It is annotated to the biological processes ...")
+GO_PROSE_LINE_RE = re.compile(r"^[^\n]*\bannotated to (?:the )?(?:GO )?biological[- ]process(?:es)?\b[^\n]*\n?",
+                              re.IGNORECASE | re.MULTILINE)
+CITES_LINE_START_RE = re.compile(r"^[ \t]*\**CGD['\u2019]s description(?: of [\w.-]+)? cites",
+                                 re.IGNORECASE | re.MULTILINE)
 
 
 class ChatUnavailable(Exception):
@@ -325,24 +332,48 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
     """
     text = THINK_RE.sub("", content or "").strip().translate(PLAIN_CHARACTERS)
 
+    pages = chat_tools.site_pages()
+
+    def known(path: str) -> bool:
+        """A link a lookup returned, or a real CGD page (help and tool pages in the help index)."""
+        return path in allowed_links or path.split("#")[0] in pages
+
+    def page_label(label: str, path: str) -> str:
+        """A CGD page's title in place of a label that is only its path or slug ("repeat-te")."""
+        title = pages.get(path.split("#")[0])
+        slug = path.rstrip("/").split("/")[-1].split("?")[0].split("#")[0]
+        return title if title and label.strip() in (path, path.split("#")[0], slug) else label
+
     def cite(m):
         path = m.group(1) or m.group(2)
         label = path.rstrip("/").split("/")[-1].split("?")[0] or path
-        return f" ([{label}]({path}))" if path in allowed_links else ""
+        return f" ([{page_label(label, path)}]({path}))" if known(path) else ""
 
     text = BARE_CITATION_RE.sub(cite, text)
     text = CITATION_CODE_RE.sub("", text)
+    text = PAREN_PATH_RE.sub(lambda m: f" ([{page_label(m.group(1), m.group(1))}]({m.group(1)}))"
+                             if known(m.group(1)) else "", text)
     if main_go and len(main_go) == 1:
         line = next(iter(main_go))
-        text = MAIN_GO_LINE_RE.sub(lambda m: line, text)
+        if MAIN_GO_LINE_RE.search(text):
+            text = MAIN_GO_LINE_RE.sub(lambda m: line, text)
+        else:
+            # The model wrote the terms as prose, or left them out: the server's line goes before the cites line
+            text = GO_PROSE_LINE_RE.sub("", text).rstrip()
+            cites = CITES_LINE_START_RE.search(text)
+            text = (f"{text[:cites.start()].rstrip()}\n\n{line}\n\n{text[cites.start():]}" if cites
+                    else f"{text}\n\n{line}")
     text = SPACED_LINK_RE.sub(lambda m: f"]({m.group(1) or m.group(2)})", text)
     text = TOOL_NAME_RE.sub(lambda m: TOOL_WORDS[m.group(1).lower()], text)
     references = references or {}
 
     def link(m):
-        if m.group(2) not in allowed_links:
+        if not known(m.group(2)):
             return m.group(1)
-        return f"[{_reference_label(m.group(1), references.get(m.group(2)))}]({m.group(2)})"
+        if m.group(2) not in allowed_links:  # a CGD page no lookup returned
+            return f"[{page_label(m.group(1), m.group(2))}]({m.group(2)})"
+        label = page_label(m.group(1), m.group(2))
+        return f"[{_reference_label(label, references.get(m.group(2)))}]({m.group(2)})"
 
     text = MD_LINK_RE.sub(link, text)
     # A paper written as CGD's label without its link ("**Hoyer et al. 1998, PMID 9644209**") gets the link
@@ -355,7 +386,7 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
     def bare_path(m):
         path = m.group(1).rstrip(".,;:")
         tail = m.group(1)[len(path):]
-        return f"[{path}]({path}){tail}" if path in allowed_links else m.group(0)
+        return f"[{page_label(path, path)}]({path}){tail}" if known(path) else m.group(0)
 
     text = BARE_PATH_RE.sub(bare_path, text)
     if gene_links:

@@ -19,7 +19,7 @@ from collections import Counter, OrderedDict, defaultdict
 from typing import Any, Callable, Optional
 from urllib.parse import quote
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from cgd.api.services import (
@@ -280,6 +280,20 @@ def asked_keywords(keywords: str, question: str) -> str:
     return " ".join(kept) if kept else keywords
 
 
+def _matching_clauses(text: Optional[str], stems: list[str], limit: int) -> str:
+    """
+    A description cut for an example bullet: its first clause, then the clauses holding a search word, so the bullet
+    shows why the gene matched (MDR1: "... efflux pump; ... confers fluconazole resistance", not its substrate).
+    """
+    clauses = _plain(text).split("; ")
+    picked = clauses[:1] + [c for c in clauses[1:] if any(w in c.lower() for w in stems)]
+    if len(picked) == 1:  # no later clause has a search word
+        return _brief(text, limit)
+    while len(picked) > 1 and len("; ".join(picked)) > limit:
+        picked.pop()
+    return _brief("; ".join(picked), limit)
+
+
 def _paper_counts(db: Session, feature_nos: list[int]) -> dict[int, int]:
     """Feature number -> how many papers CGD's literature guide links to the gene."""
     counts = {}
@@ -402,14 +416,23 @@ def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit
     table = _gene_table(db, title, organism_name,
                         [{"feature_name": r.feature_name, "gene": r.gene_name, "description": r.headline or ""}
                          for r in ranked])
-    opening = f"*{species}* has {total:,} genes whose CGD descriptions mention {' or '.join(words)}."
+    opening = f"*{species}* has {total:,} genes whose CGD descriptions mention {' or '.join(words)}"
+    if len(stems) > 1:
+        # Any one word matches broadly ("resistance" alone: oxidative stress resistance): say how many have them all
+        every = (sum(all(w in (r.headline or "").lower() for w in stems) for r in rows) if total == len(rows)
+                 else matching.filter(and_(*[func.lower(Feature.headline).like(f"%{w}%") for w in stems])).count())
+        them = "both" if len(stems) == 2 else "all of them"
+        opening += (f"; {every:,} {'mentions' if every == 1 else 'mention'} {them}." if every
+                    else f"; none mentions {them}.")
+    else:
+        opening += "."
     intro = "Examples, those matching the most words and with the most CGD papers first:"
     if table:
         # The answer's example bullets, written here so they match the top of the table and CGD's wording
         table.update({"opening": opening, "examples_intro": intro, "examples": [
             f"- [{r.gene_name or r.feature_name}](/locus/{r.feature_name})"
             + (f" ({r.feature_name})" if r.gene_name else "")
-            + (f" - {_brief(r.headline, EXAMPLE_DESCRIPTION_CHARS)}" if r.headline else "")
+            + (f" - {_matching_clauses(r.headline, stems, EXAMPLE_DESCRIPTION_CHARS)}" if r.headline else "")
             for r in ranked[:EXAMPLE_GENES]]})
     return _with_tables(_fit_genes({
         "organism": organism_name,
@@ -610,6 +633,13 @@ def get_go_annotations(db: Session, gene: str, organism: Optional[str] = None,
         main = _main_go_processes(db, grouped.get("biological_process") or [])
         out[org] = {"gene_link": f"/locus/{gene}", "go_page": f"/locus/{gene}?tab=go",
                     **({"main_go_processes": main} if main else {}), **dict(grouped)}
+    # A gene in several species gets one Main GO line, for C. albicans (or the first species with one), so the
+    # answer's line is always the server's: with one per species the model wrote its own
+    with_main = [org for org, v in out.items() if v.get("main_go_processes")]
+    keep = next((org for org in with_main if org.startswith("Candida albicans")), with_main[0] if with_main else None)
+    for org in with_main:
+        if org != keep:
+            del out[org]["main_go_processes"]
     return out
 
 
@@ -966,6 +996,16 @@ def _help_sections() -> tuple[list[dict], dict]:
         _help_cache.update(key=key, sections=sections,
                            idf={w: math.log(1 + n / df) for w, df in doc_freq.items()})
     return _help_cache["sections"], _help_cache["idf"]
+
+
+def site_pages() -> dict[str, str]:
+    """Path -> title of every CGD page in the help index (help pages and tool pages such as /ortholog-converter)."""
+    sections, _ = _help_sections()
+    pages: dict[str, str] = {}
+    for sec in sections:
+        if sec.get("path") and sec.get("title"):
+            pages.setdefault(sec["path"], re.sub(r"^CGD Help:\s*", "", sec["title"]))
+    return pages
 
 
 def search_help(db: Session, query: str, limit: int = 4) -> dict:
