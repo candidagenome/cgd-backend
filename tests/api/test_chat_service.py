@@ -810,7 +810,8 @@ class TestListAnswers:
         monkeypatch.setattr(chat_tools, "_organism_no", lambda org: 3)
         out = chat_tools.genes_with_go_term(DB(), "GO:0030448")
         assert out["opening"] == ("*Candida albicans* has 3 genes annotated to the GO process "
-                                  "[hyphal growth (GO:0030448)](/go/GO:0030448), 2 of them manually curated.")
+                                  "[hyphal growth (GO:0030448)](/go/GO:0030448), 2 of them manually curated. "
+                                  "Of these, 2 have mutant evidence (IMP or IGI).")
         assert [g["gene"] for g in out["genes"]] == ["EFG1", "ABG1", "ALS3"]
         assert [g["papers_for_term"] for g in out["genes"]] == [2, 2, 1]
         assert out["genes"][0]["description"] == "Description of C1_07230C_A"
@@ -870,8 +871,9 @@ class TestListAnswers:
                                             {"label": "PMID 12", "link": "/reference/CAL2"}]
         assert out["examples_intro"] == ("Examples, ranked by relevance (description mentions hyphal, then mutant "
                                          "evidence and CGD papers for this term):")
-        assert out["composition"] == ("Of the 3 genes, 1 has CGD descriptions that mention hyphal and 2 have mutant "
-                                      "evidence (IMP or IGI).")
+        assert "composition" not in out  # the opening gives it, so the model cannot reword it
+        assert out["opening"].endswith('. In 1 of them, the CGD description mentions "hyphal"; 2 have mutant '
+                                       'evidence (IMP or IGI).')
         assert chat_tools._term_words("single-species biofilm formation") == ["biofilm"]
 
     def test_server_example_bullets_replace_the_model_list(self):
@@ -1105,6 +1107,39 @@ class TestListAnswers:
                  "Thus, most of these genes act as activators.\n\nOverall, a large network.")
         assert chat_service._tidy_list_answer(reply, {opening}) == (
             f"{opening} Examples:\n- **CAP1** - a transcription factor.\n- **MDR1** - an efflux pump.")
+
+
+def test_go_caveat_goes_between_the_count_and_the_composition():
+    opening = ("*Candida albicans* has 112 genes annotated to the GO process [hyphal growth (GO:0030448)]"
+               '(/go/GO:0030448). In 53 of them, the CGD description mentions "hyphal"; 111 have mutant evidence '
+               "(IMP or IGI).")
+    reply = ("*C. albicans* has 112 genes annotated to hyphal growth. Among them, 53 explicitly mention hyphal "
+             "growth.\n\n**Examples**\n- **CDC42** - GTPase.")
+    out = chat_service._tidy_list_answer(reply, {opening}, {"Examples, ranked by relevance:"})
+    assert out.startswith("*Candida albicans* has 112 genes annotated to the GO process [hyphal growth (GO:0030448)]"
+                          f"(/go/GO:0030448). {chat_service.GO_PROCESS_NOTE} In 53 of them, the CGD description "
+                          'mentions "hyphal"; 111 have mutant evidence (IMP or IGI).')
+    assert "\nExamples, ranked by relevance:\n- **CDC42**" in out
+
+
+def test_a_heading_before_the_bullets_becomes_the_intro():
+    intro = "Examples (documented regulators with the most papers):"
+    for heading in ("**Examples of documented regulators**", "### Examples", "**Examples:**"):
+        text = f"Opening.\n\n{heading}\n\n- [EFG1](/locus/CR_07890W_A) - activator"
+        assert chat_service._replace_examples_intro(text, intro) == (
+            f"Opening.\n\n{intro}\n\n- [EFG1](/locus/CR_07890W_A) - activator")
+
+
+def test_model_lines_after_the_server_bullets_go():
+    opening = "*Candida albicans* has 112 genes annotated to the GO process [hyphal growth](/go/GO:0030448)."
+    examples = ["- [CDC42](/locus/C1_08450C_A) (C1_08450C_A) - Rho-type GTPase",
+                "- [CLN3](/locus/C5_01100C_A) (C5_01100C_A) - G1 cyclin"]
+    reply = (f"{opening}\n\nExamples:\n- **CDC42** - GTPase.\n\n"
+             "**CLN3 (C5_01100C_A)** - its protein, Cln3, is a G1 cyclin.\n\n"
+             "**Reference:** regulation data - CGD regulation tab [/locus/EFG1](/locus/EFG1).")
+    out = chat_service._tidy_list_answer(reply, {opening}, examples=examples)
+    assert out.endswith("\n".join(examples))
+    assert "Cln3" not in out and "Reference" not in out
 
 
 def test_an_unlinked_cites_line_goes_whole():

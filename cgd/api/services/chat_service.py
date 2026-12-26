@@ -148,6 +148,13 @@ LINK_ONLY_RE = re.compile(r"^\s*\[[^\]]+\]\([^)]+\)\.?\s*$")
 NECESSITY_RE = re.compile(r"\b(?:needed|required|essential|necessary) for\b", re.IGNORECASE)
 # A closing remark that gestures at the rest of a list without numbers ("and many more")
 VAGUE_REST_RE = re.compile(r"\b(?:many|numerous|several) (?:more|others)\b|\bfull list\b", re.IGNORECASE)
+# A references line of the model's own after a list ("**Reference:** regulation data for EFG1 - ..."): the table and
+# the Sources line give these
+REFERENCE_LINE_RE = re.compile(r"^\s*\**(?:References?|Sources?|See also)\**:", re.IGNORECASE)
+# A heading line of the model's own: all bold, or a markdown heading
+HEADING_LINE_RE = re.compile(r"^\s*(?:\*\*[^*\n]+\*\*:?|#{1,6} [^\n]+)\s*$")
+# Where a GO list opening's composition sentence starts (after the count sentence)
+COMPOSITION_START = re.compile(r"(?<=\.) (?=In [\d,]+ of them,|Of these,)")
 # A summary paragraph of the model's own after the list ("Thus, EFG1 is controlled by a large network ...")
 SUMMARY_CLOSER_RE = re.compile(r"^\s*(?:\*\*)?(?:Thus|Overall|In summary|In short|In sum|In conclusion|"
                                r"Together|Taken together|Collectively)\b", re.IGNORECASE)
@@ -435,9 +442,13 @@ def _apply_opening(text: str, openings: set[str]) -> tuple[str, Optional[str]]:
 
 
 def _opening_with_note(opening: str, text: str) -> str:
-    """A GO process or regulation opening with its caveat, unless the answer already has it."""
+    """
+    A GO process or regulation opening with its caveat, unless the answer already has it. A GO opening's caveat
+    follows its count sentence, before what the list is made of.
+    """
     if "annotated to the GO process" in opening and GO_PROCESS_NOTE not in text:
-        return f"{opening} {GO_PROCESS_NOTE}"
+        count, *composition = COMPOSITION_START.split(opening, maxsplit=1)
+        return " ".join([count, GO_PROCESS_NOTE] + composition)
     if "transcription factors that regulate" in opening and REGULATION_NOTE not in text:
         return f"{opening} {REGULATION_NOTE}"
     return opening
@@ -454,8 +465,12 @@ def _replace_examples(text: str, examples: list[str], intro: Optional[str]) -> s
     genes = re.findall(r"^- \[([^\]]+)\]", "\n".join(examples), re.MULTILINE)
 
     def restates_examples(line: str) -> bool:
-        """The model's own version of the examples: a line naming two or more of the example genes."""
-        return sum(1 for g in genes if re.search(rf"\b{re.escape(g)}\b", line)) >= 2
+        """
+        The model's own version of the examples: a line naming two or more of the example genes, or starting with
+        one in bold ("**CLN3 (C5_01100C_A)** - its protein, Cln3, is a G1 cyclin").
+        """
+        return (sum(1 for g in genes if re.search(rf"\b{re.escape(g)}\b", line)) >= 2
+                or any(re.match(rf"\s*\*\*{re.escape(g)}\b", line) for g in genes))
 
     lines = [line for i, line in enumerate(text.split("\n"))
              if i == 0 or LIST_ITEM_RE.match(line)
@@ -479,13 +494,17 @@ def _replace_examples_intro(text: str, intro: str) -> str:
     """
     The lookup's own line before the example bullets ("Examples with the most CGD papers for this term:") in
     place of the model's ("A few of the most-studied genes are:"), so the answer says how the examples were chosen.
-    Only the last sentence of the line before the first bullet is replaced, and only when it ends with a colon.
+    Only the last sentence of the line before the first bullet is replaced, and only when it ends with a colon;
+    a heading line there ("**Examples of documented regulators**", "### Examples") is replaced whole.
     """
     lines = text.split("\n")
     first = next((i for i, line in enumerate(lines) if LIST_ITEM_RE.match(line)), None)
     if first is None:
         return text
     before = next((i for i in range(first - 1, -1, -1) if lines[i].strip()), None)
+    if before is not None and HEADING_LINE_RE.match(lines[before]):
+        lines[before] = intro
+        return "\n".join(lines)
     if before is None or not lines[before].rstrip().endswith(":"):
         return text
     sentences = re.split(r"(?<=[.!?])\s+(?=[A-Z*])", lines[before].rstrip())
@@ -497,8 +516,8 @@ def _drop_necessity_closer(text: str) -> str:
     """
     Drop a summary paragraph after the example bullets that calls the genes needed or required for something
     (the list is of genes annotated to a term or mentioning words, not genes shown to be needed; bullets keep CGD's
-    own wording), gestures at the rest of the list, or sums the list up in the model's own words ("Thus, most act
-    as activators"), which no lookup says.
+    own wording), gestures at the rest of the list, sums the list up in the model's own words ("Thus, most act
+    as activators"), which no lookup says, or lists references the table and Sources line already give.
     """
     lines = text.split("\n")
     bullets = [i for i, line in enumerate(lines) if LIST_ITEM_RE.match(line)]
@@ -506,7 +525,8 @@ def _drop_necessity_closer(text: str) -> str:
         return text
     tail = [line for line in lines[bullets[-1] + 1:]
             if LIST_ITEM_RE.match(line)
-            or not (NECESSITY_RE.search(line) or VAGUE_REST_RE.search(line) or SUMMARY_CLOSER_RE.match(line))]
+            or not (NECESSITY_RE.search(line) or VAGUE_REST_RE.search(line) or SUMMARY_CLOSER_RE.match(line)
+                    or REFERENCE_LINE_RE.match(line))]
     return "\n".join(lines[:bullets[-1] + 1] + tail)
 
 

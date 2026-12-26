@@ -497,8 +497,14 @@ def genes_with_go_term(db: Session, goid: str, organism: Optional[str] = None, l
     curated = len(_as_dict(go_service.get_go_term_genes(db, term_id, organism_no,
                                                         include_computational=False)).get("genes") or [])
     curated_note = f", {curated:,} of them manually curated" if curated < len(genes) else ""
+    # What the list is made of, in the server's words (the model rewrote "mention hyphal" as "mention hyphal growth"
+    # and added "supporting a role"); the answer gives it after the opening's caveat
+    quoted = " or ".join(f'"{w}"' for w in words)
+    mutants = f"{mutant_count:,} {_have(mutant_count)} mutant evidence (IMP or IGI)."
+    composition = (f"In {mention_count:,} of them, the CGD description mentions {quoted}; {mutants}"
+                   if words and mention_count else f"Of these, {mutants}")
     opening = (f"*{species}* has {len(genes):,} genes annotated to the {kind} "
-               f"[{term} ({term_id})](/go/{term_id}){children}{curated_note}.")
+               f"[{term} ({term_id})](/go/{term_id}){children}{curated_note}. {composition}")
     if table:
         table.update({"opening": opening, "examples_intro": intro})
     return _with_tables(_fit_genes({
@@ -508,10 +514,6 @@ def genes_with_go_term(db: Session, goid: str, organism: Optional[str] = None, l
         "order": "Genes whose descriptions mention the term come first, then those with mutant evidence (IMP, IGI), "
                  "then those with the most papers for this term, then the most-studied (most papers in CGD).",
         "examples_intro": intro,
-        "composition": (f"Of the {len(genes):,} genes, "
-                        + (f"{mention_count:,} {_have(mention_count)} CGD descriptions that mention "
-                           f"{' or '.join(words)} and " if words else "")
-                        + f"{mutant_count:,} {_have(mutant_count)} mutant evidence (IMP or IGI)."),
         "genes": [{"gene": g.get("gene_name") or g["feature_name"], "systematic_name": g["feature_name"],
                    "description": _brief(description(g)), "link": f"/locus/{g['feature_name']}",
                    "evidence": evidence(g), "papers_for_term": term_papers.get(g["feature_no"], 0),
