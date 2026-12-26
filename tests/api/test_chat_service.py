@@ -1467,3 +1467,52 @@ class TestAutomaticGoLookup:
         _, ran, _ = self.run(monkeypatch, [tool_call("find_genes", {"keywords": "adhesin"}),
                                            tool_call("get_gene", {"gene": "ALS3"}, "c2")])
         assert [name for name, _ in ran] == ["find_genes", "get_gene"]
+
+
+class TestGeneAnswerExtras:
+    def test_a_papers_question_brings_the_paper_lookup(self, enabled, monkeypatch):
+        ran = []
+
+        def run_tool(db, name, args):
+            ran.append(name)
+            return "{}", []
+
+        monkeypatch.setattr(chat_tools, "run_tool_with_tables", run_tool)
+        scripted_model(monkeypatch, [{"content": "", "tool_calls": [tool_call("get_gene", {"gene": "EFG1"})]},
+                                     {"content": "Papers."}])
+        monkeypatch.setattr(chat_tools, "papers_block", lambda db, gene, organism=None: (
+            "CGD links 612 papers to EFG1; all are on its [literature page](/locus/EFG1?tab=literature). "
+            "The most recent:\n- [Ku M et al. 2026, PMID 1](/reference/CAL1) - A title"))
+        reply = chat_service.chat(None, ask("What publications support the function of the EFG1 gene?")).reply
+        assert ran == ["get_gene", "get_go_annotations", "get_references"]
+        assert reply.startswith("Papers.\n\nCGD links 612 papers to EFG1")
+        assert reply.endswith("- [Ku M et al. 2026, PMID 1](/reference/CAL1) - A title")
+
+    def test_other_gene_questions_get_no_paper_lookup(self, enabled, monkeypatch):
+        ran = []
+        monkeypatch.setattr(chat_tools, "run_tool_with_tables",
+                            lambda db, name, args: (ran.append(name), ("{}", []))[1])
+        scripted_model(monkeypatch, [{"content": "", "tool_calls": [tool_call("get_gene", {"gene": "EFG1"})]},
+                                     {"content": "A factor."}])
+        chat_service.chat(None, ask("What does EFG1 do?"))
+        assert ran == ["get_gene", "get_go_annotations"]
+
+    def test_a_lone_gene_link_line_goes_from_gene_answers(self, enabled, monkeypatch):
+        monkeypatch.setattr(chat_tools, "run_tool_with_tables", lambda db, name, args: (
+            json.dumps({"link": "/locus/C5_00660C_A", "help": "/download"}), []))
+        scripted_model(monkeypatch, [
+            {"content": "", "tool_calls": [tool_call("get_gene", {"gene": "ERG11"})]},
+            {"content": "ERG11 is a demethylase.\n\n[ERG11](/locus/C5_00660C_A)\n\n[Download Data](/download)"}])
+        assert chat_service.chat(None, ask("ERG11?")).reply == (
+            "ERG11 is a demethylase.\n\n[Download Data](/download)")
+
+
+def test_papers_block_lists_count_page_and_recent_papers(monkeypatch):
+    monkeypatch.setattr(chat_tools, "get_references", lambda db, gene, organism=None, limit=5: {
+        "Candida dubliniensis CD36": {"reference_count": 3, "literature_page": "/x", "recent_papers": []},
+        "Candida albicans SC5314": {"reference_count": 612, "literature_page": "/locus/EFG1?tab=literature",
+                                    "recent_papers": [{"citation": "Ku M et al. (2026) A title. Free Radic Biol Med",
+                                                       "pmid": 41905605, "link": "/reference/CAL1"}]}})
+    assert chat_tools.papers_block(None, "efg1") == (
+        "CGD links 612 papers to EFG1; all are on its [literature page](/locus/EFG1?tab=literature). The most "
+        "recent:\n- [Ku M et al. 2026, PMID 41905605](/reference/CAL1) - A title. Free Radic Biol Med")

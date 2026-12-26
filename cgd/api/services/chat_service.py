@@ -157,6 +157,11 @@ KEPT_BOLD_RE = re.compile(r"^[ \t]*(?:[-•][ \t]+)?\*\*[^*\n]+\*\*|\*\*(?:Main 
                           r"Dubious)\*\*", re.MULTILINE)
 SPECIES_ITALICS_RE = re.compile(r"(?<!\*)\*(?:[A-Z][a-z]+|[A-Z]\.) [a-z]+(?: [a-z]+)?\*")
 MD_LINK_PART_RE = re.compile(r"\[[^\]\n]*\]\([^)\s]+\)")
+# A line holding only a link to a gene page, which the model adds after a gene answer ("[ERG11](/locus/C5_00660C_A)")
+LOCUS_LINK_LINE_RE = re.compile(r"^[ \t]*\[[^\]\n]+\]\(/locus/[^)\s]+\)[ \t]*\.?[ \t]*(?:\n|$)", re.MULTILINE)
+# A question about a gene's papers
+PAPERS_QUESTION_RE = re.compile(r"\b(?:papers?|publications?|references?|literature|articles?|citations?|cited|"
+                                r"studies)\b", re.IGNORECASE)
 # A heading line of the model's own: all bold, or a markdown heading
 HEADING_LINE_RE = re.compile(r"^\s*(?:\*\*[^*\n]+\*\*:?|#{1,6} [^\n]+)\s*$")
 # Where a GO list opening's composition sentence starts (after the count sentence)
@@ -701,7 +706,7 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
               gene_links: dict, tables: list[dict], sources: list[dict],
               references: Optional[dict] = None, main_go: Optional[set] = None,
               openings: Optional[set] = None, intros: Optional[set] = None,
-              known_ids: Optional[set] = None) -> ChatResponse:
+              known_ids: Optional[set] = None, papers: Optional[list[str]] = None) -> ChatResponse:
     # A Main GO line belongs to an answer about one gene, not to a gene list or regulation answer with a table
     reply = _clean_reply(content, links, gene_links, references, None if tables else main_go, known_ids)
     if tables and any(t.name in GENE_LIST_TOOLS for t in used):
@@ -709,9 +714,10 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
     elif tables and openings:
         # A regulation lookup: tidied as a gene list only when the answer gives its count (a list answer)
         tidied = _tidy_list_answer(reply, openings, intros, tables=tables, require_opening=True)
-        reply = tidied if tidied != reply else _tidy_emphasis(reply)
+        reply = tidied if tidied != reply else _drop_gene_link_lines(_tidy_emphasis(reply))
     else:
-        reply = _tidy_emphasis(reply)
+        reply = _drop_gene_link_lines(_tidy_emphasis(reply))
+        reply = _with_papers(reply, papers)
     return ChatResponse(reply=reply or fallback,
                         tools_used=used,
                         sources=[Source(**s) for s in sources],
@@ -741,28 +747,54 @@ def _shorten_reply(text: str) -> str:
     return cut[:max(cut.rfind("\n"), cut.rfind(" "), MAX_HISTORY_REPLY_CHARS // 2)].rstrip() + " …"
 
 
-def _with_go_lookups(calls: list[dict], used: list[ToolUse]) -> list[dict]:
+def _with_papers(text: str, papers: Optional[list[str]]) -> str:
+    """
+    A "what papers ..." answer about one gene ends with the server's paper count, literature page and most recent
+    papers, unless the model already listed most of them (it tends to answer from the description citations only).
+    """
+    if not papers or len(papers) != 1:
+        return text
+    paths = re.findall(r"\]\((/reference/[^)\s]+)\)", papers[0])
+    if paths and sum(p in text for p in paths) * 2 > len(paths):
+        return text
+    return f"{text}\n\n{papers[0]}" if text else papers[0]
+
+
+def _drop_gene_link_lines(text: str) -> str:
+    """A gene answer without lines holding only a link to a gene page."""
+    return re.sub(r"\n{3,}", "\n\n", LOCUS_LINK_LINE_RE.sub("", text)).strip()
+
+
+def _with_go_lookups(calls: list[dict], used: list[ToolUse], question: str = "") -> list[dict]:
     """
     A gene summary lookup comes with the gene's GO lookup, so every gene answer gets the Main GO line (the model
-    sometimes skips it). Not in gene-list answers, and not when the GO lookup for that gene was already made.
+    sometimes skips it), and, when the question asks for papers, with the gene's paper lookup (the model answered
+    "what publications support EFG1" from the two description citations alone). Not in gene-list answers, and not
+    when that lookup for the gene was already made.
     """
     names = [c.get("function", {}).get("name") for c in calls] + [t.name for t in used]
     if any(n in GENE_LIST_TOOLS for n in names):
         return calls
-    have = {str(t.arguments.get("gene", "")).upper() for t in used if t.name == "get_go_annotations"}
-    have |= {str(_parse_arguments(c.get("function", {}).get("arguments")).get("gene", "")).upper()
-             for c in calls if c.get("function", {}).get("name") == "get_go_annotations"}
+    companions = ["get_go_annotations"] + (["get_references"] if PAPERS_QUESTION_RE.search(question) else [])
+
+    def made(tool: str) -> set[str]:
+        genes = {str(t.arguments.get("gene", "")).upper() for t in used if t.name == tool}
+        return genes | {str(_parse_arguments(c.get("function", {}).get("arguments")).get("gene", "")).upper()
+                        for c in calls if c.get("function", {}).get("name") == tool}
+
+    have = {tool: made(tool) for tool in companions}
     added = []
     for call in calls:
         if call.get("function", {}).get("name") != "get_gene":
             continue
         args = _parse_arguments(call.get("function", {}).get("arguments"))
         gene = str(args.get("gene") or "").strip()
-        if gene and gene.upper() not in have:
-            have.add(gene.upper())
-            go_args = {"gene": gene, **({"organism": args["organism"]} if args.get("organism") else {})}
-            added.append({"id": f"auto_go_{len(used) + len(calls) + len(added)}", "type": "function",
-                          "function": {"name": "get_go_annotations", "arguments": json.dumps(go_args)}})
+        for tool in companions:
+            if gene and gene.upper() not in have[tool]:
+                have[tool].add(gene.upper())
+                tool_args = {"gene": gene, **({"organism": args["organism"]} if args.get("organism") else {})}
+                added.append({"id": f"auto_{len(used) + len(calls) + len(added)}", "type": "function",
+                              "function": {"name": tool, "arguments": json.dumps(tool_args)}})
     return calls + added
 
 
@@ -785,6 +817,8 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
                  for m in recent]
     tools = chat_tools.tool_schemas()
     asked = " ".join(m.content for m in recent if m.role == "user")
+    question = history[-1].content if history else ""
+    papers: list[str] = []  # server-written paper lists for "what papers ..." questions about one gene
     # Systematic names the answer may give: those the conversation or a lookup gave
     known_ids = {i.lower() for m in recent for i in SYSTEMATIC_ID_RE.findall(m.content)}
     used: list[ToolUse] = []
@@ -818,8 +852,8 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
                 messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
                 content = _final_answer(messages, tools)
             return _response(content, NO_ANSWER, used, links, gene_links, tables, sources, references, main_go,
-                             openings, intros, known_ids)
-        calls = _with_go_lookups(calls, used)
+                             openings, intros, known_ids, papers)
+        calls = _with_go_lookups(calls, used, question)
         messages.append({"role": "assistant", "content": message.get("content") or "", "tool_calls": calls})
         for i, call in enumerate(calls):
             name = call.get("function", {}).get("name", "")
@@ -829,6 +863,10 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
                 args["keywords"] = chat_tools.asked_keywords(args["keywords"], asked)
             used.append(ToolUse(name=name, arguments=args))
             result, new_tables = chat_tools.run_tool_with_tables(db, name, args)
+            if name == "get_references" and args.get("gene") and PAPERS_QUESTION_RE.search(question):
+                block = chat_tools.papers_block(db, str(args["gene"]), args.get("organism"))
+                if block and block not in papers:
+                    papers.append(block)
             links.update(TOOL_LINK_RE.findall(result))
             references.update(_reference_records(result))
             main_go.update(json.loads(f'"{x}"') for x in MAIN_GO_RESULT_RE.findall(result))
@@ -844,4 +882,4 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     # out: without the tool list, Bedrock's gpt-oss still answers with a lookup call and no text
     messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
     return _response(_final_answer(messages, tools), UNFINISHED, used, links, gene_links, tables, sources, references,
-                     main_go, openings, intros, known_ids)
+                     main_go, openings, intros, known_ids, papers)

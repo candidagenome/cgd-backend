@@ -725,6 +725,30 @@ def get_references(db: Session, gene: str, organism: Optional[str] = None, limit
     return out
 
 
+def papers_block(db: Session, gene: str, organism: Optional[str] = None, count: int = 5) -> Optional[str]:
+    """
+    A gene's paper count, literature page and most recent papers, written for an answer to "what papers ...":
+    C. albicans (or the species asked about) when the gene is in several species.
+    """
+    found = get_references(db, gene, organism, limit=count)
+    if not isinstance(found, dict) or found.get("error") or not found:
+        return None
+    org = next((o for o in found if o.startswith("Candida albicans")), next(iter(found)))
+    d = found[org]
+    if not d.get("reference_count"):
+        return None
+    name = gene.upper()
+    lines = [f"CGD links {d['reference_count']:,} papers to {name}; all are on its "
+             f"[literature page]({d['literature_page']}). The most recent:"]
+    for paper in d["recent_papers"]:
+        match = re.match(r"(.+?) \((\d{4})\) (.*)", paper.get("citation") or "")
+        label = f"{match.group(1)} {match.group(2)}" if match else (paper.get("citation") or "")
+        label += f", PMID {paper['pmid']}" if paper.get("pmid") else ""
+        title = f" - {match.group(3)}" if match and match.group(3) else ""
+        lines.append(f"- [{label}]({paper['link']}){title}" if paper.get("link") else f"- {label}{title}")
+    return "\n".join(lines)
+
+
 def get_interactions(db: Session, gene: str, organism: Optional[str] = None) -> dict:
     """Curated physical and genetic interactions (BioGRID and CGD)."""
     results = _pick_organisms(_as_dict(locus_service.get_locus_interaction_details(db, gene))["results"], organism)
