@@ -400,6 +400,8 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
 
     text = BARE_PATH_RE.sub(bare_path, text)
     text = LINK_ROW_RE.sub("", text).strip()
+    # A link followed by a bracketed link to the same page ("[Lin et al. 2013](/reference/X) ([Lin ...](/reference/X))")
+    text = re.sub(r"(\[[^\]\n]+\]\(([^)\s]+)\))[ \t]*\(\[[^\]\n]+\]\(\2\)\)", r"\1", text)
     if known_ids is not None:
         in_links = {i.lower() for path in allowed_links for i in SYSTEMATIC_ID_RE.findall(path)}
         text = _drop_unknown_ids(text, known_ids | in_links)
@@ -602,8 +604,9 @@ def _replace_examples_intro(text: str, intro: str) -> str:
 def _drop_lead_claims(text: str, opening: Optional[str]) -> str:
     """
     Drop the model's own sentences after the lookup's opening (and its caveat and counts) on the opening's line that
-    call the genes needed or required or size the list up in words ("many of these genes are required for hyphal
-    development"): the opening already gives the numbers. A sentence ending in a colon (the examples intro) stays.
+    call the genes needed or required, size the list up in words ("many of these genes are required for hyphal
+    development") or restate the opening's numbers: the opening already gives them. A sentence ending in a colon
+    (the examples intro) stays.
     """
     if not opening:
         return text
@@ -618,8 +621,14 @@ def _drop_lead_claims(text: str, opening: Optional[str]) -> str:
         if end < 0:
             return text
         rest = re.split(r"(?<![A-Z]\.)(?<=[.!?])\s+", line[end:].strip()) if line[end:].strip() else []
+        # Numbers of the opening's own (gene count, composition): a sentence giving two of them restates it
+        numbers = {n.replace(",", "") for n in re.findall(r"\b\d[\d,]*\b", re.sub(r"GO:\d+", "", opening))}
+
+        def restates(sentence: str) -> bool:
+            return len(numbers & {n.replace(",", "") for n in re.findall(r"\b\d[\d,]*\b", sentence)}) >= 2
+
         kept = [r for r in rest if r.rstrip().endswith(":")
-                or not (NECESSITY_RE.search(r) or VAGUE_AMOUNT_RE.search(r))]
+                or not (NECESSITY_RE.search(r) or VAGUE_AMOUNT_RE.search(r) or restates(r))]
         lines[i] = " ".join([line[:end]] + kept)
         break
     return "\n".join(lines)
@@ -682,6 +691,18 @@ def _shorten_reply(text: str) -> str:
     return cut[:max(cut.rfind("\n"), cut.rfind(" "), MAX_HISTORY_REPLY_CHARS // 2)].rstrip() + " …"
 
 
+def _final_answer(messages: list[dict], tools: list[dict]) -> Optional[str]:
+    """
+    The model's answer from the lookups so far, lookups forbidden. Bedrock's gpt-oss sometimes still answers with a
+    lookup and no text, so an empty reply is asked for once more.
+    """
+    for _ in range(2):
+        content = _call_model(messages, tools, "none").get("content")
+        if THINK_RE.sub("", content or "").strip():
+            return content
+    return content
+
+
 def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     messages: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
     recent = history[-MAX_HISTORY_MESSAGES:]
@@ -720,7 +741,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
             if not THINK_RE.sub("", content or "").strip() and used:
                 # Some models end with only their hidden reasoning after the lookups: ask once for the answer
                 messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
-                content = _call_model(messages, tools, "none").get("content")
+                content = _final_answer(messages, tools)
             return _response(content, NO_ANSWER, used, links, gene_links, tables, sources, references, main_go,
                              openings, intros, known_ids)
         messages.append({"role": "assistant", "content": message.get("content") or "", "tool_calls": calls})
@@ -746,6 +767,5 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     # Out of lookup rounds: ask for an answer from what has been gathered. Lookups are forbidden rather than left
     # out: without the tool list, Bedrock's gpt-oss still answers with a lookup call and no text
     messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
-    message = _call_model(messages, tools, "none")
-    return _response(message.get("content"), UNFINISHED, used, links, gene_links, tables, sources, references, main_go,
-                     openings, intros, known_ids)
+    return _response(_final_answer(messages, tools), UNFINISHED, used, links, gene_links, tables, sources, references,
+                     main_go, openings, intros, known_ids)

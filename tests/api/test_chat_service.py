@@ -709,6 +709,33 @@ def test_lookup_ids_survive_the_id_check(enabled, monkeypatch):
     assert chat_service.chat(None, ask("ALS3?")).reply == "ALS3 (CR_07070C_A, orf19.1816) binds ALS9."
 
 
+def test_an_empty_final_answer_is_asked_for_once_more(enabled, monkeypatch):
+    monkeypatch.setattr(chat_tools, "run_tool_with_tables", lambda db, name, args: ("{}", []))
+    looping = {"content": "", "tool_calls": [tool_call("search_cgd", {"query": "x"})]}
+    seen = scripted_model(monkeypatch, [looping] * chat_service.MAX_TOOL_ROUNDS + [looping, {"content": "Done."}])
+    assert chat_service.chat(None, ask("x")).reply == "Done."
+    assert len(seen) == chat_service.MAX_TOOL_ROUNDS + 2
+
+
+def test_a_repeated_link_in_brackets_goes():
+    links = {"/reference/CAL1", "/reference/CAL2"}
+    reply = ("CGD's description cites: [Lin et al. 2013, PMID 1](/reference/CAL1) ([Lin et al. 2013, PMID 1]"
+             "(/reference/CAL1)) and [Stoldt et al. 1997, PMID 2](/reference/CAL2) ([CAL2](/reference/CAL2)).")
+    assert chat_service._clean_reply(reply, links) == (
+        "CGD's description cites: [Lin et al. 2013, PMID 1](/reference/CAL1) and [Stoldt et al. 1997, PMID 2]"
+        "(/reference/CAL2).")
+
+
+def test_a_model_restatement_of_the_composition_goes():
+    opening = ("*Candida albicans* has 702 genes annotated to the GO process [filamentous growth (GO:0030447)]"
+               '(/go/GO:0030447). In 181 of them, the CGD description mentions "filamentous"; 700 have mutant '
+               "evidence (IMP or IGI).")
+    reply = (f"{opening} In 181 of them the CGD description explicitly mentions \u201cfilamentous,\u201d and 700 have "
+             "mutant-phenotype evidence (IMP or IGI). Examples:\n- **TUP1** - corepressor.")
+    head = chat_service._tidy_list_answer(reply, {opening}).split("\n")[0]
+    assert "explicitly" not in head and head.count("181") == 1
+
+
 def test_a_row_of_bare_links_goes():
     links = {"/locus/C5_00660C_A", "/go/GO:0071466", "/go/GO:0008398", "/download"}
     reply = ("ERG11 is a lanosterol demethylase.\n\n[Download Data](/download)\n\n"
