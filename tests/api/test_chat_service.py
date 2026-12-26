@@ -736,6 +736,19 @@ def test_a_model_restatement_of_the_composition_goes():
     assert "explicitly" not in head and head.count("181") == 1
 
 
+def test_description_cites_before_help_pages_becomes_see():
+    links = {"/download", "/help/gene-list-workbench", "/reference/CAL1"}
+    reply = ("Files are on the download page.\n\nCGD\u2019s description cites: [Download Data](/download) and "
+             "[Gene List Workbench Help](/help/gene-list-workbench).")
+    assert chat_service._clean_reply(reply, links) == (
+        "Files are on the download page.\n\nSee: [Download Data](/download) and [Gene List Workbench Help]"
+        "(/help/gene-list-workbench).")
+    prose = "Use the files. CGD's description of these resources cites the Orthologs download page."
+    assert chat_service._clean_reply(prose, links) == "Use the files."
+    papers = "ALS3 is an adhesin.\n\nCGD's description cites: [Hoyer et al. 1998, PMID 9](/reference/CAL1)."
+    assert chat_service._clean_reply(papers, links) == papers
+
+
 def test_a_row_of_bare_links_goes():
     links = {"/locus/C5_00660C_A", "/go/GO:0071466", "/go/GO:0008398", "/download"}
     reply = ("ERG11 is a lanosterol demethylase.\n\n[Download Data](/download)\n\n"

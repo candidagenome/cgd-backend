@@ -403,6 +403,7 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
 
     text = BARE_PATH_RE.sub(bare_path, text)
     text = LINK_ROW_RE.sub("", text).strip()
+    text = _page_cites(text)
     # A link followed by a bracketed link to the same page ("[Lin et al. 2013](/reference/X) ([Lin ...](/reference/X))")
     text = re.sub(r"(\[[^\]\n]+\]\(([^)\s]+)\))[ \t]*\(\[[^\]\n]+\]\(\2\)\)", r"\1", text)
     if known_ids is not None:
@@ -412,6 +413,25 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
         text = BOLD_NAME_RE.sub(lambda m: f"[{m.group(1)}]({gene_links[m.group(1).upper()]})"
                                 if m.group(1).upper() in gene_links else m.group(0), text)
     return text
+
+
+def _page_cites(text: str) -> str:
+    """
+    "CGD's description cites:" belongs to a gene description's papers. Written before help or tool pages ("...
+    cites: [Download Data](/download)") it becomes "See:", and with no link at all the sentence goes.
+    """
+    def fix(m):
+        rest = m.group(0)[m.end(1) - m.start(0):]
+        if re.search(r"\]\(/reference/|\bPMID\b|\bet al\b", rest):  # papers, linked or not
+            return m.group(0)
+        links = MD_LINK_RE.findall(rest)
+        if not links:
+            return ""
+        return " See: " + " and ".join(f"[{label}]({path})" for label, path in links) + "."
+
+    text = re.sub(r"([ \t]*\**CGD['\u2019]s description[^\n]*?\bcites\b:?\**:?\**)[^\n]*", fix, text,
+                  flags=re.IGNORECASE)
+    return re.sub(r"(?m)^ (?=See: )", "", text)
 
 
 def _drop_unknown_ids(text: str, known: set[str]) -> str:
