@@ -702,7 +702,8 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
               references: Optional[dict] = None, main_go: Optional[set] = None,
               openings: Optional[set] = None, intros: Optional[set] = None,
               known_ids: Optional[set] = None) -> ChatResponse:
-    reply = _clean_reply(content, links, gene_links, references, main_go, known_ids)
+    # A Main GO line belongs to an answer about one gene, not to a gene list or regulation answer with a table
+    reply = _clean_reply(content, links, gene_links, references, None if tables else main_go, known_ids)
     if tables and any(t.name in GENE_LIST_TOOLS for t in used):
         reply = _tidy_list_answer(reply, openings or set(), intros, tables=tables)
     elif tables and openings:
@@ -738,6 +739,31 @@ def _shorten_reply(text: str) -> str:
         return text
     cut = text[:MAX_HISTORY_REPLY_CHARS]
     return cut[:max(cut.rfind("\n"), cut.rfind(" "), MAX_HISTORY_REPLY_CHARS // 2)].rstrip() + " …"
+
+
+def _with_go_lookups(calls: list[dict], used: list[ToolUse]) -> list[dict]:
+    """
+    A gene summary lookup comes with the gene's GO lookup, so every gene answer gets the Main GO line (the model
+    sometimes skips it). Not in gene-list answers, and not when the GO lookup for that gene was already made.
+    """
+    names = [c.get("function", {}).get("name") for c in calls] + [t.name for t in used]
+    if any(n in GENE_LIST_TOOLS for n in names):
+        return calls
+    have = {str(t.arguments.get("gene", "")).upper() for t in used if t.name == "get_go_annotations"}
+    have |= {str(_parse_arguments(c.get("function", {}).get("arguments")).get("gene", "")).upper()
+             for c in calls if c.get("function", {}).get("name") == "get_go_annotations"}
+    added = []
+    for call in calls:
+        if call.get("function", {}).get("name") != "get_gene":
+            continue
+        args = _parse_arguments(call.get("function", {}).get("arguments"))
+        gene = str(args.get("gene") or "").strip()
+        if gene and gene.upper() not in have:
+            have.add(gene.upper())
+            go_args = {"gene": gene, **({"organism": args["organism"]} if args.get("organism") else {})}
+            added.append({"id": f"auto_go_{len(used) + len(calls) + len(added)}", "type": "function",
+                          "function": {"name": "get_go_annotations", "arguments": json.dumps(go_args)}})
+    return calls + added
 
 
 def _final_answer(messages: list[dict], tools: list[dict]) -> Optional[str]:
@@ -793,6 +819,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
                 content = _final_answer(messages, tools)
             return _response(content, NO_ANSWER, used, links, gene_links, tables, sources, references, main_go,
                              openings, intros, known_ids)
+        calls = _with_go_lookups(calls, used)
         messages.append({"role": "assistant", "content": message.get("content") or "", "tool_calls": calls})
         for i, call in enumerate(calls):
             name = call.get("function", {}).get("name", "")

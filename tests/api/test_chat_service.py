@@ -55,8 +55,10 @@ class TestChatLoop:
         ])
         result = chat_service.chat(None, ask("What is ALS3?"))
         assert result.reply == "ALS3 is an adhesin [ALS3](/locus/CR_07070C_A)."
-        assert [(t.name, t.arguments) for t in result.tools_used] == [("get_gene", {"gene": "ALS3"})]
-        tool_message = seen[1][-1]
+        # The gene summary brings the gene's GO lookup
+        assert [(t.name, t.arguments) for t in result.tools_used] == [
+            ("get_gene", {"gene": "ALS3"}), ("get_go_annotations", {"gene": "ALS3"})]
+        tool_message = seen[1][-2]
         assert tool_message["role"] == "tool" and tool_message["tool_call_id"] == "c1"
 
     def test_links_no_lookup_returned_are_unlinked(self, enabled, monkeypatch):
@@ -1429,3 +1431,39 @@ class TestFeedback:
         with pytest.raises(HTTPException) as err:
             chat_router.chat_feedback(self.feedback(), self.request("3.3.3.3"))
         assert err.value.status_code == 429
+
+
+class TestAutomaticGoLookup:
+    def run(self, monkeypatch, first_calls):
+        ran = []
+
+        def run_tool(db, name, args):
+            ran.append((name, args))
+            if name == "get_go_annotations":
+                return json.dumps({"main_go_processes": "**Main GO processes:** [cell adhesion](/go/GO:1).",
+                                   "biological_process": [{"term": "cell adhesion", "link": "/go/GO:1"}]}), []
+            return json.dumps({"gene_name": "ALS3", "link": "/locus/CR_07070C_A"}), []
+
+        monkeypatch.setattr(chat_tools, "run_tool_with_tables", run_tool)
+        seen = scripted_model(monkeypatch, [{"content": "", "tool_calls": first_calls},
+                                            {"content": "ALS3 is an adhesin."}])
+        return chat_service.chat(None, ask("What does ALS3 do?")), ran, seen
+
+    def test_a_gene_summary_brings_the_go_lookup(self, enabled, monkeypatch):
+        result, ran, seen = self.run(monkeypatch, [tool_call("get_gene", {"gene": "ALS3", "organism": "albicans"})])
+        assert ran == [("get_gene", {"gene": "ALS3", "organism": "albicans"}),
+                       ("get_go_annotations", {"gene": "ALS3", "organism": "albicans"})]
+        assert result.reply == "ALS3 is an adhesin.\n\n**Main GO processes:** [cell adhesion](/go/GO:1)."
+        # Every tool result answers a call the assistant message lists
+        calls = {c["id"] for c in seen[1][-3]["tool_calls"]}
+        assert {m["tool_call_id"] for m in seen[1][-2:]} == calls
+
+    def test_no_second_go_lookup_when_the_model_made_one(self, enabled, monkeypatch):
+        _, ran, _ = self.run(monkeypatch, [tool_call("get_gene", {"gene": "ALS3"}),
+                                           tool_call("get_go_annotations", {"gene": "als3"}, "c2")])
+        assert [name for name, _ in ran] == ["get_gene", "get_go_annotations"]
+
+    def test_gene_list_answers_get_no_go_lookup(self, enabled, monkeypatch):
+        _, ran, _ = self.run(monkeypatch, [tool_call("find_genes", {"keywords": "adhesin"}),
+                                           tool_call("get_gene", {"gene": "ALS3"}, "c2")])
+        assert [name for name, _ in ran] == ["find_genes", "get_gene"]
