@@ -125,7 +125,7 @@ class TestChatLoop:
             return {"content": "Hello."}
 
         monkeypatch.setattr(chat_service, "_call_model", fake_call)
-        assert chat_service.chat(None, ask("hi")).reply == "Hello."
+        assert chat_service.chat(None, ask("What is CGD?")).reply == "Hello."
 
     def test_the_off_topic_reply_needs_no_lookup(self, enabled, monkeypatch):
         seen = scripted_model(monkeypatch, [{"content": chat_service.OFF_TOPIC_REPLY}])
@@ -245,9 +245,9 @@ class TestEmptyAnswer:
     def test_empty_reply_without_lookups_is_not_cached(self, enabled, monkeypatch):
         seen = scripted_model(monkeypatch, [{"content": ""}, {"content": ""},
                                             {"content": "Hello."}, {"content": "Hello."}])
-        assert chat_service.chat(None, ask("hi")).reply == chat_service.NO_ANSWER
+        assert chat_service.chat(None, ask("What is CGD?")).reply == chat_service.NO_ANSWER
         assert len(seen) == 2
-        assert chat_service.chat(None, ask("hi")).reply == "Hello."
+        assert chat_service.chat(None, ask("What is CGD?")).reply == "Hello."
 
 
 class TestHistory:
@@ -2108,3 +2108,20 @@ def test_a_gene_looked_up_under_several_names_is_one_source(enabled, monkeypatch
         {"content": "BCR1 is a factor."}])
     sources = chat_service.chat(None, ask("What is BCR1?")).sources
     assert [s.label for s in sources].count("BCR1 gene summary") == 1
+
+
+def test_pleasantries_get_a_short_reply_without_the_model(enabled, monkeypatch):
+    def no_model(*a, **k):
+        raise AssertionError("the model was called")
+
+    monkeypatch.setattr(chat_service, "_call_model", no_model)
+    for text in ("thank you", "Thanks!", "ok", "Great, thanks.", "hi"):
+        assert chat_service.chat(None, ask(text)).reply == chat_service.PLEASANTRY_REPLY
+    assert not chat_service.PLEASANTRY_RE.match("thanks, and what does ALS3 do?")
+
+
+def test_a_page_label_with_its_anchor_shows_the_page_title(monkeypatch):
+    monkeypatch.setattr(chat_tools, "site_pages", lambda: {"/help/literature-topics": "Literature Topics"})
+    reply = "Listed among the topics ([literature-topics#topics2](/help/literature-topics#topics2))."
+    assert chat_service._clean_reply(reply, set()) == (
+        "Listed among the topics ([Literature Topics](/help/literature-topics#topics2)).")

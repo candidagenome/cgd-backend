@@ -414,8 +414,9 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
     def page_label(label: str, path: str) -> str:
         """A CGD page's title in place of a label that is only its path or slug ("repeat-te")."""
         title = pages.get(path.split("#")[0])
-        slug = path.rstrip("/").split("/")[-1].split("?")[0].split("#")[0]
-        return title if title and label.strip() in (path, path.split("#")[0], slug) else label
+        last = path.rstrip("/").split("/")[-1].split("?")[0]  # "literature-topics#topics2"
+        slug = last.split("#")[0]
+        return title if title and label.strip() in (path, path.split("#")[0], slug, last) else label
 
     def cite(m):
         path = m.group(1) or m.group(2)
@@ -886,10 +887,21 @@ def _with_reference_labels(db: Session, response: ChatResponse) -> ChatResponse:
     return response.model_copy(update={"reply": reply})
 
 
+# A message that is only thanks, a greeting or an acknowledgement
+PLEASANTRY_RE = re.compile(r"^\s*(?:(?:thanks?(?: you)?(?: (?:so|very) much)?|thx|ty|many thanks|great|perfect|"
+                           r"ok(?:ay)?|got it|cool|nice|awesome|hi|hello|hey|good (?:morning|afternoon|evening)|"
+                           r"bye|goodbye)[\s,]*)+[.!]*\s*$", re.IGNORECASE)
+PLEASANTRY_REPLY = ("You're welcome. Ask me anything else about Candida genes, GO terms, phenotypes, regulation or "
+                    "papers in CGD.")
+
+
 def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     """Answer the last user message, letting the model call CGD lookups first."""
     if not is_enabled():
         raise ChatUnavailable("The chat assistant is not configured on this server.")
+    if PLEASANTRY_RE.match(history[-1].content):
+        # "thank you", "ok", "hi": nothing to look up (a required lookup made the model repeat its last answer)
+        return ChatResponse(reply=PLEASANTRY_REPLY, model=settings.llm_model)
     cache_key = (settings.llm_model, _question_key(history[-1].content)) if len(history) == 1 else None
     if cache_key:
         cached = answer_cache.get(cache_key)
