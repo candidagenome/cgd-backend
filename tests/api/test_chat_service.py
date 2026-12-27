@@ -1536,10 +1536,11 @@ class TestLocationAndSequences:
         assert entry["location"] == {"chromosome": "chromosome R", "start": 1532277, "stop": 1535744,
                                      "strand": "Crick"}
         assert entry["lengths"] == {"genomic_bp": 3468, "protein_aa": 1155}
-        assert entry["location_line"] == ("**Location:** chromosome R, 1,532,277-1,535,744 (Crick strand), "
+        assert entry["location_line"] == ("**Location of CR_07070C_A:** chromosome R, 1,532,277-1,535,744 "
+                                          "(Crick strand), "
                                           "[genome browser](/jbrowse2/?loc=x).")
         assert entry["sequence_line"] == (
-            "**Sequences:** 3,468 bp (genomic), 1,155 aa (protein); FASTA: "
+            "**Sequences of CR_07070C_A:** 3,468 bp (genomic), 1,155 aa (protein); FASTA: "
             "[genomic](/api/sequence/fasta/CR_07070C_A?type=genomic) · "
             "[coding](/api/sequence/fasta/CR_07070C_A?type=coding) · "
             "[protein](/api/sequence/fasta/CR_07070C_A?type=protein); [Sequence tab](/locus/CR_07070C_A?tab=sequence).")
@@ -1604,3 +1605,24 @@ def test_an_emptied_systematic_name_parenthesis_goes():
 def test_a_heading_left_at_the_end_goes():
     text = "ALS3 is an adhesin.\n\nCGD's description cites: X.\n\n**Sequences**"
     assert chat_service._drop_gene_link_lines(text) == "ALS3 is an adhesin.\n\nCGD's description cites: X."
+
+
+def test_protein_localization_questions_get_no_genome_location():
+    for question in ("What protein does HWP1 encode, and where is it localized?",
+                     "What is the subcellular location of Hwp1?"):
+        assert not (chat_service.LOCATION_QUESTION_RE.search(question)
+                    and not chat_service.LOCALIZATION_QUESTION_RE.search(question))
+    for question in ("On which chromosome is EFG1 located?", "What are the genomic coordinates of EFG1?",
+                     "Where is EFG1 located?"):
+        assert chat_service.LOCATION_QUESTION_RE.search(question)
+
+
+def test_model_pointers_to_the_sequence_tab_and_gene_page_go():
+    lines = {"**Sequences of ALS3 (CR_07070C_A):** 3,468 bp (genomic); "
+             "[Sequence tab](/locus/CR_07070C_A?tab=sequence)."}
+    reply = ("The gene page is [ALS3](/locus/CR_07070C_A).\n\nALS3 is an adhesin.\n\n"
+             "CGD's description cites: X.\n\n**Sequences**\n\nYou can also view the sequences on the Sequence tab: "
+             "[/locus/CR_07070C_A?tab=sequence](/locus/CR_07070C_A?tab=sequence).")
+    assert chat_service._with_gene_facts(reply, lines) == (
+        "ALS3 is an adhesin.\n\n**Sequences of ALS3 (CR_07070C_A):** 3,468 bp (genomic); [Sequence tab]"
+        "(/locus/CR_07070C_A?tab=sequence).\n\nCGD's description cites: X.")

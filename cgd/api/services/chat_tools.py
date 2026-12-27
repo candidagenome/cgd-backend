@@ -622,11 +622,14 @@ def _add_location_and_sequences(db: Session, gene: str, out: dict) -> None:
             written = True
             where = entry["location"]
             browser_link = f", [genome browser]({browser['full_url']})" if browser.get("full_url") else ""
-            entry["location_line"] = (f"**Location:** {where['chromosome']}, {where['start']:,}-{where['stop']:,} "
-                                      f"({strand} strand){browser_link}.")
+            label = (f"{entry['gene_name']} ({name})" if entry.get("gene_name") and entry["gene_name"] != name
+                     else name)
+            entry["location_line"] = (f"**Location of {label}:** {where['chromosome']}, "
+                                      f"{where['start']:,}-{where['stop']:,} ({strand} strand){browser_link}.")
             sizes = [f"{lengths['genomic']:,} bp (genomic)" if lengths.get("genomic") else "",
                      f"{lengths['protein']:,} aa (protein)" if lengths.get("protein") else ""]
-            entry["sequence_line"] = (f"**Sequences:** {', '.join(x for x in sizes if x) or 'see the Sequence tab'}; "
+            entry["sequence_line"] = (f"**Sequences of {label}:** "
+                                      f"{', '.join(x for x in sizes if x) or 'see the Sequence tab'}; "
                                       f"FASTA: [genomic]({fasta['genomic']}) · [coding]({fasta['coding']}) · "
                                       f"[protein]({fasta['protein']}); [Sequence tab](/locus/{name}?tab=sequence).")
 

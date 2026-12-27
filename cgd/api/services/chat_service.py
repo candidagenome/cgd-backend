@@ -136,8 +136,11 @@ MAIN_GO_RESULT_RE = re.compile(r'"main_go_processes": "((?:[^"\\]|\\.)*)"')
 # The gene lookup's written Location and Sequences lines, and the questions that ask for them
 LOCATION_RESULT_RE = re.compile(r'"location_line": "((?:[^"\\]|\\.)*)"')
 SEQUENCE_RESULT_RE = re.compile(r'"sequence_line": "((?:[^"\\]|\\.)*)"')
-LOCATION_QUESTION_RE = re.compile(r"\b(?:chromosomes?|coordinates?|located|locations?|positions?|where (?:is|in the "
-                                  r"genome)|genomic region|strand)\b", re.IGNORECASE)
+LOCATION_QUESTION_RE = re.compile(r"\b(?:chromosomes?|coordinates?|genomic (?:location|position|region)|strand|"
+                                  r"where (?:is|in the genome) \S+ located|position in the genome)\b", re.IGNORECASE)
+# Questions about where a protein is in the cell, not where its gene is in the genome
+LOCALIZATION_QUESTION_RE = re.compile(r"\b(?:locali[sz]\w*|subcellular|cellular component|compartment)\b",
+                                      re.IGNORECASE)
 SEQUENCE_QUESTION_RE = re.compile(r"\b(?:sequences?|fasta|residues|amino acids?|nucleotides?|lengths?|how long|"
                                   r"size)\b", re.IGNORECASE)
 # A gene list's opening sentence ("*Candida auris* has 43 genes whose CGD descriptions mention ...")
@@ -758,6 +761,13 @@ def _shorten_reply(text: str) -> str:
     return cut[:max(cut.rfind("\n"), cut.rfind(" "), MAX_HISTORY_REPLY_CHARS // 2)].rstrip() + " …"
 
 
+# The model's own pointers to what the server's lines link: the Sequence tab, the genome browser, the gene page alone
+FACT_POINTER_RE = re.compile(r"\?tab=sequence\b|/jbrowse2?/|^\s*The gene page is \[[^\]]+\]\(/locus/[^)]+\)\.?\s*$",
+                             re.IGNORECASE)
+FACT_HEADING_RE = re.compile(r"^\s*(?:#{1,6}\s*|\*\*)(?:Sequences?|Location|Genomic location)(?:\*\*)?:?\s*$",
+                             re.IGNORECASE)
+
+
 def _drop_restated_facts(text: str, block: str) -> str:
     """
     The model's own version of the Location and Sequences lines: lines with FASTA links, sentences about FASTA
@@ -766,7 +776,7 @@ def _drop_restated_facts(text: str, block: str) -> str:
     numbers = {n.replace(",", "") for n in re.findall(r"\b\d[\d,]{2,}\b", block)}
     kept = []
     for line in text.split("\n"):
-        if "/api/sequence/fasta/" in line:
+        if "/api/sequence/fasta/" in line or FACT_POINTER_RE.search(line) or FACT_HEADING_RE.match(line):
             continue
         sentences = re.split(r"(?<=[.!?])\s+", line)
         sentences = [x for x in sentences if not re.search(r"\bFASTA\b", x, re.IGNORECASE)
@@ -786,7 +796,7 @@ def _with_gene_facts(text: str, lines: Optional[set]) -> str:
     if not lines:
         return text
     ordered = sorted(lines, key=lambda line: not line.startswith("**Location"))
-    kinds = [line.split(":**")[0] for line in ordered]
+    kinds = [line.split(" ")[0] for line in ordered]
     if len(set(kinds)) != len(kinds):
         return text
     block = "\n\n".join(ordered)
@@ -926,7 +936,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
             links.update(TOOL_LINK_RE.findall(result))
             references.update(_reference_records(result))
             main_go.update(json.loads(f'"{x}"') for x in MAIN_GO_RESULT_RE.findall(result))
-            if LOCATION_QUESTION_RE.search(question):
+            if LOCATION_QUESTION_RE.search(question) and not LOCALIZATION_QUESTION_RE.search(question):
                 extras.update(json.loads(f'"{x}"') for x in LOCATION_RESULT_RE.findall(result))
             if SEQUENCE_QUESTION_RE.search(question):
                 extras.update(json.loads(f'"{x}"') for x in SEQUENCE_RESULT_RE.findall(result))
