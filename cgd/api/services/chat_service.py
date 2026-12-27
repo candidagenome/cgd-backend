@@ -730,6 +730,7 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
         reply = tidied if tidied != reply else _drop_gene_link_lines(_tidy_emphasis(reply))
     else:
         reply = _drop_gene_link_lines(_tidy_emphasis(reply))
+        reply = _tidy_gene_prose(reply)
         reply = _with_gene_facts(reply, extras)
         reply = _with_papers(reply, papers)
     return ChatResponse(reply=reply or fallback,
@@ -761,6 +762,9 @@ def _shorten_reply(text: str) -> str:
     return cut[:max(cut.rfind("\n"), cut.rfind(" "), MAX_HISTORY_REPLY_CHARS // 2)].rstrip() + " …"
 
 
+# A cites sentence after other text on the same line, and an ellipsis closing a quote
+INLINE_CITES_RE = re.compile(r"(?<=[.!?])[ \t]+(\**CGD['\u2019]s description[^\n]*?\bcites\b)", re.IGNORECASE)
+QUOTE_ELLIPSIS_RE = re.compile(r"[;,]?[ \t]*(?:\u2026|\.\.\.)[ \t]*(?=[\u201d\"])")
 # The model's own pointers to what the server's lines link: the Sequence tab, the genome browser, the gene page alone
 FACT_POINTER_RE = re.compile(r"\?tab=sequence\b|/jbrowse2?/|^\s*The gene page is \[[^\]]+\]\(/locus/[^)]+\)\.?\s*$",
                              re.IGNORECASE)
@@ -785,6 +789,16 @@ def _drop_restated_facts(text: str, block: str) -> str:
             continue
         kept.append(" ".join(sentences))
     return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+
+
+def _tidy_gene_prose(text: str) -> str:
+    """
+    A gene answer in its usual order: a "CGD's description cites" sentence written at the end of a paragraph gets its
+    own line (so the Location, Sequences and Main GO lines go before it), and a quoted description loses a trailing
+    ellipsis the model adds ("... host transglutaminase substrate; ...").
+    """
+    text = INLINE_CITES_RE.sub(lambda m: f"\n\n{m.group(1)}", text)
+    return QUOTE_ELLIPSIS_RE.sub("", text)
 
 
 def _with_gene_facts(text: str, lines: Optional[set]) -> str:

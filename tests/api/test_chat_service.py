@@ -1626,3 +1626,18 @@ def test_model_pointers_to_the_sequence_tab_and_gene_page_go():
     assert chat_service._with_gene_facts(reply, lines) == (
         "ALS3 is an adhesin.\n\n**Sequences of ALS3 (CR_07070C_A):** 3,468 bp (genomic); [Sequence tab]"
         "(/locus/CR_07070C_A?tab=sequence).\n\nCGD's description cites: X.")
+
+
+def test_an_inline_cites_sentence_gets_its_own_line_before_the_facts_go_in():
+    line = "**Sequences of ALS3 (CR_07070C_A):** 3,468 bp (genomic)."
+    reply = ("ALS3 is an adhesin. CGD\u2019s description cites: [Hoyer et al. 1998](/reference/CAL1).\n\n"
+             "**Main GO processes:** x.")
+    out = chat_service._with_gene_facts(chat_service._tidy_gene_prose(reply), {line})
+    assert out == (f"ALS3 is an adhesin.\n\n{line}\n\nCGD\u2019s description cites: [Hoyer et al. 1998]"
+                   "(/reference/CAL1).\n\n**Main GO processes:** x.")
+
+
+def test_a_quoted_description_loses_its_trailing_ellipsis():
+    reply = "Hwp1 is described as a \u201cHyphal cell wall protein; host transglutaminase substrate; \u2026\u201d."
+    assert chat_service._tidy_gene_prose(reply) == (
+        "Hwp1 is described as a \u201cHyphal cell wall protein; host transglutaminase substrate\u201d.")
