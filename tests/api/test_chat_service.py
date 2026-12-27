@@ -1978,3 +1978,23 @@ class TestAnswerContinuesAfterCites:
                                     "numbers": {"1995", "7864896"}}}
         assert chat_service._clean_reply("See ([/reference/CAL1](/reference/CAL1)).", {"/reference/CAL1"},
                                          references=refs) == "See ([Kelly et al. 1995, PMID 7864896](/reference/CAL1))."
+
+
+class TestSmallTidies:
+    def test_pmid_then_reference_id_link_becomes_one_pmid_link(self):
+        reply = "- T916C (Y257H) - in C. albicans (PMID 23216650) ([CAL0000158281](/reference/CAL0000158281))"
+        assert chat_service._clean_reply(reply, {"/reference/CAL0000158281"}) == (
+            "- T916C (Y257H) - in C. albicans ([PMID 23216650](/reference/CAL0000158281))")
+
+    def test_bare_go_ids_from_the_lookup_get_links(self):
+        reply = "Cdr1 mediates azole transport (GO:0045117, GO:0015903)."
+        assert chat_service._clean_reply(reply, {"/go/GO:0045117"}) == (
+            "Cdr1 mediates azole transport ([GO:0045117](/go/GO:0045117), GO:0015903).")
+
+    def test_a_sentence_restating_the_main_go_terms_goes(self):
+        text = ("FKS1 is a glucan synthase. Its protein participates in the cellular response to xenobiotic "
+                "stimulus and the fungal-type cell wall (1\u21923)-beta-D-glucan biosynthetic process.\n\n"
+                "**Main GO processes:** [cellular response to xenobiotic stimulus](/go/GO:0071466), "
+                "[fungal-type cell wall (1->3)-beta-D-glucan biosynthetic process](/go/GO:0071970).")
+        out = chat_service._drop_main_go_restatement(text)
+        assert out.startswith("FKS1 is a glucan synthase.\n\n**Main GO processes:**")

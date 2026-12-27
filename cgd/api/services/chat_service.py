@@ -475,6 +475,12 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
         return f"[{page_label(path, path)}]({path}){tail}" if known(path) else m.group(0)
 
     text = BARE_PATH_RE.sub(bare_path, text)
+    # "(PMID 23216650) ([CAL0000158281](/reference/CAL0000158281))": one link, labelled by the PMID
+    text = re.sub(r"\(PMID:? ?(\d+)\)\s*\(\[[^\]\n]+\]\((/reference/[^)\s]+)\)\)", r"([PMID \1](\2))", text)
+    # A bare GO ID the GO lookup returned gets its link ("(GO:0045117, GO:0015903)")
+    text = re.sub(r"(?<![\[/\w])(GO:\d{7})(?![\]\w)])",
+                  lambda m: f"[{m.group(1)}](/go/{m.group(1)})" if f"/go/{m.group(1)}" in allowed_links
+                  else m.group(1), text)
     text = LINK_ROW_RE.sub("", text).strip()
     text = _page_cites(text)
     # A link followed by a bracketed link to the same page ("[Lin et al. 2013](/reference/X) ([Lin ...](/reference/X))")
@@ -842,7 +848,19 @@ def _drop_main_go_restatement(text: str) -> str:
     terms = {key(t) for t in re.findall(r"\[([^\]]+)\]\(/go/", line.group(0))}
     kept = [x for x in text.split("\n")
             if not (LIST_ITEM_RE.match(x) and key(LIST_ITEM_RE.sub("", x, count=1)) in terms)]
-    return "\n".join(kept)
+    # A sentence of the model's naming two or more of the terms ("Its protein participates in the cellular response
+    # to xenobiotic stimulus, ... and the ... glucan biosynthetic process") restates the line
+    out = []
+    for x in kept:
+        if MAIN_GO_LINE_RE.match(x) or LIST_ITEM_RE.match(x):
+            out.append(x)
+            continue
+        sentences = re.split(r"(?<!\b[A-Z]\.)(?<=[.!?])\s+", x)
+        sentences = [y for y in sentences if sum(t in key(y) for t in terms) < 2]
+        if x.strip() and not "".join(sentences).strip():
+            continue
+        out.append(" ".join(sentences))
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
 
 
 def _drop_conclusions(text: str) -> str:
