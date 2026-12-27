@@ -523,8 +523,8 @@ class TestAnswerTables:
         result = chat_service.chat(None, ask("Which TFs regulate EFG1?"))
         assert [t.title for t in result.tables] == ["Regulators of EFG1"]
         # EFG1 is in no table, so it stays text (its mid-sentence bold goes with the emphasis tidy)
-        assert result.reply == ("Regulators include [TF0](/locus/C1_00) and [TF1](/locus/C1_01); EFG1 itself.\n"
-                                "Source: [/locus/EFG1?tab=regulation](/locus/EFG1?tab=regulation).")
+        # the model's "Source:" line goes too: the answer's Sources line gives it
+        assert result.reply == "Regulators include [TF0](/locus/C1_00) and [TF1](/locus/C1_01); EFG1 itself."
 
     def test_unknown_paths_stay_plain_text(self):
         assert chat_service._clean_reply("See /locus/MADEUP.", set()) == "See /locus/MADEUP."
@@ -1916,3 +1916,32 @@ def test_bullets_restating_the_main_go_terms_go():
             "- cellular response to xenobiotic stimulus \n"
             "- fungal-type cell wall (1\u21923)-\u03b2-D-glucan biosynthetic process\n- binds Rho1")
     assert chat_service._drop_main_go_restatement(text).endswith("(/go/GO:0071970).\n- binds Rho1")
+
+
+def test_gene_answers_lose_cgd_summaries_source_lines_and_inference_clauses():
+    text = ("FKS1 determines echinocandin sensitivity, indicating that its mutations confer resistance.\n"
+            "- Y257H - reported in C. albicans.\n\n"
+            "These mutations are listed in CGD as being linked to reduced susceptibility.\n\n"
+            "All of the above phenotypes are recorded for EFG1 null mutants in CGD.\n\n"
+            "CGD source: [EFG1 gene summary](/locus/EFG1) and its phenotype annotations.")
+    assert chat_service._drop_conclusions(text) == (
+        "FKS1 determines echinocandin sensitivity.\n- Y257H - reported in C. albicans.")
+
+
+def test_a_phenotype_lookup_that_found_nothing_is_no_source():
+    empty = json.dumps({"organism": "Candida albicans SC5314", "gene_count": 0, "message": "No ..."})
+    assert chat_tools.sources("genes_with_phenotype", {"observable": "x"}, empty) == []
+    found = json.dumps({"observable": "virulence", "qualifier": "decreased", "gene_count": 464})
+    assert chat_tools.sources("genes_with_phenotype", {}, found) == [
+        {"label": "genes whose mutants show decreased virulence", "link": None}]
+
+
+def test_a_long_phenotype_result_keeps_its_page_link_as_a_source(monkeypatch):
+    anns = [{"phenotype": {"display_name": f"observable {i}"}, "qualifier": "decreased", "mutant_type": "null",
+             "details": [{"property_type": "Condition", "property_value": "x" * 120}]} for i in range(60)]
+    monkeypatch.setattr(chat_tools.locus_service, "get_locus_phenotype_details",
+                        lambda db, gene: {"results": {"Candida albicans SC5314": {"annotations": anns}}})
+    text, _ = chat_tools.run_tool_with_tables(None, "get_phenotypes", {"gene": "EFG1"})
+    assert text.endswith("[truncated]")
+    assert chat_tools.sources("get_phenotypes", {"gene": "EFG1"}, text) == [
+        {"label": "EFG1 phenotypes", "link": "/locus/EFG1?tab=phenotype"}]

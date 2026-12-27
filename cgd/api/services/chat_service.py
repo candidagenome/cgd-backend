@@ -1051,14 +1051,16 @@ FALLBACK_FILLER_RE = re.compile(r"\b(?:when|deleted|deletion|result|results|resu
                                 r"show|shows|reduced|increased|decreased|mutants?|null|does|do|in|of|a|an)\b",
                                 re.IGNORECASE)
 # A concluding clause inside a sentence ("...; thus, mutations in FKS1 can confer echinocandin resistance.")
-CONCLUSION_CLAUSE_RE = re.compile(r"[;,]\s*(?:thus|hence|therefore)\b[^.\n]*\.", re.IGNORECASE)
+CONCLUSION_CLAUSE_RE = re.compile(r"[;,]\s*(?:thus|hence|therefore|thereby|indicating|suggesting|implying)\b[^.\n]*\.",
+                                  re.IGNORECASE)
 # The whole description-cites line of a gene answer
 CITES_LINE_RE = re.compile(r"^[ \t]*\**CGD['\u2019]s description[^\n]*\bcites\b[^\n]*", re.IGNORECASE | re.MULTILINE)
 # A concluding sentence of the model's own in a gene answer ("Thus, CDR1 provides a constitutive ..."), or one
 # claiming to give CGD's whole list ("These mutations are the ones CGD currently lists ...")
 CONCLUSION_RE = re.compile(r"^\W*(?:Thus|Hence|Therefore|Overall|In summary|In short|In sum|In conclusion|"
-                           r"Taken together|Collectively|Together)\b|^\W*These\b[^.]*\b(?:are|is) the (?:ones|only)\b",
-                           re.IGNORECASE)
+                           r"Taken together|Collectively|Together)\b|^\W*These\b[^.]*\b(?:are|is) the (?:ones|only)\b"
+                           r"|^\W*(?:These|All(?: of)? the above|The above)\b[^.]*\bCGD\b"
+                           r"|^\W*(?:CGD )?sources?\**:", re.IGNORECASE)
 # Lookups that return no gene list: site and help searches, and a GO term's name, definition and gene count
 SITE_SEARCH_TOOLS = {"search_cgd", "search_help", "get_go_term"}
 GENE_LIST_QUESTION_RE = re.compile(r"\b(?:which|what) (?:[\w-]+ ){0,4}genes?\b|\bgenes? (?:involved|associated|"

@@ -786,13 +786,13 @@ def get_phenotypes(db: Session, gene: str, organism: Optional[str] = None) -> di
                 if detail.get("property_type") in ("Condition", "virulence_model") and detail.get("property_value"):
                     conditions[key].add(detail["property_value"])
         out[org] = {
+            "phenotype_page": f"/locus/{gene}?tab=phenotype",
             "annotation_count": sum(counts.values()),
             "phenotypes": [
                 {"observable": obs, "qualifier": qual, "mutant_type": mut, "annotations": n,
                  "conditions": sorted(conditions[(obs, qual, mut)])[:4]}
                 for (obs, qual, mut), n in counts.most_common(30)
             ],
-            "phenotype_page": f"/locus/{gene}?tab=phenotype",
         }
     return out
 
@@ -810,6 +810,7 @@ def get_references(db: Session, gene: str, organism: Optional[str] = None, limit
             for topic in group.get("topics") or []:
                 topics[topic["topic_name"]] += topic.get("count") or 0
         out[org] = {
+            "literature_page": f"/locus/{gene}?tab=literature",
             "reference_count": len(refs),
             "top_topics": dict(topics.most_common(10)),
             "recent_papers": [
@@ -817,7 +818,6 @@ def get_references(db: Session, gene: str, organism: Optional[str] = None, limit
                  "link": f"/reference/{r['dbxref_id']}" if r.get("dbxref_id") else None}
                 for r in refs[:max(1, min(limit, 25))]
             ],
-            "literature_page": f"/locus/{gene}?tab=literature",
         }
     return out
 
@@ -908,11 +908,11 @@ def get_interactions(db: Session, gene: str, organism: Optional[str] = None) -> 
         for p in ordered:
             p["types"] = ", ".join(sorted(p["types"]))
         out[org] = {
+            "interaction_page": f"/locus/{gene}?tab=interactions",
             "curated_interaction_count": len(interactions),
             "partners": [{"gene": p["gene"] or p["feature_name"], "types": p["types"]}
                          for p in _for_model(ordered, 40)],
             "string_predicted_partners": len(d.get("string_interactions") or []),
-            "interaction_page": f"/locus/{gene}?tab=interactions",
         }
         tables.append(_gene_table(db, f"Interaction partners of {gene.upper()}", org, ordered,
                                   [("types", "Experiment types")]))
@@ -962,6 +962,7 @@ def get_regulation(db: Session, gene: str, organism: Optional[str] = None) -> di
                 "opening": opening, "examples_intro": REGULATION_EXAMPLES_INTRO,
                 "examples": [_regulator_bullet(r) for r in regulator_table["rows"][:REGULATION_EXAMPLES]]})
         out[org] = {
+            "regulation_page": f"/locus/{gene}?tab=regulation",
             "opening": opening if documented else None,
             "examples_intro": REGULATION_EXAMPLES_INTRO if documented else None,
             "direction_note": "Activator and repressor come from expression experiments, often under one condition: "
@@ -980,7 +981,6 @@ def get_regulation(db: Session, gene: str, organism: Optional[str] = None) -> di
             "is_transcription_factor": bool(targets.get("targets")),
             "documented_target_count": len(target_genes),
             "source": (d.get("source") or {}).get("name"),
-            "regulation_page": f"/locus/{gene}?tab=regulation",
         }
     return _with_tables(out, tables)
 
@@ -1007,13 +1007,13 @@ def get_orthologs(db: Session, gene: str, organism: Optional[str] = None) -> dic
     for org, d in results.items():
         cluster = d.get("ortholog_cluster") or {}
         out[org] = {
+            "homology_page": f"/locus/{gene}?tab=homology",
             "orthologs": [
                 {"organism": o.get("organism_name"), "id": o.get("sequence_id"), "source": o.get("source"),
                  "status": o.get("status")}
                 for o in cluster.get("orthologs") or [] if not o.get("is_query")
             ][:30],
             "method": cluster.get("method"),
-            "homology_page": f"/locus/{gene}?tab=homology",
         }
     return out
 
@@ -1456,10 +1456,13 @@ def sources(name: str, arguments: dict, result: str) -> list[dict]:
     pages = {
         "get_go_term": (f"GO term {goid}", data.get("link")),
         "genes_with_go_term": (f"genes annotated to {goid}", data.get("link")),
-        "genes_with_phenotype": (f"genes with mutant phenotype: {data.get('observable') or ''}", None),
+        "genes_with_phenotype": (" ".join(["genes whose mutants show", data.get("qualifier") or "",
+                                           data.get("observable") or ""]).replace("  ", " "), None),
         "get_pangenome_studies": ("pangenome studies", data.get("pangenome_page")),
         "get_genome_versions": ("genome version history", data.get("link")),
     }
+    if name == "genes_with_phenotype" and not data.get("gene_count"):  # nothing found: not a source
+        return []
     return [{"label": pages[name][0], "link": pages[name][1]}] if name in pages else []
 
 
