@@ -2207,3 +2207,55 @@ def test_both_sets_searches_leave_out_shared_expression_words(enabled, monkeypat
 
 def test_list_all_the_genes_counts_as_a_gene_list_question():
     assert chat_service.GENE_LIST_QUESTION_RE.search("List all the genes upregulated during oxidative stress")
+
+
+def test_a_mixed_description_search_counts_only_for_the_other_condition():
+    def rows(*pairs):
+        return [{"gene": g, "systematic_name": f"C_{g}", "link": f"/locus/C_{g}", "description": d} for g, d in pairs]
+
+    go = {"title": "Genes annotated to response to oxidative stress (GO:0006979) or its child terms", "total": 3,
+          "organism": "Candida albicans SC5314", "columns": [], "workbench": "/w",
+          "rows": rows(("CAP1", "bZIP factor; oxidative stress"),
+                       ("TSA1", "peroxidase; oxidative stress; hyphal wall"), ("CAT1", "catalase; oxidative stress"))}
+    search = {"title": "Genes whose description mentions oxidative or hyphal", "total": 3, "columns": [],
+              "organism": "Candida albicans SC5314", "workbench": None,
+              "rows": rows(("CAP1", "bZIP factor; oxidative stress"),
+                           ("TSA1", "peroxidase; oxidative stress; hyphal wall"), ("HWP1", "hyphal wall protein"))}
+    both = chat_service._two_lists_table([go, search], "genes in oxidative stress that are also in hyphal growth")
+    assert [r["gene"] for r in both["rows"]] == ["TSA1"]
+    assert "and whose description mentions hyphal (2 genes)" in both["opening"]
+
+
+class TestFollowUpOnThePreviousList:
+    def history(self, question):
+        return [ChatMessage(role="user", content="Genes in both lists?"),
+                ChatMessage(role="assistant", content="6 genes ...", genes=["C_SSK1", "C_CAP1", "C_HWP1"],
+                            gene_list="Genes in both: A and B"),
+                ChatMessage(role="user", content=question)]
+
+    def test_a_drug_follow_up_checks_every_gene_of_the_previous_list(self, enabled, monkeypatch):
+        monkeypatch.setattr(chat_tools, "phenotypes_of_genes", lambda db, names, observable, qualifier=None: {
+            "C_CAP1": {"gene": "CAP1", "description": "bZIP factor", "organism_no": 3,
+                       "annotations": {("decreased", "null", "menadione")}},
+            "C_SSK1": {"gene": "SSK1", "description": "response regulator", "organism_no": 3,
+                       "annotations": {("decreased", "null", "fluconazole"), ("decreased", "null", "voriconazole")}}})
+        monkeypatch.setattr(chat_tools, "organism_label", lambda db, no: "Candida albicans SC5314")
+        monkeypatch.setattr(chat_tools, "_gene_table", lambda db, title, org, genes, columns: {
+            "title": title, "organism": org, "total": len(genes), "columns": [], "rows": genes, "workbench": None})
+
+        def no_model(*a, **k):
+            raise AssertionError("the model was called")
+
+        monkeypatch.setattr(chat_service, "_call_model", no_model)
+        result = chat_service.chat(None, self.history("Do any studies identify members of this set of genes as "
+                                                      "important for drug resistance?"))
+        assert result.reply.startswith("Of the 3 genes in the previous answer's list (genes in both: A and B), 1 has "
+                                       "a curated mutant phenotype of altered resistance to an antifungal drug in CGD; "
+                                       "1 more has one for other chemicals only.")
+        assert "- [SSK1](/locus/C_SSK1) (C_SSK1) - fluconazole: decreased (null); voriconazole: decreased (null)" in (
+            result.reply)
+        assert [r["gene"] for r in result.tables[0].rows] == ["SSK1", "CAP1"]
+
+    def test_other_follow_ups_go_to_the_model(self, enabled, monkeypatch):
+        monkeypatch.setattr(chat_tools, "phenotype_terms", lambda db, q, organism=None: None)
+        assert chat_service._answer_about_previous_list(None, self.history("Tell me more about these genes")) is None

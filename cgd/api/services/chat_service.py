@@ -900,6 +900,106 @@ def _with_reference_labels(db: Session, response: ChatResponse) -> ChatResponse:
     return response.model_copy(update={"reply": reply})
 
 
+# A follow-up about the previous answer's genes ("Do any studies identify members of this set ...")
+FOLLOWUP_SET_RE = re.compile(r"\b(?:this|these|those|that|the above) (?:set|list|genes?|group)\b|\b(?:of|among|any of|"
+                             r"which of|none of|all of) (?:them|these|those)\b|\bmembers of (?:this|that|the)\b",
+                             re.IGNORECASE)
+# A question about drugs, answered from the chemicals of CGD's "resistance to chemicals" phenotypes
+DRUG_QUESTION_RE = re.compile(r"\b(?:drugs?|antifungals?|azoles?|echinocandins?|polyenes?|fluconazole|voriconazole|"
+                              r"itraconazole|posaconazole|ketoconazole|caspofungin|micafungin|anidulafungin|"
+                              r"amphotericin|nystatin|flucytosine|terbinafine)\b", re.IGNORECASE)
+PREVIOUS_LIST_NOTE = ("These come from CGD's curated phenotype annotations; papers may report more, and each gene's "
+                      "phenotype tab has the conditions and references.")
+
+
+def _summarize(annotations: set, chemicals: Optional[set] = None) -> str:
+    """Annotations as text: by chemical ("fluconazole: decreased (null)") or as changes ("decreased (null)")."""
+    def change(qual, mutant):
+        return f"{qual or 'changed'} ({mutant})" if mutant else (qual or "changed")
+
+    if chemicals is None:
+        return ", ".join(sorted({change(q, m) for q, m, _ in annotations}))
+    by_chemical: dict[str, set] = defaultdict(set)
+    for q, m, chem in annotations:
+        if chem and chem.lower() in chemicals:
+            by_chemical[chem].add(change(q, m))
+    return "; ".join(f"{chem}: {', '.join(sorted(v))}" for chem, v in sorted(by_chemical.items()))
+
+
+def _answer_about_previous_list(db: Session, history: list[ChatMessage]) -> Optional[ChatResponse]:
+    """
+    A follow-up about the previous answer's gene list ("Do any studies identify members of this set as important for
+    drug resistance?"), answered for every gene in it from CGD's curated phenotypes, written by the server: drug
+    questions from the chemicals of "resistance to chemicals" annotations, others from the phenotype the question
+    names. None when the question is not such a follow-up or names nothing CGD's phenotypes record.
+    """
+    question = history[-1].content
+    previous = next((m for m in reversed(history[:-1]) if m.role == "assistant"), None)
+    if not previous or not previous.genes or not FOLLOWUP_SET_RE.search(question):
+        return None
+    drug = bool(DRUG_QUESTION_RE.search(question))
+    if drug:
+        observable, qualifier = "resistance to chemicals", None
+    else:
+        terms = chat_tools.phenotype_terms(db, question)
+        if not terms:
+            return None
+        observable, qualifier = terms["observable"], terms["qualifier"]
+    found = chat_tools.phenotypes_of_genes(db, previous.genes, observable, qualifier)
+    n = len(previous.genes)
+    title = previous.gene_list or "the previous list"
+    where = f"the {n:,} genes in the previous answer's list ({title[:1].lower() + title[1:]})"
+    order = [g for g in previous.genes if g in found]
+    antifungal = [g for g in order if drug and _summarize(found[g]["annotations"], chat_tools.ANTIFUNGALS)]
+    others = [g for g in order if g not in antifungal]
+    change = (f"{qualifier} {observable}" if qualifier
+              else f"altered {observable} (decreased, increased, absent or abnormal)")
+    if drug:
+        opening = (f"Of {where}, {len(antifungal):,} {'has' if len(antifungal) == 1 else 'have'} a curated mutant "
+                   f"phenotype of altered resistance to an antifungal drug in CGD"
+                   + (f"; {len(others):,} more {'has' if len(others) == 1 else 'have'} one for other chemicals only"
+                      if others else "") + ".")
+    else:
+        opening = (f"Of {where}, {len(order):,} {'has' if len(order) == 1 else 'have'} a curated mutant phenotype of "
+                   f"{change} in CGD.")
+    opening += f" {PREVIOUS_LIST_NOTE}"
+    ranked = antifungal + others
+
+    def summary(g):
+        annotations = found[g]["annotations"]
+        if not drug:
+            return _summarize(annotations)
+        named = _summarize(annotations, chat_tools.ANTIFUNGALS)
+        rest = sorted({c for _, _, c in annotations if c and c.lower() not in chat_tools.ANTIFUNGALS})
+        more = f", and {len(rest) - 8} more" if len(rest) > 8 else ""
+        return named or (f"other chemicals: {', '.join(rest[:8])}{more}" if rest else "resistance to chemicals")
+
+    rows = []
+    for g in ranked:
+        entry = found[g]
+        row = {"feature_name": g, "gene": entry["gene"], "description": entry["description"]}
+        if drug:
+            rest = sorted({c for _, _, c in entry["annotations"] if c and c.lower() not in chat_tools.ANTIFUNGALS})
+            row.update({"antifungals": _summarize(entry["annotations"], chat_tools.ANTIFUNGALS),
+                        "other_chemicals": ", ".join(rest)})
+        else:
+            row["phenotype"] = _summarize(entry["annotations"])
+        rows.append(row)
+    organism = chat_tools.organism_label(db, found[ranked[0]]["organism_no"]) if ranked else None
+    columns = ([("antifungals", "Antifungal drugs"), ("other_chemicals", "Other chemicals")] if drug
+               else [("phenotype", observable[:1].upper() + observable[1:])])
+    table_title = ("Genes of the previous list with altered resistance to chemicals" if drug
+                   else f"Genes of the previous list whose mutants show {change}")
+    table = chat_tools._gene_table(db, table_title, organism, rows, columns) if rows else None
+    examples = [f"- [{found[g]['gene'] or g}](/locus/{g})" + (f" ({g})" if found[g]["gene"] else "")
+                + f" - {summary(g)}" for g in ranked[:chat_tools.EXAMPLE_GENES]]
+    reply = opening + ("\n\nExamples, in the previous list's order:\n" + "\n".join(examples) if examples else "")
+    return ChatResponse(reply=reply, model=settings.llm_model,
+                        tools_used=[ToolUse(name="genes_with_phenotype", arguments={"observable": observable})],
+                        sources=[Source(label=f"CGD curated phenotypes of the previous list's {n:,} genes")],
+                        tables=[GeneTable(**table)] if table else [])
+
+
 # A message that is only thanks, a greeting or an acknowledgement
 PLEASANTRY_RE = re.compile(r"^\s*(?:(?:thanks?(?: you)?(?: (?:so|very) much)?|thx|ty|many thanks|great|perfect|"
                            r"ok(?:ay)?|got it|cool|nice|awesome|hi|hello|hey|good (?:morning|afternoon|evening)|"
@@ -915,6 +1015,13 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     if PLEASANTRY_RE.match(history[-1].content):
         # "thank you", "ok", "hi": nothing to look up (a required lookup made the model repeat its last answer)
         return ChatResponse(reply=PLEASANTRY_REPLY, model=settings.llm_model)
+    try:
+        followup = _answer_about_previous_list(db, history)
+    except Exception as exc:  # the model answers instead
+        logger.warning("chat: follow-up on the previous list failed: %s", exc)
+        followup = None
+    if followup:
+        return followup
     cache_key = (settings.llm_model, _question_key(history[-1].content)) if len(history) == 1 else None
     if cache_key:
         cached = answer_cache.get(cache_key)
@@ -1079,6 +1186,27 @@ def _list_subject(table: dict) -> str:
     return re.sub(r"\((GO:\d{7})\)", r"([\1](/go/\1))", subject)
 
 
+def _narrow_search(table: dict, other: dict) -> dict:
+    """
+    A description search paired with another list, kept to the words the other list does not already cover: a search
+    for "oxidative or hyphal" beside the oxidative-stress GO list counts for hyphal only (else nearly every
+    oxidative-stress gene would be "in both").
+    """
+    title = table.get("title") or ""
+    if not title.startswith("Genes whose description mentions "):
+        return table
+    words = title.removeprefix("Genes whose description mentions ").split(" (")[0].split(" or ")
+    covered = (other.get("title") or "").lower()
+    rest = [w for w in words if chat_tools._stem(w.lower()) not in covered]
+    if not rest or len(rest) == len(words):
+        return table
+    stems = [chat_tools._stem(w.lower()) for w in rest]
+    rows = [r for r in table["rows"] if any(st in (r.get("description") or "").lower() for st in stems)]
+    partial = len(table["rows"]) < table["total"]
+    return {**table, "rows": rows, "total": len(rows), "partial": partial,
+            "title": f"Genes whose description mentions {' or '.join(rest)}"}
+
+
 def _two_lists_table(tables: list[dict], question: str) -> Optional[dict]:
     """
     The genes in both of the two gene lists a "genes in X that are also in Y" answer fetched (GO terms, phenotypes,
@@ -1087,11 +1215,11 @@ def _two_lists_table(tables: list[dict], question: str) -> Optional[dict]:
     lists = [t for t in tables if t.get("rows") and (t.get("title") or "").startswith("Genes ")]
     if len(lists) < 2:
         return None
-    first, second = lists[0], lists[1]
+    first, second = _narrow_search(lists[0], lists[1]), _narrow_search(lists[1], lists[0])
     in_second = {r.get("systematic_name") for r in second["rows"]}
     rows = [r for r in first["rows"] if r.get("systematic_name") in in_second]
     species = f"*{' '.join((first.get('organism') or '').split()[:2])}*"
-    partial = len(first["rows"]) < first["total"] or len(second["rows"]) < second["total"]
+    partial = any(t.get("partial") or len(t["rows"]) < t["total"] for t in (first, second))
     count = f"at least {len(rows):,}" if partial and rows else f"{len(rows):,}"
     opening = (f"{species} has {count} gene{'' if len(rows) == 1 else 's'} in both lists: {_list_subject(first)} "
                f"({first['total']:,} genes) and {_list_subject(second)} ({second['total']:,} genes).")
@@ -1109,9 +1237,10 @@ def _two_lists_table(tables: list[dict], question: str) -> Optional[dict]:
                 for r in rows[:chat_tools.EXAMPLE_GENES] if r.get("link")]
     title = f"Genes in both: {_list_subject(first)} and {_list_subject(second)}"
     title = re.sub(r"\[(GO:\d{7})\]\(/go/GO:\d{7}\)", r"\1", title)
+    first.pop("partial", None)
     return {**first, "title": title, "rows": rows, "total": len(rows), "workbench": None, "opening": opening,
             "examples": examples, "examples_intro": "Examples, in the first list's order:" if examples else None,
-            "source_title": first["title"], "second_title": second["title"]}
+            "source_title": lists[0]["title"], "second_title": lists[1]["title"]}
 
 
 def _all_words_table(tables: list[dict], question: str) -> Optional[dict]:

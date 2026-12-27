@@ -6,6 +6,10 @@ from pydantic import BaseModel, Field
 class ChatMessage(BaseModel):
     role: Literal["user", "assistant"]
     content: str = Field(..., max_length=4000)
+    # An answer's gene list (systematic names of its first table) and its title, sent back by the page so a follow-up
+    # ("do any of these genes ...") can be answered for every gene in it
+    genes: Optional[list[str]] = Field(None, max_length=1000)
+    gene_list: Optional[str] = Field(None, max_length=300)
 
 
 class ChatRequest(BaseModel):

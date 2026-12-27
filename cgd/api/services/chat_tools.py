@@ -26,8 +26,8 @@ from cgd.api.services import (
     genome_version_service, go_service, locus_service, pangenome_service, regulation_service, search_service,
 )
 from cgd.core.settings import settings
-from cgd.models.models import (Feature, Go, GoAnnotation, GoPath, GoQualifier, GoRef, Organism, PhenoAnnotation,
-                               Phenotype, RefProperty, Reference, RefpropFeat)
+from cgd.models.models import (ExptExptprop, ExptProperty, Feature, Go, GoAnnotation, GoPath, GoQualifier, GoRef,
+                               Organism, PhenoAnnotation, Phenotype, RefProperty, Reference, RefpropFeat)
 
 logger = logging.getLogger(__name__)
 
@@ -1069,6 +1069,50 @@ def orthologs_in(db: Session, feature_names: list[str], species: str) -> tuple[O
         if ortholog is not None:
             found[feature.feature_name] = ortholog.gene_name or ortholog.feature_name
     return target, found
+
+
+# Antifungal drugs among the chemicals of CGD's phenotype annotations
+ANTIFUNGALS = {"fluconazole", "voriconazole", "itraconazole", "posaconazole", "isavuconazole", "ketoconazole",
+               "miconazole", "clotrimazole", "econazole", "caspofungin", "micafungin", "anidulafungin", "rezafungin",
+               "amphotericin b", "nystatin", "flucytosine", "terbinafine", "manogepix", "fosmanogepix",
+               "ibrexafungerp", "olorofim", "ciclopirox"}
+
+
+def phenotypes_of_genes(db: Session, feature_names: list[str], observable: str,
+                        qualifier: Optional[str] = None) -> dict[str, dict]:
+    """
+    The curated mutant phenotypes of the given genes for one observable (changed only, not "normal", unless a
+    qualifier is asked for): systematic name -> gene name, description, organism and its annotations as
+    (qualifier, mutant type, chemical or None).
+    """
+    names = [n for n in feature_names if n][:1000]
+    out: dict[str, dict] = {}
+    for i in range(0, len(names), 900):  # Oracle allows at most 1000 items in an IN list
+        query = (db.query(Feature.feature_name, Feature.gene_name, Feature.headline, Feature.organism_no,
+                          Phenotype.qualifier, Phenotype.mutant_type, ExptProperty.property_value)
+                 .join(PhenoAnnotation, PhenoAnnotation.feature_no == Feature.feature_no)
+                 .join(Phenotype, Phenotype.phenotype_no == PhenoAnnotation.phenotype_no)
+                 .outerjoin(ExptExptprop, ExptExptprop.experiment_no == PhenoAnnotation.experiment_no)
+                 .outerjoin(ExptProperty, and_(ExptProperty.expt_property_no == ExptExptprop.expt_property_no,
+                                               ExptProperty.property_type.in_(("chebi_ontology", "Chemical_pending"))))
+                 .filter(Feature.feature_name.in_(names[i:i + 900]),
+                         func.lower(Phenotype.observable) == observable.lower()))
+        if qualifier:
+            query = query.filter(func.lower(Phenotype.qualifier) == qualifier.lower())
+        else:
+            query = query.filter(or_(Phenotype.qualifier.is_(None), func.lower(Phenotype.qualifier) != "normal"))
+        for name, gene, headline, organism_no, qual, mutant, chemical in query.all():
+            entry = out.setdefault(name, {"gene": gene, "description": headline or "", "organism_no": organism_no,
+                                          "annotations": set()})
+            entry["annotations"].add(((qual or "").lower(), (mutant or "").lower(), chemical))
+    return out
+
+
+def organism_label(db: Session, organism_no: Optional[int]) -> Optional[str]:
+    """An organism's full name ("Candida albicans SC5314")."""
+    if organism_no is None:
+        return None
+    return db.query(Organism.organism_name).filter(Organism.organism_no == organism_no).scalar()
 
 
 def reference_labels(db: Session, dbxref_ids: list[str]) -> dict[str, str]:
