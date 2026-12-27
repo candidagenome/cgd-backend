@@ -1002,6 +1002,8 @@ def _final_answer(messages: list[dict], tools: list[dict]) -> Optional[str]:
     return content
 
 
+# Lookups that search CGD's site and help pages rather than return genes' data
+SITE_SEARCH_TOOLS = {"search_cgd", "search_help"}
 GENE_LIST_QUESTION_RE = re.compile(r"\b(?:which|what) (?:[\w-]+ ){0,4}genes?\b|\bgenes? (?:involved|associated|"
                                    r"required|needed|linked|related)\b|\blist (?:the |all )?genes\b", re.IGNORECASE)
 SPECIES_WORD_RE = re.compile(r"\b(auris|glabrata|parapsilosis|tropicalis|dubliniensis)\b", re.IGNORECASE)
@@ -1009,10 +1011,15 @@ SPECIES_WORD_RE = re.compile(r"\b(auris|glabrata|parapsilosis|tropicalis|dublini
 
 def _with_fallback_list(db: Session, response: ChatResponse, question: str) -> ChatResponse:
     """
-    A "which genes ..." question the model left unanswered without fetching any gene list (it spent its lookups on
-    site searches): the server runs the gene search on the question's own words and answers with that list.
+    A "which genes ..." question answered without any gene list: unanswered, or answered by the model from site and
+    help searches alone (it then lists genes of its own, unlinked, with claims no lookup makes). The server runs the
+    gene search on the question's own words and answers with that list. Answers built on any other lookup (GO lists,
+    regulation, orthologs, gene summaries) are left alone.
     """
-    if response.reply not in (UNFINISHED, NO_ANSWER) or response.tables or not GENE_LIST_QUESTION_RE.search(question):
+    if response.tables or not GENE_LIST_QUESTION_RE.search(question):
+        return response
+    searches_only = all(t.name in SITE_SEARCH_TOOLS for t in response.tools_used)
+    if response.reply not in (UNFINISHED, NO_ANSWER) and not searches_only:
         return response
     species = SPECIES_WORD_RE.search(question)
     args = {"keywords": question, **({"organism": species.group(1).lower()} if species else {})}

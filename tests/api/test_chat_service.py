@@ -1771,3 +1771,31 @@ def test_go_block_answers_lose_suffixed_headings_and_go_page_pointers():
              "[/locus/EFG1?tab=go](/locus/EFG1?tab=go).)\n\nCGD's description cites: X.")
     assert chat_service._with_go_block(reply, [block]) == (
         f"EFG1 is a factor.\n\n{block}\n\nCGD's description cites: X.")
+
+
+class TestServerListForSearchOnlyAnswers:
+    table = {"title": "Genes whose description mentions hyphal or development", "organism": "Candida albicans",
+             "total": 409, "columns": [{"field": "gene", "header": "Gene"}], "rows": [], "workbench": None,
+             "opening": "*Candida albicans* has 409 genes whose CGD descriptions mention hyphal or development.",
+             "examples_intro": "Examples:", "examples": ["- [CRK1](/locus/C2_04930C_A) - kinase"]}
+
+    def run(self, monkeypatch, calls, reply, question="Which genes are involved in hyphal development?"):
+        def run_tool(db, name, args):
+            return ("{}", [self.table]) if name == "find_genes" else ("{}", [])
+
+        monkeypatch.setattr(chat_tools, "run_tool_with_tables", run_tool)
+        scripted_model(monkeypatch, [{"content": "", "tool_calls": calls}, {"content": reply}])
+        return chat_service.chat(None, ask(question))
+
+    def test_a_model_list_from_site_searches_gives_way_to_the_server_list(self, enabled, monkeypatch):
+        reply = ("CGD's literature searches identify several genes:\n- CaPDE2 - required for hyphal development.\n"
+                 "- HGC1 - required downstream of UME6 (implied by the UME6 reference).")
+        result = self.run(monkeypatch, [tool_call("search_cgd", {"query": "hyphal development"})], reply)
+        assert result.reply.startswith("*Candida albicans* has 409 genes") and "CaPDE2" not in result.reply
+        assert [t.name for t in result.tools_used] == ["search_cgd", "find_genes"]
+
+    def test_answers_from_other_lookups_stay(self, enabled, monkeypatch):
+        reply = "Orthologs of ERG11: CaERG11."
+        result = self.run(monkeypatch, [tool_call("get_orthologs", {"gene": "ERG11"})], reply,
+                          "Which genes are orthologs of ERG11?")
+        assert result.reply == reply and not result.tables
