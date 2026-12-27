@@ -2293,3 +2293,48 @@ class TestOneListForTwoSets:
         out = chat_service._tidy_list_answer("Examples:\n- **CPP1** - phosphatase", {a, b},
                                              tables=[{"opening": a}])
         assert out.startswith(a)
+
+
+def test_the_other_set_is_found_from_the_question_words(monkeypatch):
+    first = chat_service.GeneTable(
+        title="Genes annotated to response to oxidative stress (GO:0006979) or its child terms",
+        organism="Candida albicans SC5314", total=3, columns=[{"field": "gene", "header": "Gene"}], workbench="/w",
+        rows=[{"gene": g, "systematic_name": f"C_{g}", "link": f"/locus/C_{g}", "description": ""}
+              for g in ("CAP1", "PHO84", "SAC6")])
+    hyphal = {"title": "Genes annotated to hyphal growth (GO:0030448)", "organism": "Candida albicans SC5314",
+              "total": 2, "columns": [], "workbench": "/w",
+              "rows": [{"gene": g, "systematic_name": f"C_{g}", "link": f"/locus/C_{g}", "description": ""}
+                       for g in ("PHO84", "SAC6")]}
+    searched = []
+
+    def run(db, name, args):
+        searched.append((name, args.get("keywords")))
+        return "{}", [hyphal] if name == "find_genes" else []
+
+    monkeypatch.setattr(chat_tools, "run_tool_with_tables", run)
+    q = "List all the genes upregulated during oxidative stress that are also upregulated during hyphal growth"
+    assert chat_service._other_set_words(q, first.title) == "hyphal growth"
+    out = chat_service._with_second_list(None, chat_service.ChatResponse(reply="x", tables=[first], model="m"), q)
+    assert searched == [("find_genes", "hyphal growth")]
+    assert out.reply.startswith("*Candida albicans* has 2 genes in both lists")
+    assert [r["gene"] for r in out.tables[0].rows] == ["PHO84", "SAC6"]
+
+
+def test_two_lists_of_the_same_set_are_not_an_overlap():
+    go = {"title": "Genes annotated to response to oxidative stress (GO:0006979) or its child terms", "total": 1,
+          "organism": "Candida albicans SC5314", "columns": [], "workbench": None,
+          "rows": [{"gene": "CAP1", "systematic_name": "C_CAP1", "link": "/l", "description": "oxidative stress"}]}
+    search = {**go, "title": "Genes whose description mentions oxidative or stress"}
+    assert chat_service._two_lists_table([search, go], "genes in oxidative stress also in hyphal growth") is None
+
+
+def test_list_filler_is_not_a_search_word():
+    assert "list" in chat_tools.QUESTION_WORDS and "during" in chat_tools.QUESTION_WORDS
+
+
+def test_a_description_overlap_is_not_intersected_again():
+    table = chat_service.GeneTable(title="Genes whose description mentions oxidative and stress and hyphal",
+                                   organism="Candida albicans SC5314", total=1, columns=[], workbench=None,
+                                   rows=[{"gene": "SOD5", "systematic_name": "C_SOD5", "link": "/l"}])
+    response = chat_service.ChatResponse(reply="x", tables=[table], model="m")
+    assert chat_service._with_second_list(None, response, "genes in oxidative stress also in hyphal") is response

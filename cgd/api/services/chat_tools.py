@@ -48,7 +48,8 @@ MAX_WORKBENCH_URL_GENES = 300
 # retyping the list, which the user already sees) and this note
 TABLE_MODEL_ROWS = 8
 # Words of a question that are not about the genes ("required for", "which genes"): left out of description searches
-QUESTION_WORDS = {"the", "and", "for", "with", "that", "are", "which", "what", "genes", "gene", "required", "needed",
+QUESTION_WORDS = {"list", "all", "during", "also", "both", "those", "these", "show", "give",
+                  "the", "and", "for", "with", "that", "are", "which", "what", "genes", "gene", "required", "needed",
                   "involved", "candida", "albicans", "auris", "glabrata", "role", "roles", "play", "plays", "have",
                   "has", "from", "into"}
 # Longest gene description in a gene list the model gets (whole clauses only)

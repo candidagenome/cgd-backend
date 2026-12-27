@@ -804,6 +804,21 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
                         tables=[GeneTable(**t) for t in tables[:MAX_TABLES]], model=settings.llm_model)
 
 
+# Words of a two-set question that name neither set ("List all the genes ... that are also ... during ...")
+SET_QUESTION_FILLER = {"list", "all", "the", "genes", "gene", "that", "are", "also", "both", "during", "and", "which",
+                       "what", "show", "give", "those", "these", "were", "under", "conditions", "condition", "candida",
+                       "albicans", "with", "for", "from", "have", "has", "been", "find", "there", "any", "well"}
+
+
+def _other_set_words(question: str, first_title: str) -> str:
+    """The question's words for the set the first list does not cover ("hyphal growth")."""
+    text = EXPRESSION_RE.sub(" ", BOTH_SETS_RE.sub(" ", question.lower()))
+    covered = first_title.lower()
+    words = [w for w in re.findall(r"[a-z][a-z-]{2,}", text)
+             if w not in SET_QUESTION_FILLER and chat_tools._stem(w) not in covered]
+    return " ".join(dict.fromkeys(words))
+
+
 ONE_LIST_NOTE = ("The question asks for genes in two sets, but the lookups gave one list only, so this is not the "
                  "overlap asked for; the list below is one of the two.")
 
@@ -817,20 +832,31 @@ def _with_second_list(db: Session, response: ChatResponse, question: str) -> Cha
     if not BOTH_SETS_RE.search(question):
         return response
     lists = [t for t in response.tables if t.title.startswith("Genes ") and not t.title.startswith("Genes in both")]
-    if len(lists) != 1 or any(t.title.startswith("Genes in both") for t in response.tables):
-        return response
-    goids = list(dict.fromkeys(str(t.arguments.get("goid")) for t in response.tools_used
-                               if t.name == "get_go_term" and t.arguments.get("goid")))
-    for goid in goids:
-        _, fetched = chat_tools.run_tool_with_tables(db, "genes_with_go_term", {"goid": goid})
-        go_table = next((t for t in fetched if t.get("rows")), None)
-        if not go_table or go_table["title"] == lists[0].title:
+    overlap = re.compile(r"Genes in both|Genes whose description mentions \S+ and ")
+    if not lists or any(overlap.match(t.title) for t in response.tables):
+        return response  # already an overlap (of two lists, or of the words in descriptions)
+    first = lists[0].model_dump()
+    # The other set: a GO term the model looked up (name and count only), else the question's own words that the
+    # first list does not cover ("hyphal growth" beside the oxidative-stress list; an exact GO term name gives
+    # that term's genes)
+    searches = [("genes_with_go_term", {"goid": str(t.arguments["goid"])}, f"genes annotated to {t.arguments['goid']}",
+                 f"/go/{t.arguments['goid']}") for t in response.tools_used
+                if t.name == "get_go_term" and t.arguments.get("goid")]
+    words = _other_set_words(question, " ".join(t.title for t in lists))  # lists of the same set cover one set
+    if words:
+        species = SPECIES_WORD_RE.search(first.get("organism") or "")
+        searches.append(("find_genes", {"keywords": words, **({"organism": species.group(1).lower()} if species
+                                                              else {})}, f"gene search: {words}", None))
+    for name, args, label, link in searches:
+        _, fetched = chat_tools.run_tool_with_tables(db, name, args)
+        second = next((t for t in fetched if t.get("rows")), None)
+        if not second or second["title"] == first["title"]:
             continue
-        both = _two_lists_table([go_table, lists[0].model_dump()], question)
+        both = _two_lists_table([first, second], question)
         if both:
             both.pop("second_title", None)
             both.pop("source_title", None)
-            sources = list(response.sources) + [Source(label=f"genes annotated to {goid}", link=f"/go/{goid}")]
+            sources = list(response.sources) + [Source(label=label, link=link)]
             return response.model_copy(update={"reply": _compose_list_answer(both), "tables": [GeneTable(**both)],
                                                "sources": sources})
     if response.reply.startswith(ONE_LIST_NOTE):
@@ -1236,7 +1262,9 @@ def _narrow_search(table: dict, other: dict) -> dict:
     words = title.removeprefix("Genes whose description mentions ").split(" (")[0].split(" or ")
     covered = (other.get("title") or "").lower()
     rest = [w for w in words if chat_tools._stem(w.lower()) not in covered]
-    if not rest or len(rest) == len(words):
+    if not rest:  # every word is the other list's topic: the same set, not a second one
+        return {**table, "same_set": True}
+    if len(rest) == len(words):
         return table
     stems = [chat_tools._stem(w.lower()) for w in rest]
     rows = [r for r in table["rows"] if any(st in (r.get("description") or "").lower() for st in stems)]
@@ -1254,6 +1282,8 @@ def _two_lists_table(tables: list[dict], question: str) -> Optional[dict]:
     if len(lists) < 2:
         return None
     first, second = _narrow_search(lists[0], lists[1]), _narrow_search(lists[1], lists[0])
+    if first.get("same_set") or second.get("same_set"):
+        return None  # two lists of one set (a GO term and a search for its own words)
     in_second = {r.get("systematic_name") for r in second["rows"]}
     rows = [r for r in first["rows"] if r.get("systematic_name") in in_second]
     species = f"*{' '.join((first.get('organism') or '').split()[:2])}*"
