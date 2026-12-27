@@ -2125,3 +2125,38 @@ def test_a_page_label_with_its_anchor_shows_the_page_title(monkeypatch):
     reply = "Listed among the topics ([literature-topics#topics2](/help/literature-topics#topics2))."
     assert chat_service._clean_reply(reply, set()) == (
         "Listed among the topics ([Literature Topics](/help/literature-topics#topics2)).")
+
+
+class TestSetsAndSeveralGenes:
+    def test_a_both_sets_question_gets_the_genes_mentioning_all_words(self):
+        rows = [{"gene": "SOD5", "systematic_name": "C2_00680C_A", "link": "/locus/C2_00680C_A",
+                 "description": "Superoxide dismutase; protects against oxidative stress; induced by hyphal growth"},
+                {"gene": "CAT1", "systematic_name": "C1_1", "link": "/locus/C1_1",
+                 "description": "Catalase; oxidative"}]
+        table = {"title": "Genes whose description mentions oxidative or hyphal",
+                 "organism": "Candida albicans SC5314",
+                 "total": 477, "rows": rows, "columns": [], "workbench": None,
+                 "opening": "*Candida albicans* has 477 genes whose CGD descriptions mention oxidative or hyphal."}
+        both = chat_service._all_words_table([table], "List genes upregulated during oxidative stress that are also "
+                                                      "upregulated during hyphal growth")
+        assert [r["gene"] for r in both["rows"]] == ["SOD5"]
+        assert both["opening"].startswith("*Candida albicans* has 1 gene whose CGD descriptions mention both oxidative "
+                                          "and hyphal (of the 477 that mention any of them).")
+        assert "no searchable comparison of expression studies" in both["opening"]
+
+    def test_answers_about_several_genes_get_no_one_gene_additions(self, enabled, monkeypatch):
+        gene = json.dumps({"Candida albicans SC5314": {"gene_name": "SOD5", "description_references": [
+            {"label": "Martchenko et al. 2004, PMID 1", "link": "/reference/CAL1"}]},
+            "main_go_processes": "x"})
+        monkeypatch.setattr(chat_tools, "run_tool_with_tables",
+                            lambda db, name, args: (gene if name == "get_gene" else "{}", []))
+        scripted_model(monkeypatch, [
+            {"content": "", "tool_calls": [tool_call("get_gene", {"gene": "SOD5"}),
+                                           tool_call("get_phenotypes", {"gene": "TSA1"}, "c2")]},
+            {"content": "TSA1 null mutants show decreased resistance to chemicals."}])
+        reply = chat_service.chat(None, ask("Do any of SOD5 and TSA1 matter for drug resistance?")).reply
+        assert reply == "TSA1 null mutants show decreased resistance to chemicals."
+
+    def test_question_filler_is_not_a_paper_topic(self):
+        q = "Do any studies identify members of this set of genes as important for drug resistance?"
+        assert chat_service._paper_topic(q, "SOD5") == ["drug", "resistance"]

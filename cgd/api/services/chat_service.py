@@ -752,11 +752,22 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
               known_ids: Optional[set] = None, papers: Optional[list[str]] = None,
               extras: Optional[set] = None, go_blocks: Optional[list[str]] = None,
               question: str = "", cites_lines: Optional[dict] = None) -> ChatResponse:
+    # Answers about several genes ("do any of these genes ...") get none of the one-gene additions: Main GO line,
+    # cites line, paper list (the model looked up three genes; one gene's GO, cites and papers were added)
+    genes_looked_up = {str(t.arguments.get("gene", "")).upper() for t in used
+                       if t.name in PER_GENE_TOOLS and t.arguments.get("gene")}
+    if len(_distinct_genes(genes_looked_up)) > 1:
+        main_go, cites_lines, papers = set(), {}, []
     # A Main GO line belongs to an answer about one gene, not to a gene list or regulation answer with a table
     reply = _clean_reply(content, links, gene_links, references, None if tables else main_go, known_ids)
+    both = _all_words_table(tables, question) if tables and BOTH_SETS_RE.search(question) else None
     tf_table = (_transcription_factor_table(tables) if tables and TF_QUESTION_RE.search(question)
                 and not any(t.name == "get_regulation" for t in used) else None)
-    if tf_table:
+    if both:
+        # "genes ... that are also ...": the genes whose descriptions mention all the words, written by the server
+        tables = [both] + [t for t in tables if t.get("title") != both["source_title"]]
+        reply = _compose_list_answer(both)
+    elif tf_table:
         # "Which transcription factors ... biofilm formation": the process's genes described as transcription
         # factors, written by the server (the model's answer is about the whole list)
         tables = [tf_table] + [t for t in tables if t.get("title") != tf_table["source_title"]]
@@ -1043,6 +1054,60 @@ def _with_gene_facts(text: str, lines: Optional[set]) -> str:
     return f"{text}\n\n{block}" if text else block
 
 
+# Per-gene lookups, and genes named in more than one way (alias, systematic name) count once
+PER_GENE_TOOLS = {"get_gene", "get_go_annotations", "get_phenotypes", "get_references", "get_interactions",
+                  "get_orthologs", "get_regulation"}
+
+
+def _distinct_genes(names: set[str]) -> set[str]:
+    """Gene names asked about, without the empty name."""
+    return {n for n in names if n}
+
+
+# A question asking for genes in two sets at once ("upregulated in X that are also upregulated in Y")
+BOTH_SETS_RE = re.compile(r"\b(?:also|both|as well as|in common|overlap\w*|intersect\w*)\b", re.IGNORECASE)
+# Expression wording, which a description search does not measure
+EXPRESSION_RE = re.compile(r"\b(?:up-?regulated|down-?regulated|induced|repressed|expressed|expression|transcribed)\b",
+                           re.IGNORECASE)
+
+
+def _all_words_table(tables: list[dict], question: str) -> Optional[dict]:
+    """
+    A description search's genes whose description mentions every searched word (the overlap the question asks
+    for), as a list of its own with opening, intro and examples; None without such a search or overlap.
+    """
+    source = next((t for t in tables if (t.get("title") or "").startswith("Genes whose description mentions ")
+                   and " or " in t["title"]), None)
+    if not source:
+        return None
+    words = source["title"].removeprefix("Genes whose description mentions ").split(" (")[0].split(" or ")
+    stems = [chat_tools._stem(w.lower()) for w in words]
+    rows = [r for r in source["rows"] if all(st in (r.get("description") or "").lower() for st in stems)]
+    if not rows:
+        return None
+    species = re.match(r"\*[^*]+\*", source.get("opening") or "")
+    species = species.group(0) if species else f"*{' '.join((source.get('organism') or '').split()[:2])}*"
+    listed = " and ".join(words)
+    every = "both " if len(words) == 2 else "all of "
+    opening = (f"{species} has {len(rows):,} gene{'' if len(rows) == 1 else 's'} whose CGD descriptions mention "
+               f"{every}{listed} (of the {source['total']:,} that mention any of them).")
+    if EXPRESSION_RE.search(question):
+        opening += (" These are matched by CGD's gene descriptions, which record such findings; CGD has no "
+                    "searchable comparison of expression studies, so this is not a list of genes measured as "
+                    "regulated under both conditions.")
+
+    def name(r):
+        return r.get("systematic_name") or r.get("feature_name")
+
+    examples = [f"- [{r.get('gene') or name(r)}]({r['link']})" + (f" ({name(r)})" if r.get("gene") != name(r) else "")
+                + (f" - {chat_tools._matching_clauses(r['description'], stems, chat_tools.EXAMPLE_DESCRIPTION_CHARS)}"
+                   if r.get("description") else "")
+                for r in rows[:chat_tools.EXAMPLE_GENES] if r.get("link")]
+    return {**source, "title": f"Genes whose description mentions {listed}", "rows": rows, "total": len(rows),
+            "opening": opening, "examples": examples,
+            "examples_intro": "Examples, those with the most CGD papers first:", "source_title": source["title"]}
+
+
 def _compose_list_answer(table: dict) -> str:
     """A gene-list answer written from the list alone: its opening (with caveat), examples intro and bullets."""
     parts = [_opening_with_note(table["opening"], "")]
@@ -1139,7 +1204,10 @@ PAPER_QUESTION_FILLER = {"what", "which", "are", "the", "five", "ten", "three", 
                          "studies", "cgd", "related", "relating", "about", "and", "gene", "genes", "please", "include",
                          "titles", "title", "years", "year", "publication", "pubmed", "ids", "pmids", "with", "their",
                          "support", "supporting", "function", "candida", "albicans", "list", "show", "give", "for",
-                         "that", "this", "does", "have", "has", "been", "reported", "describe", "describing", "its"}
+                         "that", "this", "does", "have", "has", "been", "reported", "describe", "describing", "its",
+                         "identify", "identified", "identifies", "members", "member", "important", "set", "any",
+                         "these", "those", "them", "they", "show", "shown", "shows", "were", "there", "which",
+                         "studies", "study", "role", "roles"}
 
 
 def _paper_topic(question: str, gene: str) -> Optional[list[str]]:
