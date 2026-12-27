@@ -2041,3 +2041,26 @@ def test_sentences_with_an_inference_word_go_from_gene_answers():
 def test_a_quoted_description_with_and_thus_stays():
     text = "Its protein has a role in assembly of box H/ACA snoRNPs and thus pre-rRNA processing."
     assert chat_service._drop_conclusions(text) == text
+
+
+def test_a_conservation_question_keeps_the_genes_with_orthologs(monkeypatch):
+    rows = [{"gene": "BCR1", "systematic_name": "CR_06440C_A", "link": "/locus/CR_06440C_A", "description": "TF"},
+            {"gene": "ALS3", "systematic_name": "CR_07070C_A", "link": "/locus/CR_07070C_A", "description": "adhesin"}]
+    table = chat_service.GeneTable(
+        title="Genes annotated to single-species biofilm formation (GO:0044010) or its child terms",
+        organism="Candida albicans SC5314", total=2, columns=[{"field": "gene", "header": "Gene"}], rows=rows,
+        workbench="/gene-list-workbench?go=GO:0044010")
+    monkeypatch.setattr(chat_tools, "orthologs_in", lambda db, names, species: (
+        "Candida parapsilosis CDC317", {"CR_06440C_A": "CPAR2_100540"}))
+    response = chat_service.ChatResponse(reply="Many biofilm genes.", tables=[table], model="m")
+    out = chat_service._with_conservation(
+        None, response, "Which genes involved in biofilm formation are conserved between Candida albicans and "
+                        "Candida parapsilosis?")
+    assert out.reply.startswith(
+        "Of the 2 *Candida albicans* genes annotated to single-species biofilm formation "
+        "([GO:0044010](/go/GO:0044010)) or its child terms, 1 has an ortholog in *Candida parapsilosis*")
+    assert "- [BCR1](/locus/CR_06440C_A) (CR_06440C_A) - *Candida parapsilosis* ortholog: CPAR2_100540" in out.reply
+    assert [r["gene"] for r in out.tables[0].rows] == ["BCR1"] and out.tables[0].workbench is None
+    assert out.tables[0].columns[-1].header == "Candida parapsilosis ortholog"
+    # a question naming only the list's own species is left alone
+    assert chat_service._with_conservation(None, response, "Which C. albicans biofilm genes are conserved?") is response

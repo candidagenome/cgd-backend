@@ -787,6 +787,59 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
                         tables=[GeneTable(**t) for t in tables[:MAX_TABLES]], model=settings.llm_model)
 
 
+# A gene-list question about conservation in another species ("conserved between C. albicans and C. parapsilosis")
+CONSERVED_QUESTION_RE = re.compile(r"\b(?:conserved|conservation|orthologs?|orthologues?|homologs?|counterparts?|"
+                                   r"shared (?:with|between|by)|also (?:present|found) in)\b", re.IGNORECASE)
+CGD_SPECIES_RE = re.compile(r"\b(albicans|glabrata|parapsilosis|tropicalis|auris|dubliniensis)\b", re.IGNORECASE)
+
+
+def _with_conservation(db: Session, response: ChatResponse, question: str) -> ChatResponse:
+    """
+    "Which biofilm genes are conserved between C. albicans and C. parapsilosis?": the answer's gene list kept to the
+    genes with an ortholog in the other species (CGD's ortholog data), with an ortholog column, and the answer
+    written by the server (the model's answer was about the whole list).
+    """
+    if not response.tables or not CONSERVED_QUESTION_RE.search(question):
+        return response
+    source = response.tables[0]
+    list_species = (source.organism or "").split()[1:2]
+    own = [x.lower() for x in list_species]
+    targets = [w.lower() for w in CGD_SPECIES_RE.findall(question) if w.lower() not in own]
+    if not targets or not source.rows:
+        return response
+    try:
+        target, found = chat_tools.orthologs_in(db, [r.get("systematic_name") for r in source.rows], targets[0])
+    except Exception as exc:  # the answer stands as the model wrote it
+        logger.warning("chat: ortholog filter failed: %s", exc)
+        return response
+    if not target:
+        return response
+    target_short = " ".join(target.split()[:2])
+    rows = [{**r, "ortholog": found[r["systematic_name"]]} for r in source.rows
+            if r.get("systematic_name") in found]
+    species = " ".join((source.organism or "").split()[:2])
+    what = re.sub(r"\((GO:\d{7})\)", r"([\1](/go/\1))", source.title[0].lower() + source.title[1:])
+    shown = len(source.rows)
+    of = (f"Of the {source.total:,} *{species}* {what}" if shown >= source.total
+          else f"Of the first {shown:,} of the {source.total:,} *{species}* {what}")
+    opening = (f"{of}, {len(rows):,} {'has' if len(rows) == 1 else 'have'} an ortholog in *{target_short}* in "
+               f"CGD's ortholog data (as on the gene pages' homology tab).")
+
+    def bullet(r):
+        named = f" ({r['systematic_name']})" if r["gene"] != r["systematic_name"] else ""
+        return f"- [{r['gene']}]({r['link']}){named} - *{target_short}* ortholog: {r['ortholog']}"
+
+    examples = [bullet(r) for r in rows[:chat_tools.EXAMPLE_GENES] if r.get("link")]
+    reply = opening + ("\n\nExamples, in the list's order:\n" + "\n".join(examples) if examples else "")
+    columns = list(source.columns) + [{"field": "ortholog", "header": f"{target_short} ortholog"}]
+    table = GeneTable(title=f"{source.title}, with an ortholog in {target_short}", organism=source.organism,
+                      total=len(rows), columns=columns, rows=rows, workbench=None)
+    sources = list(response.sources) + [Source(label=f"orthologs in {target_short} (CGD ortholog data)")]
+    others = [t for t in response.tables[1:] if t.title != source.title]  # the same list again goes
+    return response.model_copy(update={"reply": reply, "tables": [table] + others,
+                                       "sources": sources})
+
+
 # A paper link labelled only by its CGD reference ID (or path): "[CAL0000158281](/reference/CAL0000158281)"
 ID_LABELLED_REF_RE = re.compile(r"\[(?:/reference/)?(CAL\d+)\]\(/reference/\1\)")
 
@@ -837,6 +890,7 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
             return cached.model_copy(update={"cached": True})
     response = _with_fallback_list(db, _answer(db, history), history[-1].content)
     response = _with_reference_labels(db, response)
+    response = _with_conservation(db, response, history[-1].content)
     if cache_key and response.reply not in (NO_ANSWER, UNFINISHED):
         answer_cache.set(cache_key, response, settings.chat_cache_seconds)
     return response

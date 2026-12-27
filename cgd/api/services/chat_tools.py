@@ -1039,6 +1039,28 @@ def _short_citation(citation: Optional[str]) -> str:
     return f"{m.group(1)} et al. {m.group(2)}" if m else (citation or "")
 
 
+def orthologs_in(db: Session, feature_names: list[str], species: str) -> tuple[Optional[str], dict[str, str]]:
+    """
+    The target species' full name and, for each given systematic name, its ortholog there (gene name, else
+    systematic name) from CGD's ortholog data (CGOB groups first), as on the gene pages' homology tab.
+    """
+    from cgd.api.services import interolog_service  # heavy imports, only when a conservation question needs them
+    organism_no = _organism_no(species)
+    target = db.query(Organism.organism_name).filter(Organism.organism_no == organism_no).scalar()
+    names = [n for n in feature_names if n]
+    if not target or not names:
+        return target, {}
+    nos = set()
+    for i in range(0, len(names), 900):  # Oracle allows at most 1000 items in an IN list
+        nos |= {no for (no,) in db.query(Feature.feature_no).filter(Feature.feature_name.in_(names[i:i + 900]))}
+    found = {}
+    for feature in interolog_service._load_with_homology(db, nos).values():
+        ortholog, _ = interolog_service._ortholog_in(feature, target)
+        if ortholog is not None:
+            found[feature.feature_name] = ortholog.gene_name or ortholog.feature_name
+    return target, found
+
+
 def reference_labels(db: Session, dbxref_ids: list[str]) -> dict[str, str]:
     """CGD reference ID -> its short citation and PMID ("Morio et al. 2010, PMID 23216650")."""
     ids = sorted({i for i in dbxref_ids if i})
