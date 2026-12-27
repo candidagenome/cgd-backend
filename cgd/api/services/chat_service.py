@@ -760,12 +760,14 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
         main_go, cites_lines, papers = set(), {}, []
     # A Main GO line belongs to an answer about one gene, not to a gene list or regulation answer with a table
     reply = _clean_reply(content, links, gene_links, references, None if tables else main_go, known_ids)
-    both = _all_words_table(tables, question) if tables and BOTH_SETS_RE.search(question) else None
+    both = ((_two_lists_table(tables, question) or _all_words_table(tables, question))
+            if tables and BOTH_SETS_RE.search(question) else None)
     tf_table = (_transcription_factor_table(tables) if tables and TF_QUESTION_RE.search(question)
                 and not any(t.name == "get_regulation" for t in used) else None)
     if both:
         # "genes ... that are also ...": the genes whose descriptions mention all the words, written by the server
-        tables = [both] + [t for t in tables if t.get("title") != both["source_title"]]
+        drop = {both["source_title"], both.pop("second_title", None)}
+        tables = [both] + [t for t in tables if t.get("title") not in drop]
         reply = _compose_list_answer(both)
     elif tf_table:
         # "Which transcription factors ... biofilm formation": the process's genes described as transcription
@@ -1071,6 +1073,47 @@ EXPRESSION_RE = re.compile(r"\b(?:up-?regulated|down-?regulated|induced|represse
                            re.IGNORECASE)
 
 
+def _list_subject(table: dict) -> str:
+    """A gene list's title as a phrase after "genes": 'annotated to hyphal growth (GO:0030448)'."""
+    subject = re.sub(r"^Genes\s+", "", table.get("title") or "").split(" (the first")[0]
+    return re.sub(r"\((GO:\d{7})\)", r"([\1](/go/\1))", subject)
+
+
+def _two_lists_table(tables: list[dict], question: str) -> Optional[dict]:
+    """
+    The genes in both of the two gene lists a "genes in X that are also in Y" answer fetched (GO terms, phenotypes,
+    description searches), as a list of its own with opening, intro and examples; None without two lists.
+    """
+    lists = [t for t in tables if t.get("rows") and (t.get("title") or "").startswith("Genes ")]
+    if len(lists) < 2:
+        return None
+    first, second = lists[0], lists[1]
+    in_second = {r.get("systematic_name") for r in second["rows"]}
+    rows = [r for r in first["rows"] if r.get("systematic_name") in in_second]
+    species = f"*{' '.join((first.get('organism') or '').split()[:2])}*"
+    partial = len(first["rows"]) < first["total"] or len(second["rows"]) < second["total"]
+    count = f"at least {len(rows):,}" if partial and rows else f"{len(rows):,}"
+    opening = (f"{species} has {count} gene{'' if len(rows) == 1 else 's'} in both lists: {_list_subject(first)} "
+               f"({first['total']:,} genes) and {_list_subject(second)} ({second['total']:,} genes).")
+    if EXPRESSION_RE.search(question):
+        opening += (" These lists come from CGD's annotations and gene descriptions; CGD has no searchable "
+                    "comparison of expression studies, so this is not a list of genes measured as regulated under "
+                    "both conditions.")
+
+    def name(r):
+        return r.get("systematic_name") or r.get("feature_name")
+
+    examples = [f"- [{r.get('gene') or name(r)}]({r['link']})" + (f" ({name(r)})" if r.get("gene") != name(r) else "")
+                + (f" - {chat_tools._brief(r['description'], chat_tools.EXAMPLE_DESCRIPTION_CHARS)}"
+                   if r.get("description") else "")
+                for r in rows[:chat_tools.EXAMPLE_GENES] if r.get("link")]
+    title = f"Genes in both: {_list_subject(first)} and {_list_subject(second)}"
+    title = re.sub(r"\[(GO:\d{7})\]\(/go/GO:\d{7}\)", r"\1", title)
+    return {**first, "title": title, "rows": rows, "total": len(rows), "workbench": None, "opening": opening,
+            "examples": examples, "examples_intro": "Examples, in the first list's order:" if examples else None,
+            "source_title": first["title"], "second_title": second["title"]}
+
+
 def _all_words_table(tables: list[dict], question: str) -> Optional[dict]:
     """
     A description search's genes whose description mentions every searched word (the overlap the question asks
@@ -1335,7 +1378,7 @@ CONCLUSION_RE = re.compile(r"^\W*(?:Thus|Hence|Therefore|Overall|In summary|In s
 # Lookups that return no gene list: site and help searches, and a GO term's name, definition and gene count
 SITE_SEARCH_TOOLS = {"search_cgd", "search_help", "get_go_term"}
 GENE_LIST_QUESTION_RE = re.compile(r"\b(?:which|what) (?:[\w-]+ ){0,4}genes?\b|\bgenes? (?:involved|associated|"
-                                   r"required|needed|linked|related)\b|\blist (?:the |all )?genes\b", re.IGNORECASE)
+                                   r"required|needed|linked|related)\b|\blist (?:all )?(?:the )?genes\b", re.IGNORECASE)
 SPECIES_WORD_RE = re.compile(r"\b(auris|glabrata|parapsilosis|tropicalis|dubliniensis)\b", re.IGNORECASE)
 
 
@@ -1365,11 +1408,16 @@ def _with_fallback_list(db: Session, response: ChatResponse, question: str) -> C
         if response.reply not in (UNFINISHED, NO_ANSWER) and not searches_only:
             return response
         name, args = "find_genes", {"keywords": FALLBACK_FILLER_RE.sub(" ", question), **organism}
+        if BOTH_SETS_RE.search(question):
+            args["keywords"] = EXPRESSION_RE.sub(" ", BOTH_SETS_RE.sub(" ", args["keywords"]))
         if TF_QUESTION_RE.search(question):
             args["keywords"] = TF_SEARCH_WORDS_RE.sub(" ", args["keywords"])
             args["transcription_factors"] = True
     _, tables = chat_tools.run_tool_with_tables(db, name, args)
     first = next((t for t in tables if t.get("opening") and t.get("examples")), None)
+    both = _all_words_table(tables, question) if BOTH_SETS_RE.search(question) else None
+    if both:  # "genes in X that are also in Y": those whose description mentions every word
+        tables, first = [both], both
     if not first:
         return response
     for table in tables:
@@ -1436,6 +1484,11 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
             if name == "find_genes" and isinstance(args.get("keywords"), str):
                 # The words the user asked about, not ones the model added ("transporter" for drug resistance)
                 args["keywords"] = chat_tools.asked_keywords(args["keywords"], asked)
+                if BOTH_SETS_RE.search(question):
+                    # "upregulated in X that are also upregulated in Y": a word both searches share ("upregulated")
+                    # would put most genes in both lists; search the conditions alone
+                    rest = EXPRESSION_RE.sub(" ", args["keywords"]).split()
+                    args["keywords"] = " ".join(rest) or args["keywords"]
                 if TF_QUESTION_RE.search(question):
                     # The server picks the transcription factors from the list, so search the process alone
                     rest = TF_SEARCH_WORDS_RE.sub(" ", args["keywords"]).split()

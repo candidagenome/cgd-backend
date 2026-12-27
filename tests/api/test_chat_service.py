@@ -2160,3 +2160,50 @@ class TestSetsAndSeveralGenes:
     def test_question_filler_is_not_a_paper_topic(self):
         q = "Do any studies identify members of this set of genes as important for drug resistance?"
         assert chat_service._paper_topic(q, "SOD5") == ["drug", "resistance"]
+
+
+def test_two_lists_of_a_both_sets_question_are_intersected(enabled, monkeypatch):
+    def gene_list(title, total, names):
+        return {"title": title, "organism": "Candida albicans SC5314", "total": total, "workbench": "/w",
+                "columns": [{"field": "gene", "header": "Gene"}],
+                "rows": [{"gene": n, "systematic_name": f"C_{n}", "link": f"/locus/C_{n}",
+                          "description": f"{n} protein"} for n in names]}
+
+    oxidative = gene_list("Genes annotated to response to oxidative stress (GO:0006979) or its child terms", 110,
+                          ["CAP1", "PHO84", "NDT80"])
+    hyphal = gene_list("Genes annotated to hyphal growth (GO:0030448)", 112, ["NDT80", "CDC42", "PHO84"])
+    calls = iter([("{}", [oxidative]), ("{}", [hyphal])])
+    monkeypatch.setattr(chat_tools, "run_tool_with_tables", lambda db, name, args: next(calls))
+    scripted_model(monkeypatch, [
+        {"content": "", "tool_calls": [tool_call("genes_with_go_term", {"goid": "GO:0006979"}),
+                                       tool_call("genes_with_go_term", {"goid": "GO:0030448"}, "c2")]},
+        {"content": "CAP1 is in both."}])
+    result = chat_service.chat(None, ask("List the genes upregulated during oxidative stress that are also upregulated "
+                                         "during hyphal growth"))
+    assert result.reply.startswith(
+        # the lists hold fewer rows than their totals here, so the overlap is a lower bound
+        "*Candida albicans* has at least 2 genes in both lists: annotated to response to oxidative stress "
+        "([GO:0006979](/go/GO:0006979)) or its child terms (110 genes) and annotated to hyphal growth "
+        "([GO:0030448](/go/GO:0030448)) (112 genes).")
+    assert "no searchable comparison of expression studies" in result.reply and "CAP1" not in result.reply
+    assert [t.title for t in result.tables] == [
+        "Genes in both: annotated to response to oxidative stress (GO:0006979) or its child terms and annotated "
+        "to hyphal growth (GO:0030448)"]
+    assert [r["gene"] for r in result.tables[0].rows] == ["PHO84", "NDT80"]
+
+
+def test_both_sets_searches_leave_out_shared_expression_words(enabled, monkeypatch):
+    searched = []
+    monkeypatch.setattr(chat_tools, "run_tool_with_tables",
+                        lambda db, name, args: (searched.append(args["keywords"]), ("{}", []))[1])
+    scripted_model(monkeypatch, [
+        {"content": "", "tool_calls": [tool_call("find_genes", {"keywords": "oxidative stress upregulated"}),
+                                       tool_call("find_genes", {"keywords": "hyphal upregulated"}, "c2")]},
+        {"content": "Genes."}])
+    chat_service.chat(None, ask("List the genes upregulated during oxidative stress that are also upregulated during "
+                                "hyphal growth"))
+    assert searched == ["oxidative stress", "hyphal"]
+
+
+def test_list_all_the_genes_counts_as_a_gene_list_question():
+    assert chat_service.GENE_LIST_QUESTION_RE.search("List all the genes upregulated during oxidative stress")
