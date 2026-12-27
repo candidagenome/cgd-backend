@@ -1516,3 +1516,91 @@ def test_papers_block_lists_count_page_and_recent_papers(monkeypatch):
     assert chat_tools.papers_block(None, "efg1") == (
         "CGD links 612 papers to EFG1; all are on its [literature page](/locus/EFG1?tab=literature). The most "
         "recent:\n- [Ku M et al. 2026, PMID 41905605](/reference/CAL1) - A title. Free Radic Biol Med")
+
+
+class TestLocationAndSequences:
+    def details(self):
+        return {"results": {"Candida albicans SC5314": {
+            "feature_name": "CR_07070C_A",
+            "jbrowse_info": {"chromosome": "Ca22chrRA_C_albicans_SC5314", "start_coord": 1535744,
+                             "stop_coord": 1532277, "full_url": "/jbrowse2/?loc=x"},
+            "sequences": [{"seq_type": "genomic", "seq_length": 3468, "is_current": True, "residues": "A" * 3468},
+                          {"seq_type": "protein", "seq_length": 1156, "is_current": True,
+                           "residues": "M" * 1155 + "*"}]}}}
+
+    def test_the_gene_lookup_gives_location_lengths_and_links(self, monkeypatch):
+        monkeypatch.setattr(chat_tools.locus_service, "get_locus_sequence_details", lambda db, gene: self.details())
+        out = {"Candida albicans SC5314": {"systematic_name": "CR_07070C_A"}}
+        chat_tools._add_location_and_sequences(None, "ALS3", out)
+        entry = out["Candida albicans SC5314"]
+        assert entry["location"] == {"chromosome": "chromosome R", "start": 1532277, "stop": 1535744,
+                                     "strand": "Crick"}
+        assert entry["lengths"] == {"genomic_bp": 3468, "protein_aa": 1155}
+        assert entry["location_line"] == ("**Location:** chromosome R, 1,532,277-1,535,744 (Crick strand), "
+                                          "[genome browser](/jbrowse2/?loc=x).")
+        assert entry["sequence_line"] == (
+            "**Sequences:** 3,468 bp (genomic), 1,155 aa (protein); FASTA: "
+            "[genomic](/api/sequence/fasta/CR_07070C_A?type=genomic) · "
+            "[coding](/api/sequence/fasta/CR_07070C_A?type=coding) · "
+            "[protein](/api/sequence/fasta/CR_07070C_A?type=protein); [Sequence tab](/locus/CR_07070C_A?tab=sequence).")
+
+    def test_chromosome_names(self):
+        assert [chat_tools._chromosome_name(n) for n in ("Ca22chrRA_C_albicans_SC5314", "Ca22chr5A_C_albicans_SC5314",
+                                                         "Chr1_C_auris_B8441", "CP047871.1",
+                                                         "Contig006372_C_parapsilosis_CDC317")] == [
+            "chromosome R", "chromosome 5", "chromosome 1", "CP047871.1", "Contig006372"]
+
+    def ask(self, monkeypatch, question):
+        line = {"location_line": "**Location:** chromosome R, 1-2 (Watson strand), [genome browser](/jb).",
+                "sequence_line": "**Sequences:** 9 bp (genomic); FASTA: [protein](/api/sequence/fasta/X?type=protein)."}
+        monkeypatch.setattr(chat_tools, "run_tool_with_tables", lambda db, name, args: (json.dumps(
+            {**line, "link": "/jb", "f": "/api/sequence/fasta/X?type=protein"}), []))
+        scripted_model(monkeypatch, [{"content": "", "tool_calls": [tool_call("get_gene", {"gene": "EFG1"})]},
+                                     {"content": "EFG1 is a factor.\n\nCGD's description cites: Lin et al. 2013."}])
+        return chat_service.chat(None, ask(question)).reply
+
+    def test_location_questions_get_the_location_line(self, enabled, monkeypatch):
+        reply = self.ask(monkeypatch, "On which chromosome is EFG1 located?")
+        assert reply == ("EFG1 is a factor.\n\n**Location:** chromosome R, 1-2 (Watson strand), [genome browser](/jb)."
+                         "\n\nCGD's description cites: Lin et al. 2013.")
+
+    def test_sequence_questions_get_the_sequences_line(self, enabled, monkeypatch):
+        reply = self.ask(monkeypatch, "Can you provide the protein sequence of EFG1?")
+        assert "**Sequences:** 9 bp (genomic)" in reply and "**Location" not in reply
+
+    def test_other_questions_get_neither(self, enabled, monkeypatch):
+        reply = self.ask(monkeypatch, "What does EFG1 do?")
+        assert "**Location" not in reply and "**Sequences" not in reply
+
+
+def test_the_model_version_of_location_and_sequences_goes():
+    lines = {"**Location:** chromosome R, 1,723,489-1,725,146 (Watson strand), [genome browser](/jb).",
+             "**Sequences:** 3,468 bp (genomic), 1,155 aa (protein); FASTA: "
+             "[protein](/api/sequence/fasta/X?type=protein)."}
+    reply = ("EFG1 is a Verified ORF. Its location is chromosome R, 1,723,489-1,725,146 (Watson strand).\n\n"
+             "**Sequences** - the locus page lists 3,468 bp of genomic DNA and a 1,155-aa protein. FASTA files:\n"
+             "* Protein: [/api/sequence/fasta/X?type=protein](/api/sequence/fasta/X?type=protein)\n\n"
+             "CGD's description cites: Lin et al. 2013.")
+    out = chat_service._with_gene_facts(reply, lines)
+    assert out == ("EFG1 is a Verified ORF.\n\n**Location:** chromosome R, 1,723,489-1,725,146 (Watson strand), "
+                   "[genome browser](/jb).\n\n**Sequences:** 3,468 bp (genomic), 1,155 aa (protein); FASTA: "
+                   "[protein](/api/sequence/fasta/X?type=protein).\n\nCGD's description cites: Lin et al. 2013.")
+
+
+def test_facts_lead_the_answer_when_the_model_only_restated_them():
+    lines = {"**Location:** chromosome R, 1,723,489-1,725,146 (Watson strand), [genome browser](/jb)."}
+    reply = ("EFG1 (CR_07890W_A) is on chromosome R, 1,723,489-1,725,146 (Watson strand).\n\n"
+             "**Main GO processes:** x.\n\n[EFG1](/locus/CR_07890W_A) (gene page)")
+    out = chat_service._drop_gene_link_lines(chat_service._with_gene_facts(reply, lines))
+    assert out == ("**Location:** chromosome R, 1,723,489-1,725,146 (Watson strand), [genome browser](/jb)."
+                   "\n\n**Main GO processes:** x.")
+
+
+def test_an_emptied_systematic_name_parenthesis_goes():
+    assert chat_service._drop_unknown_ids("ALS3 (systematic name CR_07070C_A) has sequences.", set()) == (
+        "ALS3 has sequences.")
+
+
+def test_a_heading_left_at_the_end_goes():
+    text = "ALS3 is an adhesin.\n\nCGD's description cites: X.\n\n**Sequences**"
+    assert chat_service._drop_gene_link_lines(text) == "ALS3 is an adhesin.\n\nCGD's description cites: X."

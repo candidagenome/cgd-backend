@@ -133,6 +133,13 @@ REF_LABEL_RE = re.compile(r'"label": "((?:[^"\\]|\\.)*)", "link": "(/reference/[
 REF_CITATION_RE = re.compile(r'"citation": "((?:[^"\\]|\\.)*)", "pmid": (\d+|null), "link": "(/reference/[^"]+)"')
 LABEL_NUMBER_RE = re.compile(r"\d{4,}")
 MAIN_GO_RESULT_RE = re.compile(r'"main_go_processes": "((?:[^"\\]|\\.)*)"')
+# The gene lookup's written Location and Sequences lines, and the questions that ask for them
+LOCATION_RESULT_RE = re.compile(r'"location_line": "((?:[^"\\]|\\.)*)"')
+SEQUENCE_RESULT_RE = re.compile(r'"sequence_line": "((?:[^"\\]|\\.)*)"')
+LOCATION_QUESTION_RE = re.compile(r"\b(?:chromosomes?|coordinates?|located|locations?|positions?|where (?:is|in the "
+                                  r"genome)|genomic region|strand)\b", re.IGNORECASE)
+SEQUENCE_QUESTION_RE = re.compile(r"\b(?:sequences?|fasta|residues|amino acids?|nucleotides?|lengths?|how long|"
+                                  r"size)\b", re.IGNORECASE)
 # A gene list's opening sentence ("*Candida auris* has 43 genes whose CGD descriptions mention ...")
 OPENING_RESULT_RE = re.compile(r'"opening": "((?:[^"\\]|\\.)*)"')
 # The line a gene list's lookup gives to introduce the example bullets (it says how they were ranked)
@@ -158,7 +165,8 @@ KEPT_BOLD_RE = re.compile(r"^[ \t]*(?:[-•][ \t]+)?\*\*[^*\n]+\*\*|\*\*(?:Main 
 SPECIES_ITALICS_RE = re.compile(r"(?<!\*)\*(?:[A-Z][a-z]+|[A-Z]\.) [a-z]+(?: [a-z]+)?\*")
 MD_LINK_PART_RE = re.compile(r"\[[^\]\n]*\]\([^)\s]+\)")
 # A line holding only a link to a gene page, which the model adds after a gene answer ("[ERG11](/locus/C5_00660C_A)")
-LOCUS_LINK_LINE_RE = re.compile(r"^[ \t]*\[[^\]\n]+\]\(/locus/[^)\s]+\)[ \t]*\.?[ \t]*(?:\n|$)", re.MULTILINE)
+LOCUS_LINK_LINE_RE = re.compile(r"^[ \t]*\[[^\]\n]+\]\(/locus/[^)\s]+\)[ \t]*(?:\([^)\n]{0,30}\)|-[^\n]{0,30})?"
+                                r"[ \t]*\.?[ \t]*(?:\n|$)", re.MULTILINE)
 # A question about a gene's papers
 PAPERS_QUESTION_RE = re.compile(r"\b(?:papers?|publications?|references?|literature|articles?|citations?|cited|"
                                 r"studies)\b", re.IGNORECASE)
@@ -201,7 +209,8 @@ GO_PROSE_SENTENCE_RE = re.compile(r"[ \t]*(?<![^\s])[^.\n]*\bannotated to (?:the
 SYSTEMATIC_ID_RE = re.compile(r"\b(?:orf19\.[\w.]*\w|C[1-7R]_\d{5}[CW]_[AB]|B9J08_\d{6}|CAGL0[A-M]\d{5}g|CPAR2_\d{6}|"
                               r"CTRG_\d{5}|Cd36_\d{5}|Y[A-P][LR]\d{3}[WC](?:-[A-Z])?)\b", re.IGNORECASE)
 # What is left of a parenthesis once an unknown name goes ("(e.g., )", "( )")
-EMPTY_PAREN_RE = re.compile(r"[ \t]*\((?:\s*(?:e\.g\.|i\.e\.)?[\s,;]*)\)")
+EMPTY_PAREN_RE = re.compile(r"[ \t]*\((?:\s*(?:e\.g\.|i\.e\.|systematic name|systematic ID|gene ID|ID)?[\s,;:]*)\)",
+                            re.IGNORECASE)
 # A row of bare links of the model's own ("[ERG11](/locus/...) | [GO:0071466](/go/...) | [GO:0008398](/go/...)")
 LINK_ROW_RE = re.compile(r"^[ \t]*\[[^\]\n]+\]\([^)\s]+\)(?:[ \t]*[|\u00b7\u2022][ \t]*\[[^\]\n]+\]\([^)\s]+\))+"
                          r"[ \t]*\.?[ \t]*(?:\n|$)", re.MULTILINE)
@@ -706,7 +715,8 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
               gene_links: dict, tables: list[dict], sources: list[dict],
               references: Optional[dict] = None, main_go: Optional[set] = None,
               openings: Optional[set] = None, intros: Optional[set] = None,
-              known_ids: Optional[set] = None, papers: Optional[list[str]] = None) -> ChatResponse:
+              known_ids: Optional[set] = None, papers: Optional[list[str]] = None,
+              extras: Optional[set] = None) -> ChatResponse:
     # A Main GO line belongs to an answer about one gene, not to a gene list or regulation answer with a table
     reply = _clean_reply(content, links, gene_links, references, None if tables else main_go, known_ids)
     if tables and any(t.name in GENE_LIST_TOOLS for t in used):
@@ -717,6 +727,7 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
         reply = tidied if tidied != reply else _drop_gene_link_lines(_tidy_emphasis(reply))
     else:
         reply = _drop_gene_link_lines(_tidy_emphasis(reply))
+        reply = _with_gene_facts(reply, extras)
         reply = _with_papers(reply, papers)
     return ChatResponse(reply=reply or fallback,
                         tools_used=used,
@@ -747,6 +758,47 @@ def _shorten_reply(text: str) -> str:
     return cut[:max(cut.rfind("\n"), cut.rfind(" "), MAX_HISTORY_REPLY_CHARS // 2)].rstrip() + " …"
 
 
+def _drop_restated_facts(text: str, block: str) -> str:
+    """
+    The model's own version of the Location and Sequences lines: lines with FASTA links, sentences about FASTA
+    files, and sentences giving two of their numbers (coordinates, lengths), so the server's lines say it once.
+    """
+    numbers = {n.replace(",", "") for n in re.findall(r"\b\d[\d,]{2,}\b", block)}
+    kept = []
+    for line in text.split("\n"):
+        if "/api/sequence/fasta/" in line:
+            continue
+        sentences = re.split(r"(?<=[.!?])\s+", line)
+        sentences = [x for x in sentences if not re.search(r"\bFASTA\b", x, re.IGNORECASE)
+                     and len(numbers & {n.replace(",", "") for n in re.findall(r"\b\d[\d,]{2,}\b", x)}) < 2]
+        if line.strip() and not "".join(sentences).strip():
+            continue
+        kept.append(" ".join(sentences))
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+
+
+def _with_gene_facts(text: str, lines: Optional[set]) -> str:
+    """
+    The gene lookup's Location and Sequences lines, for questions that ask where a gene is or for its sequences
+    (the model said CGD had no coordinates or sequences when the lookup lacked them): after the description,
+    before the Main GO and cites lines. One gene's lines only (two of each would be several genes).
+    """
+    if not lines:
+        return text
+    ordered = sorted(lines, key=lambda line: not line.startswith("**Location"))
+    kinds = [line.split(":**")[0] for line in ordered]
+    if len(set(kinds)) != len(kinds):
+        return text
+    block = "\n\n".join(ordered)
+    text = _drop_restated_facts(text, block)
+    anchor = re.search(r"^\**Main GO processes|^[ \t]*\**CGD['\u2019]s description[^\n]*cites", text,
+                       re.MULTILINE | re.IGNORECASE)
+    if anchor:
+        before = text[:anchor.start()].rstrip()
+        return f"{before}\n\n{block}\n\n{text[anchor.start():]}" if before else f"{block}\n\n{text[anchor.start():]}"
+    return f"{text}\n\n{block}" if text else block
+
+
 def _with_papers(text: str, papers: Optional[list[str]]) -> str:
     """
     A "what papers ..." answer about one gene ends with the server's paper count, literature page and most recent
@@ -761,8 +813,11 @@ def _with_papers(text: str, papers: Optional[list[str]]) -> str:
 
 
 def _drop_gene_link_lines(text: str) -> str:
-    """A gene answer without lines holding only a link to a gene page."""
-    return re.sub(r"\n{3,}", "\n\n", LOCUS_LINK_LINE_RE.sub("", text)).strip()
+    """A gene answer without lines holding only a link to a gene page, or a heading left with nothing under it."""
+    lines = re.sub(r"\n{3,}", "\n\n", LOCUS_LINK_LINE_RE.sub("", text)).strip().split("\n")
+    while lines and (not lines[-1].strip() or HEADING_LINE_RE.match(lines[-1])):
+        lines.pop()
+    return "\n".join(lines).strip()
 
 
 def _with_go_lookups(calls: list[dict], used: list[ToolUse], question: str = "") -> list[dict]:
@@ -819,6 +874,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     asked = " ".join(m.content for m in recent if m.role == "user")
     question = history[-1].content if history else ""
     papers: list[str] = []  # server-written paper lists for "what papers ..." questions about one gene
+    extras: set[str] = set()  # server-written Location / Sequences lines for questions asking for them
     # Systematic names the answer may give: those the conversation or a lookup gave
     known_ids = {i.lower() for m in recent for i in SYSTEMATIC_ID_RE.findall(m.content)}
     used: list[ToolUse] = []
@@ -852,7 +908,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
                 messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
                 content = _final_answer(messages, tools)
             return _response(content, NO_ANSWER, used, links, gene_links, tables, sources, references, main_go,
-                             openings, intros, known_ids, papers)
+                             openings, intros, known_ids, papers, extras)
         calls = _with_go_lookups(calls, used, question)
         messages.append({"role": "assistant", "content": message.get("content") or "", "tool_calls": calls})
         for i, call in enumerate(calls):
@@ -870,6 +926,10 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
             links.update(TOOL_LINK_RE.findall(result))
             references.update(_reference_records(result))
             main_go.update(json.loads(f'"{x}"') for x in MAIN_GO_RESULT_RE.findall(result))
+            if LOCATION_QUESTION_RE.search(question):
+                extras.update(json.loads(f'"{x}"') for x in LOCATION_RESULT_RE.findall(result))
+            if SEQUENCE_QUESTION_RE.search(question):
+                extras.update(json.loads(f'"{x}"') for x in SEQUENCE_RESULT_RE.findall(result))
             openings.update(json.loads(f'"{x}"') for x in OPENING_RESULT_RE.findall(result))
             intros.update(json.loads(f'"{x}"') for x in EXAMPLES_INTRO_RESULT_RE.findall(result))
             _collect_tables(tables, new_tables, links, gene_links)
@@ -882,4 +942,4 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     # out: without the tool list, Bedrock's gpt-oss still answers with a lookup call and no text
     messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
     return _response(_final_answer(messages, tools), UNFINISHED, used, links, gene_links, tables, sources, references,
-                     main_go, openings, intros, known_ids, papers)
+                     main_go, openings, intros, known_ids, papers, extras)

@@ -547,7 +547,7 @@ def genes_with_go_term(db: Session, goid: str, organism: Optional[str] = None, l
 
 
 def get_gene(db: Session, gene: str, organism: Optional[str] = None) -> dict:
-    """Names, description, aliases and orthologs of a gene."""
+    """Names, description, aliases, orthologs, location, sequence lengths and sequence links of a gene."""
     results = _pick_organisms(_as_dict(locus_service.get_locus_by_organism(db, gene))["results"], organism)
     if not results:
         return _not_found(gene, organism)
@@ -574,7 +574,61 @@ def get_gene(db: Session, gene: str, organism: Optional[str] = None) -> dict:
             "link": _locus_link(d, gene),
             **_description_references(d),
         }
+    _add_location_and_sequences(db, gene, out)
     return out
+
+
+def _chromosome_name(name: str) -> str:
+    """A chromosome as people write it: Ca22chrRA_C_albicans_SC5314 -> chromosome R, Chr1_C_auris -> chromosome 1."""
+    short = name.split("_C_")[0]
+    match = re.fullmatch(r"Ca22chr(\w)A", short) or re.fullmatch(r"Chr(\w+)", short)
+    return f"chromosome {match.group(1)}" if match else short
+
+
+def _add_location_and_sequences(db: Session, gene: str, out: dict) -> None:
+    """
+    Each species' chromosome, coordinates (as the genome browser shows them), strand, coding and protein lengths,
+    and links to the genome browser, the Sequence tab and FASTA downloads. One species (C. albicans first) also
+    gets a written Location and Sequences line for the answer.
+    """
+    try:
+        details = _as_dict(locus_service.get_locus_sequence_details(db, gene))["results"]
+    except Exception as exc:  # the gene answer stands without it
+        logger.warning("chat: no sequence details for %s: %s", gene, exc)
+        return
+    written = False
+    for org in sorted(out, key=lambda o: not o.startswith("Candida albicans")):
+        d, entry = details.get(org) or {}, out[org]
+        browser = d.get("jbrowse_info") or {}
+        name = d.get("feature_name") or entry.get("systematic_name")
+        if not (browser.get("chromosome") and name):
+            continue
+        start, stop = browser["start_coord"], browser["stop_coord"]
+        strand = "Crick" if start > stop else "Watson"
+        lengths = {}
+        for seq in d.get("sequences") or []:
+            if seq.get("is_current") and seq.get("seq_type") in ("genomic", "protein"):
+                residues = (seq.get("residues") or "").rstrip("*")
+                lengths[seq["seq_type"]] = len(residues) if residues else seq.get("seq_length")
+        fasta = {kind: f"/api/sequence/fasta/{name}?type={kind}" for kind in ("genomic", "coding", "protein")}
+        entry.update({
+            "location": {"chromosome": _chromosome_name(browser["chromosome"]), "start": min(start, stop),
+                         "stop": max(start, stop), "strand": strand},
+            "genome_browser": browser.get("full_url"),
+            "lengths": {"genomic_bp": lengths.get("genomic"), "protein_aa": lengths.get("protein")},
+            "sequence_page": f"/locus/{name}?tab=sequence", "fasta": fasta,
+        })
+        if not written:
+            written = True
+            where = entry["location"]
+            browser_link = f", [genome browser]({browser['full_url']})" if browser.get("full_url") else ""
+            entry["location_line"] = (f"**Location:** {where['chromosome']}, {where['start']:,}-{where['stop']:,} "
+                                      f"({strand} strand){browser_link}.")
+            sizes = [f"{lengths['genomic']:,} bp (genomic)" if lengths.get("genomic") else "",
+                     f"{lengths['protein']:,} aa (protein)" if lengths.get("protein") else ""]
+            entry["sequence_line"] = (f"**Sequences:** {', '.join(x for x in sizes if x) or 'see the Sequence tab'}; "
+                                      f"FASTA: [genomic]({fasta['genomic']}) · [coding]({fasta['coding']}) · "
+                                      f"[protein]({fasta['protein']}); [Sequence tab](/locus/{name}?tab=sequence).")
 
 
 def _description_references(d: dict) -> dict:
@@ -1106,7 +1160,8 @@ TOOLS: dict[str, tuple[Callable, dict]] = {
         "parameters": {"type": "object", "properties": {"organism": SPECIES_ARG}},
     }),
     "get_gene": (get_gene, {
-        "description": "Gene summary: names, description, aliases, orthologs.",
+        "description": "Gene summary: names, description, aliases, orthologs, chromosome location and "
+                       "coordinates, sequence lengths and FASTA links.",
         "parameters": {"type": "object", "properties": {"gene": GENE_ARG, "organism": ORGANISM_ARG},
                        "required": ["gene"]},
     }),
