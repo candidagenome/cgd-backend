@@ -843,6 +843,9 @@ def _with_conservation(db: Session, response: ChatResponse, question: str) -> Ch
 
 # A paper link labelled only by its CGD reference ID (or path): "[CAL0000158281](/reference/CAL0000158281)"
 ID_LABELLED_REF_RE = re.compile(r"\[(?:/reference/)?(CAL\d+)\]\(/reference/\1\)")
+# ... or by a generic word ("PMID 42141906 - [link](/reference/CAL0000270529)")
+GENERIC_LABELLED_REF_RE = re.compile(r"\[(?:link|here|source|reference|paper|article|CGD)\]\(/reference/(CAL\d+)\)",
+                                     re.IGNORECASE)
 
 
 def _cites_lines(result: str) -> dict[str, str]:
@@ -867,7 +870,7 @@ def _with_reference_labels(db: Session, response: ChatResponse) -> ChatResponse:
     Paper links the model labelled with a CGD reference ID get the paper's citation from CGD's reference table
     (papers from a site search come without one).
     """
-    ids = ID_LABELLED_REF_RE.findall(response.reply)
+    ids = ID_LABELLED_REF_RE.findall(response.reply) + GENERIC_LABELLED_REF_RE.findall(response.reply)
     if not ids:
         return response
     try:
@@ -875,8 +878,11 @@ def _with_reference_labels(db: Session, response: ChatResponse) -> ChatResponse:
     except Exception as exc:  # the answer stands with ID labels
         logger.warning("chat: reference labels failed: %s", exc)
         return response
-    reply = ID_LABELLED_REF_RE.sub(lambda m: f"[{labels[m.group(1)]}](/reference/{m.group(1)})"
-                                   if m.group(1) in labels else m.group(0), response.reply)
+
+    def relabel(m):
+        return f"[{labels[m.group(1)]}](/reference/{m.group(1)})" if m.group(1) in labels else m.group(0)
+
+    reply = GENERIC_LABELLED_REF_RE.sub(relabel, ID_LABELLED_REF_RE.sub(relabel, response.reply))
     return response.model_copy(update={"reply": reply})
 
 
@@ -1380,8 +1386,9 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
             _collect_tables(tables, new_tables, links, gene_links)
             known_ids.update(i.lower() for i in SYSTEMATIC_ID_RE.findall(result + json.dumps(new_tables)))
             # Each source once (the model may look a gene up several times, and alias lookups repeat it)
+            # (by label: a gene looked up under its name, systematic name or alias gives one source)
             sources += [s for s in chat_tools.sources(name, args, result)
-                        if (s["label"], s["link"]) not in {(x["label"], x["link"]) for x in sources}]
+                        if s["label"] not in {x["label"] for x in sources}]
             messages.append({"role": "tool", "tool_call_id": call.get("id") or f"call_{len(used)}_{i}",
                              "name": name, "content": result})
 

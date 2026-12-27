@@ -2085,3 +2085,26 @@ class TestPaperQuestions:
     def test_no_server_paper_block_when_the_model_listed_papers(self):
         text = "- [A](/reference/CAL1)\n- [B](/reference/CAL2)\n- [C](/reference/CAL3)"
         assert chat_service._with_papers(text, ["CGD links 167 papers ..."]) == text
+
+
+def test_generic_paper_link_labels_get_citations(monkeypatch):
+    monkeypatch.setattr(chat_tools, "reference_labels", lambda db, ids: {
+        "CAL0000270529": "Goerlich et al. 2026, PMID 42141906"})
+    response = chat_service.ChatResponse(reply="Wor2 and Bcr1. PMID 42141906 - [link](/reference/CAL0000270529)",
+                                         model="m")
+    assert chat_service._with_reference_labels(None, response).reply == (
+        "Wor2 and Bcr1. PMID 42141906 - [Goerlich et al. 2026, PMID 42141906](/reference/CAL0000270529)")
+
+
+def test_a_gene_looked_up_under_several_names_is_one_source(enabled, monkeypatch):
+    def run(db, name, args):
+        link = f"/locus/{args['gene']}"
+        return json.dumps({"Candida albicans SC5314": {"gene_name": "BCR1", "link": link}}), []
+
+    monkeypatch.setattr(chat_tools, "run_tool_with_tables", run)
+    scripted_model(monkeypatch, [
+        {"content": "", "tool_calls": [tool_call("get_gene", {"gene": "BCR1"}),
+                                       tool_call("get_gene", {"gene": "CR_06440C_A"}, "c2")]},
+        {"content": "BCR1 is a factor."}])
+    sources = chat_service.chat(None, ask("What is BCR1?")).sources
+    assert [s.label for s in sources].count("BCR1 gene summary") == 1
