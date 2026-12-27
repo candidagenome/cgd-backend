@@ -766,8 +766,8 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
                 and not any(t.name == "get_regulation" for t in used) else None)
     if both:
         # "genes ... that are also ...": the genes whose descriptions mention all the words, written by the server
-        drop = {both["source_title"], both.pop("second_title", None)}
-        tables = [both] + [t for t in tables if t.get("title") not in drop]
+        both.pop("second_title", None)
+        tables = [both]  # the overlap alone: the model's other gene lists are not part of the answer
         reply = _compose_list_answer(both)
     elif tf_table:
         # "Which transcription factors ... biofilm formation": the process's genes described as transcription

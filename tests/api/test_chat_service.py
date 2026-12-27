@@ -2172,7 +2172,8 @@ def test_two_lists_of_a_both_sets_question_are_intersected(enabled, monkeypatch)
     oxidative = gene_list("Genes annotated to response to oxidative stress (GO:0006979) or its child terms", 110,
                           ["CAP1", "PHO84", "NDT80"])
     hyphal = gene_list("Genes annotated to hyphal growth (GO:0030448)", 112, ["NDT80", "CDC42", "PHO84"])
-    calls = iter([("{}", [oxidative]), ("{}", [hyphal])])
+    extra = gene_list("Genes whose description mentions oxidative or hyphal", 477, ["CAP1", "HWP1", "TSA1", "X", "Y"])
+    calls = iter([("{}", [oxidative]), ("{}", [hyphal, extra])])
     monkeypatch.setattr(chat_tools, "run_tool_with_tables", lambda db, name, args: next(calls))
     scripted_model(monkeypatch, [
         {"content": "", "tool_calls": [tool_call("genes_with_go_term", {"goid": "GO:0006979"}),
