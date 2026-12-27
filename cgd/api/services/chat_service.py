@@ -1005,8 +1005,8 @@ def _final_answer(messages: list[dict], tools: list[dict]) -> Optional[str]:
     return content
 
 
-# Lookups that search CGD's site and help pages rather than return genes' data
-SITE_SEARCH_TOOLS = {"search_cgd", "search_help"}
+# Lookups that return no gene list: site and help searches, and a GO term's name, definition and gene count
+SITE_SEARCH_TOOLS = {"search_cgd", "search_help", "get_go_term"}
 GENE_LIST_QUESTION_RE = re.compile(r"\b(?:which|what) (?:[\w-]+ ){0,4}genes?\b|\bgenes? (?:involved|associated|"
                                    r"required|needed|linked|related)\b|\blist (?:the |all )?genes\b", re.IGNORECASE)
 SPECIES_WORD_RE = re.compile(r"\b(auris|glabrata|parapsilosis|tropicalis|dubliniensis)\b", re.IGNORECASE)

@@ -1794,6 +1794,13 @@ class TestServerListForSearchOnlyAnswers:
         assert result.reply.startswith("*Candida albicans* has 409 genes") and "CaPDE2" not in result.reply
         assert [t.name for t in result.tools_used] == ["search_cgd", "find_genes"]
 
+    def test_a_go_term_lookup_alone_still_gets_the_server_list(self, enabled, monkeypatch):
+        reply = ("CGD's search returns papers naming genes:\n- adenylyl cyclase - required for hyphal growth\n"
+                 "- VH1 family-related protein phosphatase - derepressed hyphal growth")
+        result = self.run(monkeypatch, [tool_call("search_cgd", {"query": "hyphal growth"}),
+                                        tool_call("get_go_term", {"goid": "GO:0000902"}, "c2")], reply)
+        assert result.reply.startswith("*Candida albicans* has 409 genes") and "VH1" not in result.reply
+
     def test_answers_from_other_lookups_stay(self, enabled, monkeypatch):
         reply = "Orthologs of ERG11: CaERG11."
         result = self.run(monkeypatch, [tool_call("get_orthologs", {"gene": "ERG11"})], reply,
