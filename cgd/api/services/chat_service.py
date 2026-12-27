@@ -180,10 +180,11 @@ GO_CLOSER_RE = re.compile(r"^\s*(?:These (?:GO )?(?:terms|annotations)|Together|
 GO_HEADING_RE = re.compile(r"^\s*(?:#{1,6}\s*)?[*_]*\s*(?:GO annotations?|Gene Ontology(?: \(GO\))?(?: annotations?)?|"
                            r"Biological process(?:es)?|Molecular functions?|Cellular components?)\s*[*_:]*\s*$",
                            re.IGNORECASE)
+# A line of the model's own that only points to the GO tab ("(These are a subset of ... on the EFG1 GO tab.)")
+GO_TAB_POINTER_RE = re.compile(r"^\s*\(?[^()\n]*\bGO tab\b[^()\n]*\)?\.?\s*$", re.IGNORECASE)
 # A question asking for the transcription factors among a process's genes, and descriptions that say so
 TF_QUESTION_RE = re.compile(r"\btranscription(?:al)? (?:factors?|regulators?)\b", re.IGNORECASE)
-TF_DESCRIPTION_RE = re.compile(r"\btranscription(?:al)? (?:factor|activator|repressor|regulator)|\bbZIP\b|"
-                               r"\bbHLH\b|zinc (?:finger|cluster)|Zn\(II\)2Cys6", re.IGNORECASE)
+TF_DESCRIPTION_RE = chat_tools.TF_DESCRIPTION_RE
 TF_SEARCH_WORDS_RE = re.compile(r"\b(?:transcription(?:al)?|factors?|regulators?|regulat(?:e|es|ing|ion)|"
                                 r"TFs?)\b", re.IGNORECASE)
 # A question about a gene's papers
@@ -779,7 +780,7 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
         cached = answer_cache.get(cache_key)
         if cached is not None:
             return cached.model_copy(update={"cached": True})
-    response = _answer(db, history)
+    response = _with_fallback_list(db, _answer(db, history), history[-1].content)
     if cache_key and response.reply not in (NO_ANSWER, UNFINISHED):
         answer_cache.set(cache_key, response, settings.chat_cache_seconds)
     return response
@@ -867,6 +868,10 @@ def _transcription_factor_table(tables: list[dict]) -> Optional[dict]:
     The genes of a GO list whose CGD description calls them transcription factors (or names a transcription
     factor family), as a list of its own with opening, intro and example bullets; None without a GO list.
     """
+    done = next((t for t in tables if re.search(r"has [\d,]+ transcription factors? among", t.get("opening") or "")),
+                None)
+    if done:  # a description search that already kept only the transcription factors
+        return {**done, "source_title": done["title"]}
     source = next((t for t in tables if t.get("opening") and ("annotated to the GO process" in t["opening"]
                                                               or "whose CGD descriptions mention" in t["opening"])),
                   None)
@@ -876,8 +881,7 @@ def _transcription_factor_table(tables: list[dict]) -> Optional[dict]:
     rows = [r for r in source["rows"] if TF_DESCRIPTION_RE.search(r.get("description") or "")]
     count = f"at least {len(rows):,}" if len(source["rows"]) < source["total"] else f"{len(rows):,}"
     count += " transcription factor" if len(rows) == 1 else " transcription factors"
-    which = ("genes whose CGD description calls them transcription factors or names a transcription factor "
-             "family")
+    which = chat_tools.TF_WHICH
     term = re.search(r"annotated to the GO process (\[[^\]]+\]\(/go/[^)]+\))( or its child terms)?",
                      source["opening"])
     words = re.search(r"whose CGD descriptions mention (.+?)[;.]", source["opening"])
@@ -915,7 +919,7 @@ def _with_go_block(text: str, blocks: Optional[list[str]]) -> str:
     drop = set()
     for i, line in enumerate(lines):
         if (LIST_ITEM_RE.match(line) and re.search(r"\]\(/go/|\bGO:\d", line) or GO_CLOSER_RE.match(line)
-                or GO_HEADING_RE.match(line)):
+                or GO_HEADING_RE.match(line) or GO_TAB_POINTER_RE.match(line)):
             drop.add(i)
     for i in sorted(drop):  # the model's line introducing its term list
         j = i - 1
@@ -998,6 +1002,35 @@ def _final_answer(messages: list[dict], tools: list[dict]) -> Optional[str]:
     return content
 
 
+GENE_LIST_QUESTION_RE = re.compile(r"\b(?:which|what) (?:[\w-]+ ){0,4}genes?\b|\bgenes? (?:involved|associated|"
+                                   r"required|needed|linked|related)\b|\blist (?:the |all )?genes\b", re.IGNORECASE)
+SPECIES_WORD_RE = re.compile(r"\b(auris|glabrata|parapsilosis|tropicalis|dubliniensis)\b", re.IGNORECASE)
+
+
+def _with_fallback_list(db: Session, response: ChatResponse, question: str) -> ChatResponse:
+    """
+    A "which genes ..." question the model left unanswered without fetching any gene list (it spent its lookups on
+    site searches): the server runs the gene search on the question's own words and answers with that list.
+    """
+    if response.reply not in (UNFINISHED, NO_ANSWER) or response.tables or not GENE_LIST_QUESTION_RE.search(question):
+        return response
+    species = SPECIES_WORD_RE.search(question)
+    args = {"keywords": question, **({"organism": species.group(1).lower()} if species else {})}
+    if TF_QUESTION_RE.search(question):
+        args["keywords"] = TF_SEARCH_WORDS_RE.sub(" ", question)
+        args["transcription_factors"] = True
+    _, tables = chat_tools.run_tool_with_tables(db, "find_genes", args)
+    first = next((t for t in tables if t.get("opening") and t.get("examples")), None)
+    if not first:
+        return response
+    for table in tables:
+        table.pop("source_title", None)
+    sources = list(response.sources) + [Source(label=f"gene description search: {args['keywords'].strip()}")]
+    return response.model_copy(update={
+        "reply": _compose_list_answer(first), "tables": [GeneTable(**t) for t in tables[:MAX_TABLES]],
+        "tools_used": list(response.tools_used) + [ToolUse(name="find_genes", arguments=args)], "sources": sources})
+
+
 def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     messages: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
     recent = history[-MAX_HISTORY_MESSAGES:]
@@ -1055,6 +1088,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
                     # The server picks the transcription factors from the list, so search the process alone
                     rest = TF_SEARCH_WORDS_RE.sub(" ", args["keywords"]).split()
                     args["keywords"] = " ".join(rest) or args["keywords"]
+                    args["transcription_factors"] = True  # the filter runs in the search, so counts are exact
             used.append(ToolUse(name=name, arguments=args))
             result, new_tables = chat_tools.run_tool_with_tables(db, name, args)
             if name == "get_go_annotations" and args.get("gene") and GO_QUESTION_RE.search(question):

@@ -374,10 +374,24 @@ def _term_words(term: str) -> list[str]:
     return list(dict.fromkeys(w for w in words if len(w) >= 5 and w not in GENERIC_TERM_WORDS))
 
 
-def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit: int = 15) -> dict:
+# Descriptions that call a gene a transcription factor or name a transcription factor family (as SQL LIKE patterns,
+# lowercase, and as a regular expression)
+TF_LIKE_PATTERNS = ("%transcription factor%", "%transcriptional activator%", "%transcriptional repressor%",
+                    "%transcriptional regulator%", "%transcription activator%", "%transcription repressor%",
+                    "%transcription regulator%", "%bzip%", "%bhlh%", "%zinc finger%", "%zinc cluster%",
+                    "%zn(ii)2cys6%", "%zn(2)-cys(6)%", "%zn[2]-cys[6]%", "%zn2cys6%")
+TF_DESCRIPTION_RE = re.compile(r"transcription(?:al)? (?:factor|activator|repressor|regulator)|\bbZIP\b|\bbHLH\b|"
+                               r"zinc (?:finger|cluster)|Zn\(II\)2Cys6|Zn\(2\)-Cys\(6\)|Zn\[2\]-Cys\[6\]|Zn2Cys6",
+                               re.IGNORECASE)
+TF_WHICH = "genes whose CGD description calls them transcription factors or names a transcription factor family"
+
+
+def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit: int = 15,
+               transcription_factors: bool = False) -> dict:
     """
     Genes of one species whose description contains the keywords (default C. albicans): those matching more
-    keywords first, then the most-studied (most papers in CGD's literature guide).
+    keywords first, then the most-studied (most papers in CGD's literature guide). With transcription_factors (set
+    by the server for "which transcription factors ..." questions), only the transcription factors among them.
     """
     organism_no = _organism_no(organism)
     if organism_no is None:
@@ -402,6 +416,9 @@ def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit
                         ~func.upper(Feature.feature_name).like("ORF19.%"),
                         ~func.upper(Feature.feature_name).like("ORF21.%"),
                         or_(*[func.lower(Feature.headline).like(f"%{w}%") for w in stems])))
+    if transcription_factors:
+        all_matches = matching.count()
+        matching = matching.filter(or_(*[func.lower(Feature.headline).like(p) for p in TF_LIKE_PATTERNS]))
     rows = matching.limit(FIND_GENES_MAX).all()
     total = matching.count() if len(rows) == FIND_GENES_MAX else len(rows)
     papers = _paper_counts(db, [r.feature_no for r in rows])
@@ -410,14 +427,18 @@ def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit
                                          r.feature_name))
     organism_name = db.query(Organism.organism_name).filter(Organism.organism_no == organism_no).scalar()
     species = " ".join((organism_name or "").split()[:2])
-    title = f"Genes whose description mentions {' or '.join(words)}"
+    title = f"{'Transcription factors' if transcription_factors else 'Genes'} whose description mentions " \
+            f"{' or '.join(words)}"
     if total > len(rows):
         title += f" (the first {FIND_GENES_MAX:,} of {total:,} matches)"
     table = _gene_table(db, title, organism_name,
                         [{"feature_name": r.feature_name, "gene": r.gene_name, "description": r.headline or ""}
                          for r in ranked])
     opening = f"*{species}* has {total:,} genes whose CGD descriptions mention {' or '.join(words)}"
-    if len(stems) > 1:
+    if transcription_factors:
+        opening = (f"*{species}* has {total:,} transcription factor{'' if total == 1 else 's'} among the "
+                   f"{all_matches:,} genes whose CGD descriptions mention {' or '.join(words)}: {TF_WHICH}.")
+    elif len(stems) > 1:
         # Any one word matches broadly ("resistance" alone: oxidative stress resistance): say how many have them all
         every = (sum(all(w in (r.headline or "").lower() for w in stems) for r in rows) if total == len(rows)
                  else matching.filter(and_(*[func.lower(Feature.headline).like(f"%{w}%") for w in stems])).count())
@@ -1321,12 +1342,16 @@ def run_tool(db: Session, name: str, arguments: dict) -> str:
     return run_tool_with_tables(db, name, arguments)[0]
 
 
+# Arguments the server adds to a lookup that the model is not offered
+SERVER_ARGUMENTS = {"find_genes": {"transcription_factors"}}
+
+
 def run_tool_with_tables(db: Session, name: str, arguments: dict) -> tuple[str, list[dict]]:
     """Run one tool: its result as JSON text for the model, and the gene tables it made for the page."""
     if name not in TOOLS:
         return json.dumps({"error": f"Unknown tool {name}"}), []
     func, spec = TOOLS[name]
-    allowed = set(spec["parameters"]["properties"])
+    allowed = set(spec["parameters"]["properties"]) | SERVER_ARGUMENTS.get(name, set())
     kwargs = {k: v for k, v in (arguments or {}).items() if k in allowed and v not in (None, "")}
     cache_key = (name, json.dumps(kwargs, sort_keys=True, default=str).lower())
     cached = tool_cache.get(cache_key)

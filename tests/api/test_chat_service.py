@@ -1711,3 +1711,54 @@ def test_transcription_factors_of_a_description_search(enabled, monkeypatch):
 
 def test_zero_width_spaces_go():
     assert chat_service._clean_reply("CG\u200bD\u2019s description", set()) == "CGD\u2019s description"
+
+
+def test_tf_description_patterns_cover_zinc_cluster_spellings():
+    for text in ("Zn(2)-Cys(6) transcriptional activator", "Zn[2]-Cys[6] protein", "Zn(II)2Cys6 protein",
+                 "bZIP protein", "Putative zinc cluster protein"):
+        assert chat_tools.TF_DESCRIPTION_RE.search(text)
+    assert not chat_tools.TF_DESCRIPTION_RE.search("Cell wall adhesin")
+
+
+def test_a_go_tab_pointer_line_goes_with_the_go_block():
+    block = "**GO annotations of EFG1:** 2 process terms; all are on its [GO tab](/x)."
+    reply = ("EFG1 is a factor.\n\n**Main GO processes:** [a](/go/1).\n\n"
+             "(These are a subset of the full set of GO annotations displayed on the EFG1 GO tab.)")
+    assert chat_service._with_go_block(reply, [block]) == f"EFG1 is a factor.\n\n{block}"
+
+
+def test_an_unanswered_gene_list_question_gets_the_server_search(enabled, monkeypatch):
+    table = {"title": "Genes whose description mentions hyphal or development", "organism": "Candida albicans",
+             "total": 409, "columns": [{"field": "gene", "header": "Gene"}], "rows": [], "workbench": None,
+             "opening": "*Candida albicans* has 409 genes whose CGD descriptions mention hyphal or development.",
+             "examples_intro": "Examples:", "examples": ["- [CRK1](/locus/C2_04930C_A) - kinase"]}
+    ran = []
+
+    def run(db, name, args):
+        ran.append((name, dict(args)))
+        return ("{}", [table]) if name == "find_genes" else ("{}", [])
+
+    monkeypatch.setattr(chat_tools, "run_tool_with_tables", run)
+    looping = {"content": "", "tool_calls": [tool_call("search_cgd", {"query": "hyphal development"})]}
+    scripted_model(monkeypatch, [looping] * chat_service.MAX_TOOL_ROUNDS + [{"content": ""}, {"content": ""}])
+    result = chat_service.chat(None, ask("Which genes are involved in hyphal development in Candida albicans?"))
+    assert ran[-1][0] == "find_genes"
+    assert result.reply == ("*Candida albicans* has 409 genes whose CGD descriptions mention hyphal or development."
+                            "\n\nExamples:\n- [CRK1](/locus/C2_04930C_A) - kinase")
+    assert [t.title for t in result.tables] == [table["title"]]
+
+
+def test_a_transcription_factor_search_table_shows_once(enabled, monkeypatch):
+    table = {"title": "Transcription factors whose description mentions biofilm", "organism": "Candida albicans",
+             "total": 6, "columns": [{"field": "gene", "header": "Gene"}], "workbench": None,
+             "rows": [{"gene": f"TF{i}", "link": f"/locus/X{i}", "description": "Transcription factor"}
+                      for i in range(6)],
+             "opening": "*Candida albicans* has 6 transcription factors among the 9 genes whose CGD descriptions "
+                        "mention biofilm: genes.", "examples_intro": "Examples:", "examples": ["- [TF0](/locus/X0)"]}
+    monkeypatch.setattr(chat_tools, "run_tool_with_tables", lambda db, name, args: ("{}", [table]))
+    scripted_model(monkeypatch, [
+        {"content": "", "tool_calls": [tool_call("find_genes", {"keywords": "biofilm transcription factor"})]},
+        {"content": "Many."}])
+    result = chat_service.chat(None, ask("Which transcription factors regulate biofilm formation?"))
+    assert [t.title for t in result.tables] == [table["title"]]
+    assert result.reply.startswith("*Candida albicans* has 6 transcription factors among the 9 genes")
