@@ -859,12 +859,14 @@ def go_block(db: Session, gene: str, organism: Optional[str] = None) -> Optional
     return "\n".join(lines)
 
 
-def papers_block(db: Session, gene: str, organism: Optional[str] = None, count: int = 5) -> Optional[str]:
+def papers_block(db: Session, gene: str, organism: Optional[str] = None, count: int = 5,
+                 topic: Optional[list[str]] = None) -> Optional[str]:
     """
     A gene's paper count, literature page and most recent papers, written for an answer to "what papers ...":
-    C. albicans (or the species asked about) when the gene is in several species.
+    C. albicans (or the species asked about) when the gene is in several species. With ``topic`` words (from "BCR1
+    and biofilm formation"), only papers whose title has one of them (word stems), searched among the newest 25.
     """
-    found = get_references(db, gene, organism, limit=count)
+    found = get_references(db, gene, organism, limit=25 if topic else count)
     if not isinstance(found, dict) or found.get("error") or not found:
         return None
     org = next((o for o in found if o.startswith("Candida albicans")), next(iter(found)))
@@ -872,9 +874,17 @@ def papers_block(db: Session, gene: str, organism: Optional[str] = None, count: 
     if not d.get("reference_count"):
         return None
     name = gene.upper()
+    papers = d["recent_papers"]
+    lead = "The most recent:"
+    if topic:
+        stems = [_stem(w.lower()) for w in topic]
+        papers = [p for p in papers if any(st in (p.get("citation") or "").lower() for st in stems)][:count]
+        if not papers:
+            return None
+        lead = f"The most recent with {' or '.join(topic)} in the title:"
     lines = [f"CGD links {d['reference_count']:,} papers to {name}; all are on its "
-             f"[literature page]({d['literature_page']}). The most recent:"]
-    for paper in d["recent_papers"]:
+             f"[literature page]({d['literature_page']}). {lead}"]
+    for paper in papers[:count]:
         match = re.match(r"(.+?) \((\d{4})\) (.*)", paper.get("citation") or "")
         label = f"{match.group(1)} {match.group(2)}" if match else (paper.get("citation") or "")
         label += f", PMID {paper['pmid']}" if paper.get("pmid") else ""

@@ -1115,6 +1115,22 @@ def _with_go_block(text: str, blocks: Optional[list[str]]) -> str:
     return "\n\n".join(part for part in (lead, blocks[0], cites) if part)
 
 
+# Words of a papers question that are not its topic ("What are the five most recent publications in CGD ...")
+PAPER_QUESTION_FILLER = {"what", "which", "are", "the", "five", "ten", "three", "most", "recent", "latest", "newest",
+                         "publications", "publication", "papers", "paper", "references", "literature", "articles",
+                         "studies", "cgd", "related", "relating", "about", "and", "gene", "genes", "please", "include",
+                         "titles", "title", "years", "year", "publication", "pubmed", "ids", "pmids", "with", "their",
+                         "support", "supporting", "function", "candida", "albicans", "list", "show", "give", "for",
+                         "that", "this", "does", "have", "has", "been", "reported", "describe", "describing", "its"}
+
+
+def _paper_topic(question: str, gene: str) -> Optional[list[str]]:
+    """The topic words of a papers question beside the gene ("BCR1 and biofilm formation" -> biofilm, formation)."""
+    words = [w for w in re.findall(r"[a-z][a-z-]{3,}", question.lower())
+             if w not in PAPER_QUESTION_FILLER and w != gene.lower()]
+    return words or None
+
+
 def _with_papers(text: str, papers: Optional[list[str]]) -> str:
     """
     A "what papers ..." answer about one gene ends with the server's paper count, literature page and most recent
@@ -1122,6 +1138,8 @@ def _with_papers(text: str, papers: Optional[list[str]]) -> str:
     """
     if not papers or len(papers) != 1:
         return text
+    if len(set(re.findall(r"\]\((/reference/[^)\s]+)\)", text))) >= 3:
+        return text  # the model listed papers of its own (e.g. those on the topic asked about)
     paths = re.findall(r"\]\((/reference/[^)\s]+)\)", papers[0])
     if paths and sum(p in text for p in paths) * 2 > len(paths):
         return text
@@ -1344,7 +1362,8 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
                 if block and block not in go_blocks:
                     go_blocks.append(block)
             if name == "get_references" and args.get("gene") and PAPERS_QUESTION_RE.search(question):
-                block = chat_tools.papers_block(db, str(args["gene"]), args.get("organism"))
+                block = chat_tools.papers_block(db, str(args["gene"]), args.get("organism"),
+                                                topic=_paper_topic(question, str(args["gene"])))
                 if block and block not in papers:
                     papers.append(block)
             links.update(TOOL_LINK_RE.findall(result))
@@ -1360,7 +1379,9 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
             intros.update(json.loads(f'"{x}"') for x in EXAMPLES_INTRO_RESULT_RE.findall(result))
             _collect_tables(tables, new_tables, links, gene_links)
             known_ids.update(i.lower() for i in SYSTEMATIC_ID_RE.findall(result + json.dumps(new_tables)))
-            sources += [s for s in chat_tools.sources(name, args, result) if s not in sources]
+            # Each source once (the model may look a gene up several times, and alias lookups repeat it)
+            sources += [s for s in chat_tools.sources(name, args, result)
+                        if (s["label"], s["link"]) not in {(x["label"], x["link"]) for x in sources}]
             messages.append({"role": "tool", "tool_call_id": call.get("id") or f"call_{len(used)}_{i}",
                              "name": name, "content": result})
 

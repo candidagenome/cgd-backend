@@ -1480,7 +1480,7 @@ class TestGeneAnswerExtras:
         monkeypatch.setattr(chat_tools, "run_tool_with_tables", run_tool)
         scripted_model(monkeypatch, [{"content": "", "tool_calls": [tool_call("get_gene", {"gene": "EFG1"})]},
                                      {"content": "Papers."}])
-        monkeypatch.setattr(chat_tools, "papers_block", lambda db, gene, organism=None: (
+        monkeypatch.setattr(chat_tools, "papers_block", lambda db, gene, organism=None, topic=None: (
             "CGD links 612 papers to EFG1; all are on its [literature page](/locus/EFG1?tab=literature). "
             "The most recent:\n- [Ku M et al. 2026, PMID 1](/reference/CAL1) - A title"))
         reply = chat_service.chat(None, ask("What publications support the function of the EFG1 gene?")).reply
@@ -2064,3 +2064,24 @@ def test_a_conservation_question_keeps_the_genes_with_orthologs(monkeypatch):
     assert out.tables[0].columns[-1].header == "C. parapsilosis ortholog"
     # a question naming only the list's own species is left alone
     assert chat_service._with_conservation(None, response, "Which C. albicans biofilm genes are conserved?") is response
+
+
+class TestPaperQuestions:
+    def test_topic_words_of_a_papers_question(self):
+        q = ("What are the five most recent publications in CGD related to BCR1 and biofilm formation? Please include "
+             "titles, publication years, and PubMed IDs.")
+        assert chat_service._paper_topic(q, "BCR1") == ["biofilm", "formation"]
+        assert chat_service._paper_topic("What publications support the function of the EFG1 gene?", "EFG1") is None
+
+    def test_the_paper_block_keeps_papers_on_the_topic(self, monkeypatch):
+        papers = [{"citation": "Haroun M et al. (2026) Avian Candidiasis: A Review. Vet", "pmid": 1, "link": "/r/1"},
+                  {"citation": "Goerlich K (2026) Biofilm regulators Wor3 and Bcr1. G3", "pmid": 2, "link": "/r/2"}]
+        monkeypatch.setattr(chat_tools, "get_references", lambda db, gene, organism=None, limit=5: {
+            "Candida albicans SC5314": {"reference_count": 167, "literature_page": "/locus/BCR1?tab=literature",
+                                        "recent_papers": papers}})
+        block = chat_tools.papers_block(None, "BCR1", topic=["biofilm", "formation"])
+        assert "Avian" not in block and "PMID 2" in block and "biofilm or formation in the title" in block
+
+    def test_no_server_paper_block_when_the_model_listed_papers(self):
+        text = "- [A](/reference/CAL1)\n- [B](/reference/CAL2)\n- [C](/reference/CAL3)"
+        assert chat_service._with_papers(text, ["CGD links 167 papers ..."]) == text
