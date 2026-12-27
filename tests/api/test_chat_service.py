@@ -1641,3 +1641,73 @@ def test_a_quoted_description_loses_its_trailing_ellipsis():
     reply = "Hwp1 is described as a \u201cHyphal cell wall protein; host transglutaminase substrate; \u2026\u201d."
     assert chat_service._tidy_gene_prose(reply) == (
         "Hwp1 is described as a \u201cHyphal cell wall protein; host transglutaminase substrate\u201d.")
+
+
+class TestGoBlockAndTranscriptionFactors:
+    def test_go_block_counts_aspects_and_lists_terms(self, monkeypatch):
+        terms = [{"term": f"t{i}", "link": f"/go/GO:{i}", "evidence": ["IMP"]} for i in range(10)]
+        monkeypatch.setattr(chat_tools, "get_go_annotations", lambda db, gene, organism=None: {
+            "Candida albicans SC5314": {"go_page": "/locus/EFG1?tab=go", "biological_process": terms,
+                                        "molecular_function": terms[:1], "cellular_component": []}})
+        block = chat_tools.go_block(None, "efg1")
+        assert block.split("\n")[0] == ("**GO annotations of EFG1:** 10 process terms, 1 function term, "
+                                        "0 component terms; all are on its [GO tab](/locus/EFG1?tab=go).")
+        assert block.split("\n")[1].endswith("[t7](/go/GO:7) (IMP), and 2 more")
+        assert block.split("\n")[2] == "- **Function:** [t0](/go/GO:0) (IMP)"
+
+    def test_go_block_replaces_the_model_list_and_main_go_line(self):
+        block = "**GO annotations of EFG1:** 3 process terms; all are on its [GO tab](/x).\n- **Process:** [a](/go/1)"
+        reply = ("EFG1 is a factor.\n\n**GO annotations**\n\n*Biological process*\n\n**Main GO processes:** [a](/go/1)."
+                 "\n\nAdditional GO annotations include:\n\n"
+                 "- [b](/go/GO:2) - evidence: IMP\n- [c](/go/GO:3) - evidence: IGI\n\n"
+                 "These GO terms reflect EFG1's involvement in morphology.")
+        assert chat_service._with_go_block(reply, [block]) == f"EFG1 is a factor.\n\n{block}"
+
+    def test_transcription_factors_of_a_go_list(self):
+        rows = [{"gene": "ALS3", "systematic_name": "CR_1", "link": "/locus/CR_1", "description": "Cell wall adhesin"},
+                {"gene": "BCR1", "systematic_name": "CR_2", "link": "/locus/CR_2",
+                 "description": "Transcription factor; regulates biofilm formation"},
+                {"gene": "EFG1", "systematic_name": "CR_3", "link": "/locus/CR_3", "description": "bHLH protein"}]
+        source = {"title": "Genes annotated to biofilm formation (GO:0042710) or its child terms", "rows": rows,
+                  "total": 3, "workbench": "/gene-list-workbench?go=GO:0042710", "examples_intro": "Examples:",
+                  "opening": "*Candida albicans* has 3 genes annotated to the GO process [biofilm formation "
+                             "(GO:0042710)](/go/GO:0042710) or its child terms."}
+        table = chat_service._transcription_factor_table([source])
+        assert [r["gene"] for r in table["rows"]] == ["BCR1", "EFG1"] and table["workbench"] is None
+        assert table["opening"].startswith("*Candida albicans* has 2 transcription factors annotated to the GO "
+                                           "process [biofilm formation (GO:0042710)](/go/GO:0042710) or its child "
+                                           "terms (of the 3 genes annotated to it)")
+        answer = chat_service._compose_list_answer(table)
+        assert chat_service.GO_PROCESS_NOTE in answer
+        assert "- [BCR1](/locus/CR_2) (CR_2) - Transcription factor" in answer
+
+
+def test_transcription_factors_of_a_description_search(enabled, monkeypatch):
+    rows = [{"gene": "BCR1", "systematic_name": "CR_2", "link": "/locus/CR_2",
+             "description": "Transcription factor; biofilm"}] + [
+        {"gene": f"ALS{i}", "systematic_name": f"CR_{i}0", "link": f"/locus/CR_{i}0", "description": "Adhesin; biofilm"}
+        for i in range(5)]
+    table = {"title": "Genes whose description mentions biofilm", "rows": rows, "total": 6, "workbench": None,
+             "columns": [{"field": "gene", "header": "Gene"}], "organism": "Candida albicans SC5314",
+             "examples_intro": "Examples:", "examples": ["- x"],
+             "opening": "*Candida albicans* has 2 genes whose CGD descriptions mention biofilm."}
+    searched = []
+
+    def run(db, name, args):
+        searched.append(args["keywords"])
+        return "{}", [table]
+
+    monkeypatch.setattr(chat_tools, "run_tool_with_tables", run)
+    scripted_model(monkeypatch, [
+        {"content": "", "tool_calls": [tool_call("find_genes", {"keywords": "biofilm transcription factor"})]},
+        {"content": "Many genes."}])
+    result = chat_service.chat(None, ask("Which transcription factors regulate biofilm formation?"))
+    assert searched == ["biofilm"]
+    assert result.reply.startswith("*Candida albicans* has 1 transcription factor among the 6 genes whose CGD "
+                                   "descriptions mention biofilm")
+    assert [r["gene"] for r in result.tables[0].rows] == ["BCR1"]
+    assert result.tables[0].title == "Transcription factors whose description mentions biofilm"
+
+
+def test_zero_width_spaces_go():
+    assert chat_service._clean_reply("CG\u200bD\u2019s description", set()) == "CGD\u2019s description"

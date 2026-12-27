@@ -114,7 +114,8 @@ OFF_TOPIC_REPLY = "I can only answer questions about the data in CGD."
 # Typographic dashes and non-breaking hyphens/spaces models write become a plain "-" and space, so answers
 # read like the rest of CGD and copied text (gene names, "single-species") searches as typed
 PLAIN_CHARACTERS = str.maketrans({"\u2014": "-", "\u2013": "-", "\u2011": "-", "\u2010": "-",
-                                  "\u202f": " ", "\u00a0": " "})
+                                  "\u202f": " ", "\u00a0": " ", "\u200b": None, "\u200c": None, "\u200d": None,
+                                  "\ufeff": None})
 # Replies shown when the model gave no answer; never cached, so the next asker gets a fresh try
 NO_ANSWER = "Sorry, I have no answer for that."
 UNFINISHED = "Sorry, I could not finish that answer."
@@ -170,6 +171,21 @@ MD_LINK_PART_RE = re.compile(r"\[[^\]\n]*\]\([^)\s]+\)")
 # A line holding only a link to a gene page, which the model adds after a gene answer ("[ERG11](/locus/C5_00660C_A)")
 LOCUS_LINK_LINE_RE = re.compile(r"^[ \t]*\[[^\]\n]+\]\(/locus/[^)\s]+\)[ \t]*(?:\([^)\n]{0,30}\)|-[^\n]{0,30})?"
                                 r"[ \t]*\.?[ \t]*(?:\n|$)", re.MULTILINE)
+# A question about a gene's GO annotations ("GO" in capitals, or spelled out)
+GO_QUESTION_RE = re.compile(r"(?:\bGO\b|(?i:\bgene ontology\b))")
+# The model's own closing summary of a gene's GO terms
+GO_CLOSER_RE = re.compile(r"^\s*(?:These (?:GO )?(?:terms|annotations)|Together|Taken together|Overall|Thus|"
+                          r"In summary)\b", re.IGNORECASE)
+# The model's own heading over its GO list ("**GO annotations**", "*Biological process*")
+GO_HEADING_RE = re.compile(r"^\s*(?:#{1,6}\s*)?[*_]*\s*(?:GO annotations?|Gene Ontology(?: \(GO\))?(?: annotations?)?|"
+                           r"Biological process(?:es)?|Molecular functions?|Cellular components?)\s*[*_:]*\s*$",
+                           re.IGNORECASE)
+# A question asking for the transcription factors among a process's genes, and descriptions that say so
+TF_QUESTION_RE = re.compile(r"\btranscription(?:al)? (?:factors?|regulators?)\b", re.IGNORECASE)
+TF_DESCRIPTION_RE = re.compile(r"\btranscription(?:al)? (?:factor|activator|repressor|regulator)|\bbZIP\b|"
+                               r"\bbHLH\b|zinc (?:finger|cluster)|Zn\(II\)2Cys6", re.IGNORECASE)
+TF_SEARCH_WORDS_RE = re.compile(r"\b(?:transcription(?:al)?|factors?|regulators?|regulat(?:e|es|ing|ion)|"
+                                r"TFs?)\b", re.IGNORECASE)
 # A question about a gene's papers
 PAPERS_QUESTION_RE = re.compile(r"\b(?:papers?|publications?|references?|literature|articles?|citations?|cited|"
                                 r"studies)\b", re.IGNORECASE)
@@ -719,11 +735,23 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
               references: Optional[dict] = None, main_go: Optional[set] = None,
               openings: Optional[set] = None, intros: Optional[set] = None,
               known_ids: Optional[set] = None, papers: Optional[list[str]] = None,
-              extras: Optional[set] = None) -> ChatResponse:
+              extras: Optional[set] = None, go_blocks: Optional[list[str]] = None,
+              question: str = "") -> ChatResponse:
     # A Main GO line belongs to an answer about one gene, not to a gene list or regulation answer with a table
     reply = _clean_reply(content, links, gene_links, references, None if tables else main_go, known_ids)
-    if tables and any(t.name in GENE_LIST_TOOLS for t in used):
+    tf_table = (_transcription_factor_table(tables) if tables and TF_QUESTION_RE.search(question)
+                and not any(t.name == "get_regulation" for t in used) else None)
+    if tf_table:
+        # "Which transcription factors ... biofilm formation": the process's genes described as transcription
+        # factors, written by the server (the model's answer is about the whole list)
+        tables = [tf_table] + [t for t in tables if t.get("title") != tf_table["source_title"]]
+        reply = _compose_list_answer(tf_table)
+    elif tables and any(t.name in GENE_LIST_TOOLS for t in used):
         reply = _tidy_list_answer(reply, openings or set(), intros, tables=tables)
+        if not reply.strip():
+            # No answer from the model (or one giving no count with several lists): the first list's own
+            first = next((t for t in tables if t.get("opening") and t.get("examples")), None)
+            reply = _compose_list_answer(first) if first else reply
     elif tables and openings:
         # A regulation lookup: tidied as a gene list only when the answer gives its count (a list answer)
         tidied = _tidy_list_answer(reply, openings, intros, tables=tables, require_opening=True)
@@ -732,7 +760,10 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
         reply = _drop_gene_link_lines(_tidy_emphasis(reply))
         reply = _tidy_gene_prose(reply)
         reply = _with_gene_facts(reply, extras)
+        reply = _with_go_block(reply, go_blocks)
         reply = _with_papers(reply, papers)
+    for table in tables:
+        table.pop("source_title", None)
     return ChatResponse(reply=reply or fallback,
                         tools_used=used,
                         sources=[Source(**s) for s in sources],
@@ -823,6 +854,84 @@ def _with_gene_facts(text: str, lines: Optional[set]) -> str:
     return f"{text}\n\n{block}" if text else block
 
 
+def _compose_list_answer(table: dict) -> str:
+    """A gene-list answer written from the list alone: its opening (with caveat), examples intro and bullets."""
+    parts = [_opening_with_note(table["opening"], "")]
+    if table.get("examples"):
+        parts.append("\n".join(([table["examples_intro"]] if table.get("examples_intro") else []) + table["examples"]))
+    return "\n\n".join(parts)
+
+
+def _transcription_factor_table(tables: list[dict]) -> Optional[dict]:
+    """
+    The genes of a GO list whose CGD description calls them transcription factors (or names a transcription
+    factor family), as a list of its own with opening, intro and example bullets; None without a GO list.
+    """
+    source = next((t for t in tables if t.get("opening") and ("annotated to the GO process" in t["opening"]
+                                                              or "whose CGD descriptions mention" in t["opening"])),
+                  None)
+    species = re.match(r"\*[^*]+\*", source["opening"]) if source else None
+    if not species:
+        return None
+    rows = [r for r in source["rows"] if TF_DESCRIPTION_RE.search(r.get("description") or "")]
+    count = f"at least {len(rows):,}" if len(source["rows"]) < source["total"] else f"{len(rows):,}"
+    count += " transcription factor" if len(rows) == 1 else " transcription factors"
+    which = ("genes whose CGD description calls them transcription factors or names a transcription factor "
+             "family")
+    term = re.search(r"annotated to the GO process (\[[^\]]+\]\(/go/[^)]+\))( or its child terms)?",
+                     source["opening"])
+    words = re.search(r"whose CGD descriptions mention (.+?)[;.]", source["opening"])
+    if term:
+        opening = (f"{species.group(0)} has {count} annotated to the GO process "
+                   f"{term.group(1)}{term.group(2) or ''} (of the {source['total']:,} genes annotated to it): "
+                   f"{which}.")
+    elif words:
+        opening = (f"{species.group(0)} has {count} among the {source['total']:,} genes "
+                   f"whose CGD descriptions mention {words.group(1)}: {which}.")
+    else:
+        return None
+
+    def name(r):
+        return r.get("systematic_name") or r.get("feature_name")
+
+    examples = [f"- [{r.get('gene') or name(r)}]({r['link']})"
+                + (f" ({name(r)})" if r.get("gene") and name(r) else "")
+                + (f" - {chat_tools._brief(r['description'], chat_tools.EXAMPLE_DESCRIPTION_CHARS)}"
+                   if r.get("description") else "")
+                for r in rows[:chat_tools.EXAMPLE_GENES] if r.get("link")]
+    title = re.sub(r"^Genes (annotated to|whose description)", r"Transcription factors \1", source["title"])
+    return {**source, "title": title, "rows": rows, "total": len(rows), "workbench": None, "opening": opening,
+            "examples": examples, "source_title": source["title"]}
+
+
+def _with_go_block(text: str, blocks: Optional[list[str]]) -> str:
+    """
+    A "what GO annotations ..." answer about one gene gets the server's GO block (counts per aspect, GO tab, terms
+    with evidence) in place of the Main GO line, and loses the model's own term list and its closing summary.
+    """
+    if not blocks or len(blocks) != 1:
+        return text
+    lines = text.split("\n")
+    drop = set()
+    for i, line in enumerate(lines):
+        if (LIST_ITEM_RE.match(line) and re.search(r"\]\(/go/|\bGO:\d", line) or GO_CLOSER_RE.match(line)
+                or GO_HEADING_RE.match(line)):
+            drop.add(i)
+    for i in sorted(drop):  # the model's line introducing its term list
+        j = i - 1
+        while j >= 0 and not lines[j].strip():
+            j -= 1
+        if j >= 0 and j not in drop and lines[j].rstrip().endswith(":") and LIST_ITEM_RE.match(lines[i]):
+            drop.add(j)
+    text = re.sub(r"\n{3,}", "\n\n", "\n".join(line for i, line in enumerate(lines) if i not in drop)).strip()
+    if MAIN_GO_LINE_RE.search(text):
+        return MAIN_GO_LINE_RE.sub(lambda m: blocks[0], text, count=1)
+    cites = re.search(r"^[ \t]*\**CGD['\u2019]s description[^\n]*cites", text, re.MULTILINE | re.IGNORECASE)
+    if cites:
+        return f"{text[:cites.start()].rstrip()}\n\n{blocks[0]}\n\n{text[cites.start():]}"
+    return f"{text}\n\n{blocks[0]}" if text else blocks[0]
+
+
 def _with_papers(text: str, papers: Optional[list[str]]) -> str:
     """
     A "what papers ..." answer about one gene ends with the server's paper count, literature page and most recent
@@ -899,6 +1008,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     question = history[-1].content if history else ""
     papers: list[str] = []  # server-written paper lists for "what papers ..." questions about one gene
     extras: set[str] = set()  # server-written Location / Sequences lines for questions asking for them
+    go_blocks: list[str] = []  # server-written GO term lists for "what GO annotations ..." questions
     # Systematic names the answer may give: those the conversation or a lookup gave
     known_ids = {i.lower() for m in recent for i in SYSTEMATIC_ID_RE.findall(m.content)}
     used: list[ToolUse] = []
@@ -932,7 +1042,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
                 messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
                 content = _final_answer(messages, tools)
             return _response(content, NO_ANSWER, used, links, gene_links, tables, sources, references, main_go,
-                             openings, intros, known_ids, papers, extras)
+                             openings, intros, known_ids, papers, extras, go_blocks, question)
         calls = _with_go_lookups(calls, used, question)
         messages.append({"role": "assistant", "content": message.get("content") or "", "tool_calls": calls})
         for i, call in enumerate(calls):
@@ -941,8 +1051,16 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
             if name == "find_genes" and isinstance(args.get("keywords"), str):
                 # The words the user asked about, not ones the model added ("transporter" for drug resistance)
                 args["keywords"] = chat_tools.asked_keywords(args["keywords"], asked)
+                if TF_QUESTION_RE.search(question):
+                    # The server picks the transcription factors from the list, so search the process alone
+                    rest = TF_SEARCH_WORDS_RE.sub(" ", args["keywords"]).split()
+                    args["keywords"] = " ".join(rest) or args["keywords"]
             used.append(ToolUse(name=name, arguments=args))
             result, new_tables = chat_tools.run_tool_with_tables(db, name, args)
+            if name == "get_go_annotations" and args.get("gene") and GO_QUESTION_RE.search(question):
+                block = chat_tools.go_block(db, str(args["gene"]), args.get("organism"))
+                if block and block not in go_blocks:
+                    go_blocks.append(block)
             if name == "get_references" and args.get("gene") and PAPERS_QUESTION_RE.search(question):
                 block = chat_tools.papers_block(db, str(args["gene"]), args.get("organism"))
                 if block and block not in papers:
@@ -966,4 +1084,4 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     # out: without the tool list, Bedrock's gpt-oss still answers with a lookup call and no text
     messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
     return _response(_final_answer(messages, tools), UNFINISHED, used, links, gene_links, tables, sources, references,
-                     main_go, openings, intros, known_ids, papers, extras)
+                     main_go, openings, intros, known_ids, papers, extras, go_blocks, question)

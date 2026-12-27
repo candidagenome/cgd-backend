@@ -782,6 +782,43 @@ def get_references(db: Session, gene: str, organism: Optional[str] = None, limit
     return out
 
 
+# A gene's GO annotations written for an answer to "what GO annotations ...": terms shown per aspect
+GO_BLOCK_TERMS = 8
+GO_ASPECTS = (("biological_process", "Process", "process"), ("molecular_function", "Function", "function"),
+              ("cellular_component", "Component", "component"))
+
+
+def go_block(db: Session, gene: str, organism: Optional[str] = None) -> Optional[str]:
+    """
+    A gene's GO term counts per aspect, its GO tab, and each aspect's best-supported terms (linked, with evidence
+    codes): C. albicans (or the species asked about) when the gene is in several species.
+    """
+    try:
+        found = get_go_annotations(db, gene, organism)
+    except Exception as exc:  # the gene answer stands without it
+        logger.warning("chat: no GO block for %s: %s", gene, exc)
+        return None
+    if not isinstance(found, dict) or found.get("error") or not found:
+        return None
+    org = next((o for o in found if o.startswith("Candida albicans")), next(iter(found)))
+    d = found[org]
+    counts = [(len(d.get(key) or []), word) for key, _, word in GO_ASPECTS]
+    if not any(count for count, _ in counts):
+        return None
+    lines = [f"**GO annotations of {gene.upper()}:** "
+             + ", ".join(f"{count} {word} term{'' if count == 1 else 's'}" for count, word in counts)
+             + f"; all are on its [GO tab]({d.get('go_page') or f'/locus/{gene}?tab=go'})."]
+    for key, label, _ in GO_ASPECTS:
+        terms = d.get(key) or []
+        if not terms:
+            continue
+        shown = [f"[{t['term']}]({t['link']})" + (f" ({', '.join(t['evidence'])})" if t.get("evidence") else "")
+                 for t in terms[:GO_BLOCK_TERMS]]
+        more = len(terms) - GO_BLOCK_TERMS
+        lines.append(f"- **{label}:** " + ", ".join(shown) + (f", and {more} more" if more > 0 else ""))
+    return "\n".join(lines)
+
+
 def papers_block(db: Session, gene: str, organism: Optional[str] = None, count: int = 5) -> Optional[str]:
     """
     A gene's paper count, literature page and most recent papers, written for an answer to "what papers ...":
