@@ -831,7 +831,8 @@ def _with_conservation(db: Session, response: ChatResponse, question: str) -> Ch
 
     examples = [bullet(r) for r in rows[:chat_tools.EXAMPLE_GENES] if r.get("link")]
     reply = opening + ("\n\nExamples, in the list's order:\n" + "\n".join(examples) if examples else "")
-    columns = list(source.columns) + [{"field": "ortholog", "header": f"{target_short} ortholog"}]
+    genus, _, epithet = target_short.partition(" ")
+    columns = list(source.columns) + [{"field": "ortholog", "header": f"{genus[:1]}. {epithet} ortholog"}]
     table = GeneTable(title=f"{source.title}, with an ortholog in {target_short}", organism=source.organism,
                       total=len(rows), columns=columns, rows=rows, workbench=None)
     sources = list(response.sources) + [Source(label=f"orthologs in {target_short} (CGD ortholog data)")]

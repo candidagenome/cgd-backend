@@ -1254,10 +1254,14 @@ def genes_with_phenotype(db: Session, observable: str, qualifier: Optional[str] 
                      func.lower(Phenotype.mutant_type) == mutant_type))
     if qualifier:
         query = query.filter(func.lower(Phenotype.qualifier) == qualifier.strip().lower())
+    else:
+        # No direction asked: mutants that show a change, not those reported normal (no effect)
+        query = query.filter(or_(Phenotype.qualifier.is_(None), func.lower(Phenotype.qualifier) != "normal"))
     counts = dict(query.group_by(PhenoAnnotation.feature_no).all())
     organism_name = db.query(Organism.organism_name).filter(Organism.organism_no == organism_no).scalar()
     species = " ".join((organism_name or "").split()[:2])
-    change = f"{qualifier.lower()} {observable}" if qualifier else observable
+    change = (f"{qualifier.lower()} {observable}" if qualifier
+              else f"altered {observable} (decreased, increased, absent or abnormal)")
     if not counts:
         return {"organism": organism_name, "gene_count": 0,
                 "message": f"No {species} {mutant_type} mutants with {change} in CGD's phenotype annotations."}

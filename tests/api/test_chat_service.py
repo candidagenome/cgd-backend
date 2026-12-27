@@ -2061,6 +2061,6 @@ def test_a_conservation_question_keeps_the_genes_with_orthologs(monkeypatch):
         "([GO:0044010](/go/GO:0044010)) or its child terms, 1 has an ortholog in *Candida parapsilosis*")
     assert "- [BCR1](/locus/CR_06440C_A) (CR_06440C_A) - *Candida parapsilosis* ortholog: CPAR2_100540" in out.reply
     assert [r["gene"] for r in out.tables[0].rows] == ["BCR1"] and out.tables[0].workbench is None
-    assert out.tables[0].columns[-1].header == "Candida parapsilosis ortholog"
+    assert out.tables[0].columns[-1].header == "C. parapsilosis ortholog"
     # a question naming only the list's own species is left alone
     assert chat_service._with_conservation(None, response, "Which C. albicans biofilm genes are conserved?") is response
