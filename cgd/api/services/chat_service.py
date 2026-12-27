@@ -178,10 +178,10 @@ GO_CLOSER_RE = re.compile(r"^\s*(?:These (?:GO )?(?:terms|annotations)|Together|
                           r"In summary)\b", re.IGNORECASE)
 # The model's own heading over its GO list ("**GO annotations**", "*Biological process*")
 GO_HEADING_RE = re.compile(r"^\s*(?:#{1,6}\s*)?[*_]*\s*(?:GO annotations?|Gene Ontology(?: \(GO\))?(?: annotations?)?|"
-                           r"Biological process(?:es)?|Molecular functions?|Cellular components?)\s*[*_:]*\s*$",
-                           re.IGNORECASE)
+                           r"Biological process(?:es)?|Molecular functions?|Cellular components?)\s*[*_:]*"
+                           r"(?:\s*\([^)\n]{0,40}\))?\s*[*_:]*\s*$", re.IGNORECASE)
 # A line of the model's own that only points to the GO tab ("(These are a subset of ... on the EFG1 GO tab.)")
-GO_TAB_POINTER_RE = re.compile(r"^\s*\(?[^()\n]*\bGO tab\b[^()\n]*\)?\.?\s*$", re.IGNORECASE)
+GO_TAB_POINTER_RE = re.compile(r"^\s*\(?[^\n]*(?:\bGO (?:tab|page)\b|\?tab=go\b)[^\n]*\)?\.?\s*$", re.IGNORECASE)
 # A question asking for the transcription factors among a process's genes, and descriptions that say so
 TF_QUESTION_RE = re.compile(r"\btranscription(?:al)? (?:factors?|regulators?)\b", re.IGNORECASE)
 TF_DESCRIPTION_RE = chat_tools.TF_DESCRIPTION_RE

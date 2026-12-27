@@ -1762,3 +1762,12 @@ def test_a_transcription_factor_search_table_shows_once(enabled, monkeypatch):
     result = chat_service.chat(None, ask("Which transcription factors regulate biofilm formation?"))
     assert [t.title for t in result.tables] == [table["title"]]
     assert result.reply.startswith("*Candida albicans* has 6 transcription factors among the 9 genes")
+
+
+def test_go_block_answers_lose_suffixed_headings_and_go_page_pointers():
+    block = "**GO annotations of EFG1:** 2 process terms; all are on its [GO tab](/locus/EFG1?tab=go)."
+    reply = ("EFG1 is a factor.\n\n**GO annotations** (CGD)\n\n**Main GO processes:** [a](/go/1).\n\n"
+             "(Annotations are supported by experimental evidence such as IGI and IMP; see the full GO page "
+             "[/locus/EFG1?tab=go](/locus/EFG1?tab=go).)\n\nCGD's description cites: X.")
+    assert chat_service._with_go_block(reply, [block]) == (
+        f"EFG1 is a factor.\n\n{block}\n\nCGD's description cites: X.")
