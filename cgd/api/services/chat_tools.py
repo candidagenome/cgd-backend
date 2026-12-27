@@ -26,8 +26,8 @@ from cgd.api.services import (
     genome_version_service, go_service, locus_service, pangenome_service, regulation_service, search_service,
 )
 from cgd.core.settings import settings
-from cgd.models.models import (Feature, Go, GoAnnotation, GoPath, GoQualifier, GoRef, Organism, Reference,
-                               RefProperty, RefpropFeat)
+from cgd.models.models import (Feature, Go, GoAnnotation, GoPath, GoQualifier, GoRef, Organism, PhenoAnnotation,
+                               Phenotype, RefProperty, Reference, RefpropFeat)
 
 logger = logging.getLogger(__name__)
 
@@ -153,6 +153,25 @@ def _fit_genes(result: dict, keep: int = 5) -> dict:
 
 def _as_dict(response) -> dict:
     return response.model_dump() if hasattr(response, "model_dump") else response
+
+
+def _per_gene(db: Session, fetch, gene: str, organism: Optional[str]) -> tuple[dict, str]:
+    """
+    A per-gene lookup's results for the organisms asked about, and the name they were found under: a name the
+    detail lookups do not know (an alias such as FKS1 for GSC1) is resolved through the gene summary, which does.
+    """
+    results = _pick_organisms(_as_dict(fetch(db, gene))["results"], organism)
+    if results:
+        return results, gene
+    try:
+        found = _pick_organisms(_as_dict(locus_service.get_locus_by_organism(db, gene))["results"], organism)
+    except Exception:  # an unknown name: no results either way
+        return {}, gene
+    org = next((o for o in found if o.startswith("Candida albicans")), next(iter(found), None))
+    name = (found.get(org) or {}).get("feature_name") if org else None
+    if not name or name.upper() == gene.upper():
+        return {}, gene
+    return _pick_organisms(_as_dict(fetch(db, name))["results"], organism), name
 
 
 def _not_found(gene: str, organism: Optional[str]) -> dict:
@@ -685,7 +704,7 @@ def _description_references(d: dict) -> dict:
 def get_go_annotations(db: Session, gene: str, organism: Optional[str] = None,
                        aspect: Optional[str] = None) -> dict:
     """GO annotations grouped by aspect, one line per term with its evidence codes."""
-    results = _pick_organisms(_as_dict(locus_service.get_locus_go_details(db, gene))["results"], organism)
+    results, gene = _per_gene(db, locus_service.get_locus_go_details, gene, organism)
     if not results:
         return _not_found(gene, organism)
     aspect_names = {"P": "biological_process", "F": "molecular_function", "C": "cellular_component"}
@@ -753,7 +772,7 @@ def _go_ancestors(db: Optional[Session], goids: set[str]) -> set[str]:
 
 def get_phenotypes(db: Session, gene: str, organism: Optional[str] = None) -> dict:
     """Mutant phenotypes: observable, qualifier and mutant type, with how many annotations support each."""
-    results = _pick_organisms(_as_dict(locus_service.get_locus_phenotype_details(db, gene))["results"], organism)
+    results, gene = _per_gene(db, locus_service.get_locus_phenotype_details, gene, organism)
     if not results:
         return _not_found(gene, organism)
     out = {}
@@ -780,7 +799,7 @@ def get_phenotypes(db: Session, gene: str, organism: Optional[str] = None) -> di
 
 def get_references(db: Session, gene: str, organism: Optional[str] = None, limit: int = 10) -> dict:
     """How many papers CGD links to the gene, the literature topics, and the most recent papers."""
-    results = _pick_organisms(_as_dict(locus_service.get_locus_references(db, gene))["results"], organism)
+    results, gene = _per_gene(db, locus_service.get_locus_references, gene, organism)
     if not results:
         return _not_found(gene, organism)
     out = {}
@@ -866,7 +885,7 @@ def papers_block(db: Session, gene: str, organism: Optional[str] = None, count: 
 
 def get_interactions(db: Session, gene: str, organism: Optional[str] = None) -> dict:
     """Curated physical and genetic interactions (BioGRID and CGD)."""
-    results = _pick_organisms(_as_dict(locus_service.get_locus_interaction_details(db, gene))["results"], organism)
+    results, gene = _per_gene(db, locus_service.get_locus_interaction_details, gene, organism)
     if not results:
         return _not_found(gene, organism)
     out = {}
@@ -902,7 +921,7 @@ def get_interactions(db: Session, gene: str, organism: Optional[str] = None) -> 
 
 def get_regulation(db: Session, gene: str, organism: Optional[str] = None) -> dict:
     """Transcription factors that regulate the gene (PathoYeastract), and its targets if it is a TF."""
-    results = _pick_organisms(_as_dict(regulation_service.get_regulation_details(db, gene))["results"], organism)
+    results, gene = _per_gene(db, regulation_service.get_regulation_details, gene, organism)
     if not results:
         return _not_found(gene, organism)
     out = {}
@@ -981,7 +1000,7 @@ def _regulator_bullet(row: dict) -> str:
 
 def get_orthologs(db: Session, gene: str, organism: Optional[str] = None) -> dict:
     """Orthologs in other Candida species and in S. cerevisiae (CGOB ortholog cluster)."""
-    results = _pick_organisms(_as_dict(locus_service.get_locus_homology_details(db, gene))["results"], organism)
+    results, gene = _per_gene(db, locus_service.get_locus_homology_details, gene, organism)
     if not results:
         return _not_found(gene, organism)
     out = {}
@@ -1147,6 +1166,106 @@ def site_pages() -> dict[str, str]:
     return pages
 
 
+# Mutant phenotypes: words in a question that give the direction of the change, and the qualifiers they mean
+PHENOTYPE_QUALIFIERS = (("absent", r"\b(?:absent|abolish\w*|loss|lost|lack\w*|no)\b"),
+                        ("decreased", r"\b(?:decreas\w*|reduc\w*|less|lower\w*|attenuat\w*|impair\w*|"
+                                      r"defect\w*|weaker|sensitiv\w*)\b"),
+                        ("increased", r"\b(?:increas\w*|enhanc\w*|more|higher|hyper\w*|elevat\w*)\b"),
+                        ("abnormal", r"\b(?:abnormal\w*|alter\w*|aberrant)\b"))
+MUTANT_TYPES = ("null", "overexpression", "reduction of function", "conditional", "gain of function",
+                "repressible", "dominant negative", "misexpression", "activation", "unspecified")
+
+
+def phenotype_terms(db: Session, question: str, organism: Optional[str] = None) -> Optional[dict]:
+    """
+    The phenotype a question asks about, as genes_with_phenotype arguments: the longest observable named in it
+    (all its words, in any form), a direction (decreased, increased, absent, abnormal) and the mutant type
+    (null unless the question names another). None when the question names no observable.
+    """
+    organism_no = _organism_no(organism)
+    if organism_no is None:
+        return None
+    observables = [o for (o,) in db.query(func.lower(Phenotype.observable)).distinct()
+                   .join(PhenoAnnotation, PhenoAnnotation.phenotype_no == Phenotype.phenotype_no)
+                   .join(Feature, Feature.feature_no == PhenoAnnotation.feature_no)
+                   .filter(Feature.organism_no == organism_no).all() if o]
+    asked = question.lower()
+    named = [o for o in observables
+             if all(_stem(w) in asked for w in re.findall(r"[a-z0-9]+", o) if len(w) > 2)
+             and re.findall(r"[a-z0-9]{3,}", o)]
+    if not named:
+        return None
+    observable = max(named, key=lambda o: (len(re.findall(r"[a-z0-9]{3,}", o)), len(o)))
+    qualifier = next((q for q, pattern in PHENOTYPE_QUALIFIERS if re.search(pattern, asked)), None)
+    mutant = next((m for m in MUTANT_TYPES[1:] if m in asked), "null")
+    return {"observable": observable, "qualifier": qualifier, "mutant_type": mutant,
+            **({"organism": organism} if organism else {})}
+
+
+def genes_with_phenotype(db: Session, observable: str, qualifier: Optional[str] = None,
+                         mutant_type: str = "null", organism: Optional[str] = None, limit: int = 15) -> dict:
+    """
+    Genes of one species with a curated mutant phenotype (default C. albicans null mutants): e.g. observable
+    'virulence', qualifier 'decreased'. Most annotations first, then the most-studied.
+    """
+    organism_no = _organism_no(organism)
+    if organism_no is None:
+        return {"error": f"Unknown organism {organism}."}
+    observable = (observable or "").strip().lower()
+    mutant_type = (mutant_type or "null").strip().lower()
+    if not observable:
+        return {"error": "Give an observable, e.g. virulence, hyphal growth or resistance to chemicals."}
+    query = (db.query(PhenoAnnotation.feature_no, func.count(PhenoAnnotation.pheno_annotation_no))
+             .join(Phenotype, Phenotype.phenotype_no == PhenoAnnotation.phenotype_no)
+             .join(Feature, Feature.feature_no == PhenoAnnotation.feature_no)
+             .filter(Feature.organism_no == organism_no, func.lower(Phenotype.observable) == observable,
+                     func.lower(Phenotype.mutant_type) == mutant_type))
+    if qualifier:
+        query = query.filter(func.lower(Phenotype.qualifier) == qualifier.strip().lower())
+    counts = dict(query.group_by(PhenoAnnotation.feature_no).all())
+    organism_name = db.query(Organism.organism_name).filter(Organism.organism_no == organism_no).scalar()
+    species = " ".join((organism_name or "").split()[:2])
+    change = f"{qualifier.lower()} {observable}" if qualifier else observable
+    if not counts:
+        return {"organism": organism_name, "gene_count": 0,
+                "message": f"No {species} {mutant_type} mutants with {change} in CGD's phenotype annotations."}
+    nos = list(counts)
+    features = {}
+    for i in range(0, len(nos), 900):  # Oracle allows at most 1000 items in an IN list
+        chunk = (db.query(Feature.feature_no, Feature.feature_name, Feature.gene_name, Feature.headline)
+                 .filter(Feature.feature_no.in_(nos[i:i + 900])).all())
+        features.update({f.feature_no: f for f in chunk})
+    papers = _paper_counts(db, list(features))
+    ranked = sorted(features.values(), key=lambda f: (-counts[f.feature_no], -papers.get(f.feature_no, 0),
+                                                      f.gene_name is None, f.gene_name or "", f.feature_name))
+    total = len(counts)
+    mutants = f"{mutant_type} mutant" if total == 1 else f"{mutant_type} mutants"
+    opening = (f"*{species}* has {total:,} genes whose {mutants} show {change} in CGD's curated phenotype "
+               f"annotations.")
+    intro = "Examples, those with the most phenotype annotations and CGD papers first:"
+    title = f"Genes whose {mutant_type} mutants show {change}"
+    table = _gene_table(db, title, organism_name,
+                        [{"feature_name": f.feature_name, "gene": f.gene_name, "description": f.headline or "",
+                          "annotations": counts[f.feature_no]} for f in ranked],
+                        [("annotations", "Annotations")])
+    if table:
+        table.update({"opening": opening, "examples_intro": intro, "examples": [
+            f"- [{f.gene_name or f.feature_name}](/locus/{f.feature_name})"
+            + (f" ({f.feature_name})" if f.gene_name else "")
+            + (f" - {_brief(f.headline, EXAMPLE_DESCRIPTION_CHARS)}" if f.headline else "")
+            for f in ranked[:EXAMPLE_GENES]]})
+    return _with_tables(_fit_genes({
+        "organism": organism_name, "observable": observable, "qualifier": qualifier, "mutant_type": mutant_type,
+        "gene_count": total, "opening": opening, "examples_intro": intro,
+        "search": "Curated mutant phenotype annotations; a gene may have other phenotypes for the same observable "
+                  "under other conditions.",
+        "genes": [{"gene": f.gene_name or f.feature_name, "systematic_name": f.feature_name,
+                   "description": _brief(f.headline), "link": f"/locus/{f.feature_name}",
+                   "annotations": counts[f.feature_no], "papers": papers.get(f.feature_no, 0)}
+                  for f in _for_model(ranked, limit)],
+    }), [table])
+
+
 def search_help(db: Session, query: str, limit: int = 4) -> dict:
     """Search the text of CGD's help and information pages (how to use CGD, its tools, downloads, policies)."""
     sections, idf = _help_sections()
@@ -1203,6 +1322,17 @@ TOOLS: dict[str, tuple[Callable, dict]] = {
         "parameters": {"type": "object", "properties": {
             "goid": {"type": "string", "description": "e.g. GO:0042493"}, "organism": SPECIES_ARG},
             "required": ["goid"]},
+    }),
+    "genes_with_phenotype": (genes_with_phenotype, {
+        "description": "Genes whose mutants show a phenotype in CGD's curated phenotype data, e.g. observable "
+                       "'virulence' qualifier 'decreased' (default null mutants). For 'which genes, when deleted "
+                       "or mutated, ...' questions.",
+        "parameters": {"type": "object", "properties": {
+            "observable": {"type": "string", "description": "e.g. virulence, hyphal growth, biofilm formation"},
+            "qualifier": {"type": "string", "description": "decreased, increased, absent or abnormal"},
+            "mutant_type": {"type": "string", "description": "null (default), overexpression, conditional..."},
+            "organism": SPECIES_ARG},
+            "required": ["observable"]},
     }),
     "search_help": (search_help, {
         "description": "CGD help pages: using CGD and its tools (BLAST, GO Term Finder, JBrowse...), downloads, "
@@ -1326,6 +1456,7 @@ def sources(name: str, arguments: dict, result: str) -> list[dict]:
     pages = {
         "get_go_term": (f"GO term {goid}", data.get("link")),
         "genes_with_go_term": (f"genes annotated to {goid}", data.get("link")),
+        "genes_with_phenotype": (f"genes with mutant phenotype: {data.get('observable') or ''}", None),
         "get_pangenome_studies": ("pangenome studies", data.get("pangenome_page")),
         "get_genome_versions": ("genome version history", data.get("link")),
     }

@@ -1844,3 +1844,75 @@ def test_a_pointer_after_the_list_opening_goes():
              "- **CAP1** - factor.")
     head = chat_service._tidy_list_answer(reply, {opening}, {intro}).split("\n")[0]
     assert "full list" not in head and head.endswith(f"(IMP or IGI). {intro}")
+
+
+class TestPhenotypesAliasesConclusions:
+    def test_a_detail_lookup_resolves_an_alias_through_the_gene_summary(self, monkeypatch):
+        asked = []
+
+        def go_details(db, gene):
+            asked.append(gene)
+            return {"results": {"Candida albicans SC5314": {"annotations": []}} if gene == "C1_02420C_A" else {}}
+
+        monkeypatch.setattr(chat_tools.locus_service, "get_locus_go_details", go_details)
+        monkeypatch.setattr(chat_tools.locus_service, "get_locus_by_organism", lambda db, gene: {
+            "results": {"Candida albicans SC5314": {"feature_name": "C1_02420C_A"}}})
+        out = chat_tools.get_go_annotations(None, "FKS1", "albicans")
+        assert asked == ["FKS1", "C1_02420C_A"] and "Candida albicans SC5314" in out
+
+    def test_gene_answers_lose_the_model_conclusions(self):
+        text = ("CDR1 is an ABC transporter. MDR1 is an MFS pump.\n\n- Cdr1 transports azoles.\n\n"
+                "Thus, CDR1 provides a constitutive azole-efflux capacity.\n\n"
+                "FKS1 determines echinocandin sensitivity. Thus, its mutations confer resistance.\n\n"
+                "These mutations are the ones CGD currently lists as associated with resistance.")
+        assert chat_service._drop_conclusions(text) == (
+            "CDR1 is an ABC transporter. MDR1 is an MFS pump.\n\n- Cdr1 transports azoles.\n\n"
+            "FKS1 determines echinocandin sensitivity.")
+
+    def test_a_mutant_question_gets_the_phenotype_list(self, enabled, monkeypatch):
+        table = {"title": "Genes whose null mutants show decreased virulence", "organism": "Candida albicans",
+                 "total": 464, "columns": [{"field": "gene", "header": "Gene"}], "rows": [], "workbench": None,
+                 "opening": "*Candida albicans* has 464 genes whose null mutants show decreased virulence in CGD's "
+                            "curated phenotype annotations.", "examples_intro": "Examples:",
+                 "examples": ["- [EFG1](/locus/CR_07890W_A) - factor"]}
+        ran = []
+
+        def run(db, name, args):
+            ran.append((name, args))
+            return ("{}", [table]) if name == "genes_with_phenotype" else ("{}", [])
+
+        monkeypatch.setattr(chat_tools, "run_tool_with_tables", run)
+        monkeypatch.setattr(chat_tools, "phenotype_terms", lambda db, q, organism=None: {
+            "observable": "virulence", "qualifier": "decreased", "mutant_type": "null"})
+        scripted_model(monkeypatch, [{"content": "", "tool_calls": [tool_call("search_cgd", {"query": "virulence"})]},
+                                     {"content": "Several papers name genes."}])
+        result = chat_service.chat(None, ask("Which genes, when deleted, result in reduced virulence?"))
+        assert ran[-1][0] == "genes_with_phenotype"
+        assert result.reply.startswith("*Candida albicans* has 464 genes whose null mutants show decreased virulence")
+
+    def test_server_searches_leave_out_filler_words(self):
+        words = chat_service.FALLBACK_FILLER_RE.sub(" ", "Which genes, when deleted, result in reduced virulence?")
+        assert "when" not in words and "reduced" not in words and "virulence" in words
+
+
+def test_gene_answers_end_at_the_cites_line_and_lose_thus_clauses():
+    text = ("FKS1 is a glucan synthase; its allele determines echinocandin sensitivity; thus, mutations in FKS1 "
+            "can confer echinocandin resistance.\n\nCGD's description cites: [Mio et al. 1997](/reference/CAL1).\n\n"
+            "[ALS3](/locus/C1_02420C_A) (gene page) and the supporting references provide the evidence.")
+    assert chat_service._drop_conclusions(text) == (
+        "FKS1 is a glucan synthase; its allele determines echinocandin sensitivity.\n\n"
+        "CGD's description cites: [Mio et al. 1997](/reference/CAL1).")
+
+
+def test_a_two_gene_answer_keeps_both_genes_up_to_its_last_cites_line():
+    text = ("CDR1 is an ABC transporter.\n\nCGD's description cites: [A](/reference/CAL1).\n\n"
+            "MDR1 is an MFS pump.\n\nCGD's description cites: [B](/reference/CAL2).\n\n[ALS3](/locus/X) note")
+    assert chat_service._drop_conclusions(text) == text.rsplit("\n\n", 1)[0]
+
+
+def test_bullets_restating_the_main_go_terms_go():
+    text = ("FKS1 is a glucan synthase.\n\n**Main GO processes:** [cellular response to xenobiotic stimulus]"
+            "(/go/GO:0071466), [fungal-type cell wall (1->3)-beta-D-glucan biosynthetic process](/go/GO:0071970).\n"
+            "- cellular response to xenobiotic stimulus \n"
+            "- fungal-type cell wall (1\u21923)-\u03b2-D-glucan biosynthetic process\n- binds Rho1")
+    assert chat_service._drop_main_go_restatement(text).endswith("(/go/GO:0071970).\n- binds Rho1")

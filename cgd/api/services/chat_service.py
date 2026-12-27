@@ -120,7 +120,7 @@ PLAIN_CHARACTERS = str.maketrans({"\u2014": "-", "\u2013": "-", "\u2011": "-", "
 NO_ANSWER = "Sorry, I have no answer for that."
 UNFINISHED = "Sorry, I could not finish that answer."
 # Lookups whose gene lists are shown as tables: answers about them cite no papers per example gene
-GENE_LIST_TOOLS = {"find_genes", "genes_with_go_term"}
+GENE_LIST_TOOLS = {"find_genes", "genes_with_go_term", "genes_with_phenotype"}
 # The citations after the label run to the end of the line, linked or not ("**Lin et al. 2013** (PMID 23637598)")
 DESCRIPTION_CITES_RE = re.compile(r"[ \t]*\**CGD['\u2019]s description(?: of [\w.-]+)? cites:?\**:?\**[^\n]*",
                                   re.IGNORECASE)
@@ -204,6 +204,7 @@ LABEL_AUTHOR_RE = re.compile(r"([A-Z][\w'-]+)\s+(?:et al|and)\b")
 TOOL_WORDS = {
     "search_cgd": "a CGD search", "find_genes": "a gene description search",
     "genes_with_go_term": "the genes annotated to a GO term", "search_help": "the CGD help pages",
+    "genes_with_phenotype": "the genes with a mutant phenotype",
     "get_pangenome_studies": "the pangenome studies", "get_genome_versions": "the genome version history",
     "get_gene": "the gene summary", "get_go_annotations": "the GO annotations", "get_phenotypes": "the phenotypes",
     "get_references": "the literature", "get_interactions": "the interactions", "get_regulation": "the regulation data",
@@ -753,7 +754,7 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
         reply = tidied if tidied != reply else _drop_gene_link_lines(_tidy_emphasis(reply))
     else:
         reply = _drop_gene_link_lines(_tidy_emphasis(reply))
-        reply = _tidy_gene_prose(reply)
+        reply = _drop_main_go_restatement(_drop_conclusions(_tidy_gene_prose(reply)))
         reply = _with_gene_facts(reply, extras)
         reply = _with_go_block(reply, go_blocks)
         reply = _with_papers(reply, papers)
@@ -815,6 +816,43 @@ def _drop_restated_facts(text: str, block: str) -> str:
             continue
         kept.append(" ".join(sentences))
     return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+
+
+def _drop_main_go_restatement(text: str) -> str:
+    """A gene answer without the model's unlinked bullet list of the terms the Main GO line already links."""
+    line = MAIN_GO_LINE_RE.search(text)
+    if not line:
+        return text
+
+    def key(term: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "", term.lower().replace("\u2192", "->").replace("\u03b2", "beta"))
+
+    terms = {key(t) for t in re.findall(r"\[([^\]]+)\]\(/go/", line.group(0))}
+    kept = [x for x in text.split("\n")
+            if not (LIST_ITEM_RE.match(x) and key(LIST_ITEM_RE.sub("", x, count=1)) in terms)]
+    return "\n".join(kept)
+
+
+def _drop_conclusions(text: str) -> str:
+    """
+    A gene answer without the model's own conclusions ("Thus, ...", "Overall, ...", "These mutations are the ones
+    CGD lists"): they went beyond what CGD says ("constitutive" efflux, a list CGD does not keep).
+    """
+    # Nothing of the model's after the last description-cites line: it added notes with mislabelled links there
+    # ("[ALS3](/locus/C1_02420C_A) (gene page) and the supporting references ..."); the server's own lines
+    # (location, sequences, papers) are added after this
+    cites = list(CITES_LINE_RE.finditer(text))  # the last one: a two-gene answer has one per gene
+    if cites:
+        text = text[:cites[-1].end()]
+    lines = []
+    for line in text.split("\n"):
+        line = CONCLUSION_CLAUSE_RE.sub(".", line)
+        sentences = re.split(r"(?<!\b[A-Z]\.)(?<=[.!?])\s+", line)
+        kept = [x for x in sentences if not CONCLUSION_RE.search(x)]
+        if line.strip() and not "".join(kept).strip():
+            continue
+        lines.append(" ".join(kept))
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
 def _tidy_gene_prose(text: str) -> str:
@@ -1005,6 +1043,22 @@ def _final_answer(messages: list[dict], tools: list[dict]) -> Optional[str]:
     return content
 
 
+# A question about mutants ("which genes, when deleted, ..."), answered from curated phenotypes
+MUTANT_QUESTION_RE = re.compile(r"\b(?:delet\w*|null|knock[- ]?outs?|mutants?|mutations?|disrupt\w*|"
+                                r"overexpress\w*|deficien\w*|lacking)\b", re.IGNORECASE)
+# Words of a "which genes ..." question that are not about the genes' descriptions, left out of a server search
+FALLBACK_FILLER_RE = re.compile(r"\b(?:when|deleted|deletion|result|results|resulting|lead|leads|cause|causes|"
+                                r"show|shows|reduced|increased|decreased|mutants?|null|does|do|in|of|a|an)\b",
+                                re.IGNORECASE)
+# A concluding clause inside a sentence ("...; thus, mutations in FKS1 can confer echinocandin resistance.")
+CONCLUSION_CLAUSE_RE = re.compile(r"[;,]\s*(?:thus|hence|therefore)\b[^.\n]*\.", re.IGNORECASE)
+# The whole description-cites line of a gene answer
+CITES_LINE_RE = re.compile(r"^[ \t]*\**CGD['\u2019]s description[^\n]*\bcites\b[^\n]*", re.IGNORECASE | re.MULTILINE)
+# A concluding sentence of the model's own in a gene answer ("Thus, CDR1 provides a constitutive ..."), or one
+# claiming to give CGD's whole list ("These mutations are the ones CGD currently lists ...")
+CONCLUSION_RE = re.compile(r"^\W*(?:Thus|Hence|Therefore|Overall|In summary|In short|In sum|In conclusion|"
+                           r"Taken together|Collectively|Together)\b|^\W*These\b[^.]*\b(?:are|is) the (?:ones|only)\b",
+                           re.IGNORECASE)
 # Lookups that return no gene list: site and help searches, and a GO term's name, definition and gene count
 SITE_SEARCH_TOOLS = {"search_cgd", "search_help", "get_go_term"}
 GENE_LIST_QUESTION_RE = re.compile(r"\b(?:which|what) (?:[\w-]+ ){0,4}genes?\b|\bgenes? (?:involved|associated|"
@@ -1019,26 +1073,40 @@ def _with_fallback_list(db: Session, response: ChatResponse, question: str) -> C
     gene search on the question's own words and answers with that list. Answers built on any other lookup (GO lists,
     regulation, orthologs, gene summaries) are left alone.
     """
-    if response.tables or not GENE_LIST_QUESTION_RE.search(question):
+    if not GENE_LIST_QUESTION_RE.search(question):
         return response
-    searches_only = all(t.name in SITE_SEARCH_TOOLS for t in response.tools_used)
-    if response.reply not in (UNFINISHED, NO_ANSWER) and not searches_only:
-        return response
+    used = {t.name for t in response.tools_used}
     species = SPECIES_WORD_RE.search(question)
-    args = {"keywords": question, **({"organism": species.group(1).lower()} if species else {})}
-    if TF_QUESTION_RE.search(question):
-        args["keywords"] = TF_SEARCH_WORDS_RE.sub(" ", question)
-        args["transcription_factors"] = True
-    _, tables = chat_tools.run_tool_with_tables(db, "find_genes", args)
+    organism = {"organism": species.group(1).lower()} if species else {}
+    # "Which genes, when deleted, ...": CGD's curated mutant phenotypes, unless the model already used them (or
+    # answered from regulation, orthologs or a gene's own data)
+    own_data = {"genes_with_phenotype", "get_regulation", "get_orthologs", "get_phenotypes"}
+    phenotype = (chat_tools.phenotype_terms(db, question, organism.get("organism"))
+                 if MUTANT_QUESTION_RE.search(question) and not used & own_data else None)
+    if phenotype:
+        name, args = "genes_with_phenotype", phenotype
+    else:
+        if response.tables:
+            return response
+        searches_only = all(t.name in SITE_SEARCH_TOOLS for t in response.tools_used)
+        if response.reply not in (UNFINISHED, NO_ANSWER) and not searches_only:
+            return response
+        name, args = "find_genes", {"keywords": FALLBACK_FILLER_RE.sub(" ", question), **organism}
+        if TF_QUESTION_RE.search(question):
+            args["keywords"] = TF_SEARCH_WORDS_RE.sub(" ", args["keywords"])
+            args["transcription_factors"] = True
+    _, tables = chat_tools.run_tool_with_tables(db, name, args)
     first = next((t for t in tables if t.get("opening") and t.get("examples")), None)
     if not first:
         return response
     for table in tables:
         table.pop("source_title", None)
-    sources = list(response.sources) + [Source(label=f"gene description search: {args['keywords'].strip()}")]
+    label = (f"genes with mutant phenotype: {args['observable']}" if name == "genes_with_phenotype"
+             else f"gene description search: {' '.join(args['keywords'].split())}")
+    sources = [x for x in response.sources if x.link] + [Source(label=label)]
     return response.model_copy(update={
         "reply": _compose_list_answer(first), "tables": [GeneTable(**t) for t in tables[:MAX_TABLES]],
-        "tools_used": list(response.tools_used) + [ToolUse(name="find_genes", arguments=args)], "sources": sources})
+        "tools_used": list(response.tools_used) + [ToolUse(name=name, arguments=args)], "sources": sources})
 
 
 def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
