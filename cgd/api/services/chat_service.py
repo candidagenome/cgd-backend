@@ -929,7 +929,9 @@ def _drop_conclusions(text: str) -> str:
             continue  # "**References:** FKS1 | GO:0071466": gene and GO links the answer already shows
         line = CONCLUSION_CLAUSE_RE.sub(".", line)
         sentences = re.split(r"(?<!\b[A-Z]\.)(?<=[.!?])\s+", line)
-        kept = [x for x in sentences if not CONCLUSION_RE.search(x)]
+        # A sentence inferring something from what it quotes ("The protein is therefore a key target ...")
+        kept = [x for x in sentences if not CONCLUSION_RE.search(x)
+                and (LIST_ITEM_RE.match(x) or not INFERENCE_WORD_RE.search(x))]
         if line.strip() and not "".join(kept).strip():
             continue
         lines.append(" ".join(kept))
@@ -1156,6 +1158,9 @@ FALLBACK_FILLER_RE = re.compile(r"\b(?:when|deleted|deletion|result|results|resu
 # A concluding clause inside a sentence ("...; thus, mutations in FKS1 can confer echinocandin resistance.")
 CONCLUSION_CLAUSE_RE = re.compile(r"[;,]\s*(?:thus|hence|therefore|thereby|indicating|suggesting|implying)\b[^.\n]*\.",
                                   re.IGNORECASE)
+# Words marking the model's own inference inside a sentence. Six CGD descriptions use "and thus" ("role in assembly
+# of box H/ACA snoRNPs and thus pre-rRNA processing"), so "thus" counts only as "thus," (no description has it)
+INFERENCE_WORD_RE = re.compile(r"\b(?:therefore|hence)\b|\bthus,", re.IGNORECASE)
 # A "References:" or "See also:" line of the model's own
 PAPERLESS_REFERENCES_RE = re.compile(r"^\s*\**(?:References?|See also|Links?)\**\s*:", re.IGNORECASE)
 # A line led by a link that is not a list item ("[ALS3](/locus/...) (gene page) and ..."), or a parenthesized one

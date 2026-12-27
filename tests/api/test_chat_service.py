@@ -2029,3 +2029,15 @@ def test_a_references_line_without_papers_goes():
             "(cellular response to xenobiotic stimulus).\n\nReferences: [Mio et al. 1997](/reference/CAL1)")
     assert chat_service._drop_conclusions(text) == (
         "FKS1 is a glucan synthase.\n\nReferences: [Mio et al. 1997](/reference/CAL1)")
+
+
+def test_sentences_with_an_inference_word_go_from_gene_answers():
+    text = ("FKS1 encodes the glucan synthase subunit. The protein is therefore a key target of echinocandins, "
+            "and alterations modify susceptibility. It is induced in Spider biofilms.\n- a bullet thus kept")
+    assert chat_service._drop_conclusions(text) == (
+        "FKS1 encodes the glucan synthase subunit. It is induced in Spider biofilms.\n- a bullet thus kept")
+
+
+def test_a_quoted_description_with_and_thus_stays():
+    text = "Its protein has a role in assembly of box H/ACA snoRNPs and thus pre-rRNA processing."
+    assert chat_service._drop_conclusions(text) == text
