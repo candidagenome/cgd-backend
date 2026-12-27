@@ -2260,3 +2260,36 @@ class TestFollowUpOnThePreviousList:
     def test_other_follow_ups_go_to_the_model(self, enabled, monkeypatch):
         monkeypatch.setattr(chat_tools, "phenotype_terms", lambda db, q, organism=None: None)
         assert chat_service._answer_about_previous_list(None, self.history("Tell me more about these genes")) is None
+
+
+class TestOneListForTwoSets:
+    def phenotype_table(self):
+        return chat_service.GeneTable(
+            title="Genes whose null mutants show increased hyphal growth", organism="Candida albicans SC5314",
+            total=3, columns=[{"field": "gene", "header": "Gene"}], workbench=None,
+            rows=[{"gene": g, "systematic_name": f"C_{g}", "link": f"/locus/C_{g}", "description": f"{g} protein"}
+                  for g in ("CPP1", "HOG1", "SAC6")])
+
+    def test_the_go_term_looked_up_gives_the_second_list(self, monkeypatch):
+        go = {"title": "Genes annotated to response to oxidative stress (GO:0006979) or its child terms", "total": 2,
+              "organism": "Candida albicans SC5314", "columns": [], "workbench": "/w",
+              "rows": [{"gene": g, "systematic_name": f"C_{g}", "link": f"/locus/C_{g}", "description": ""}
+                       for g in ("HOG1", "CAP1")]}
+        monkeypatch.setattr(chat_tools, "run_tool_with_tables", lambda db, name, args: ("{}", [go]))
+        response = chat_service.ChatResponse(reply="Examples: ...", tables=[self.phenotype_table()], model="m",
+                                             tools_used=[{"name": "get_go_term", "arguments": {"goid": "GO:0006979"}}])
+        out = chat_service._with_second_list(None, response, "genes in oxidative stress that are also in hyphal growth")
+        assert out.reply.startswith("*Candida albicans* has 1 gene in both lists")
+        assert [r["gene"] for r in out.tables[0].rows] == ["HOG1"]
+
+    def test_without_a_second_list_the_answer_says_so(self, monkeypatch):
+        response = chat_service.ChatResponse(reply="Examples: ...", tables=[self.phenotype_table()], model="m")
+        out = chat_service._with_second_list(None, response, "genes in oxidative stress that are also in hyphal growth")
+        assert out.reply.startswith(chat_service.ONE_LIST_NOTE)
+
+    def test_the_first_lists_opening_leads_when_two_lookups_gave_openings(self):
+        a = "*Candida albicans* has 25 genes whose null mutants show increased hyphal growth in CGD's annotations."
+        b = "*Candida albicans* has 3 genes whose null mutants show absent hyphal growth in CGD's annotations."
+        out = chat_service._tidy_list_answer("Examples:\n- **CPP1** - phosphatase", {a, b},
+                                             tables=[{"opening": a}])
+        assert out.startswith(a)

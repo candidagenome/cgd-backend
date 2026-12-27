@@ -554,10 +554,13 @@ def _tidy_list_answer(text: str, openings: set[str], intros: Optional[set[str]] 
     opened, chosen = _apply_opening(text, openings)
     if require_opening and chosen is None:  # not an answer about the list (e.g. what a gene does)
         return text
-    if chosen is None and len(openings) == 1:
-        # The answer gives no count (it may start with the examples): the one lookup's opening goes first
-        chosen = next(iter(openings))
-        opened = f"{_opening_with_note(chosen, text)}\n\n{text}"
+    if chosen is None and openings:
+        # The answer gives no count (it may start with the examples): the opening of the one lookup, or of the first
+        # list shown when several lookups gave one (two phenotype lookups left the answer without any)
+        listed = [t.get("opening") for t in tables or [] if t.get("opening") in openings]
+        chosen = next(iter(openings)) if len(openings) == 1 else (listed[0] if listed else None)
+        if chosen:
+            opened = f"{_opening_with_note(chosen, text)}\n\n{text}"
     text = ORF_STATUS_RE.sub("", DESCRIPTION_CITES_RE.sub("", opened))
     # The examples (and their intro line) of the table the answer opens with, or of the only table that has some
     with_examples = [t for t in tables or [] if t.get("examples")]
@@ -801,6 +804,40 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
                         tables=[GeneTable(**t) for t in tables[:MAX_TABLES]], model=settings.llm_model)
 
 
+ONE_LIST_NOTE = ("The question asks for genes in two sets, but the lookups gave one list only, so this is not the "
+                 "overlap asked for; the list below is one of the two.")
+
+
+def _with_second_list(db: Session, response: ChatResponse, question: str) -> ChatResponse:
+    """
+    A "genes in X that are also in Y" answer with one gene list: when the model looked up the other set's GO term
+    but not its genes, the server fetches that term's genes and gives the overlap; otherwise the answer says it is
+    not the overlap asked for.
+    """
+    if not BOTH_SETS_RE.search(question):
+        return response
+    lists = [t for t in response.tables if t.title.startswith("Genes ") and not t.title.startswith("Genes in both")]
+    if len(lists) != 1 or any(t.title.startswith("Genes in both") for t in response.tables):
+        return response
+    goids = list(dict.fromkeys(str(t.arguments.get("goid")) for t in response.tools_used
+                               if t.name == "get_go_term" and t.arguments.get("goid")))
+    for goid in goids:
+        _, fetched = chat_tools.run_tool_with_tables(db, "genes_with_go_term", {"goid": goid})
+        go_table = next((t for t in fetched if t.get("rows")), None)
+        if not go_table or go_table["title"] == lists[0].title:
+            continue
+        both = _two_lists_table([go_table, lists[0].model_dump()], question)
+        if both:
+            both.pop("second_title", None)
+            both.pop("source_title", None)
+            sources = list(response.sources) + [Source(label=f"genes annotated to {goid}", link=f"/go/{goid}")]
+            return response.model_copy(update={"reply": _compose_list_answer(both), "tables": [GeneTable(**both)],
+                                               "sources": sources})
+    if response.reply.startswith(ONE_LIST_NOTE):
+        return response
+    return response.model_copy(update={"reply": f"{ONE_LIST_NOTE}\n\n{response.reply}"})
+
+
 # A gene-list question about conservation in another species ("conserved between C. albicans and C. parapsilosis")
 CONSERVED_QUESTION_RE = re.compile(r"\b(?:conserved|conservation|orthologs?|orthologues?|homologs?|counterparts?|"
                                    r"shared (?:with|between|by)|also (?:present|found) in)\b", re.IGNORECASE)
@@ -1029,6 +1066,7 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
             return cached.model_copy(update={"cached": True})
     response = _with_fallback_list(db, _answer(db, history), history[-1].content)
     response = _with_reference_labels(db, response)
+    response = _with_second_list(db, response, history[-1].content)
     response = _with_conservation(db, response, history[-1].content)
     if cache_key and response.reply not in (NO_ANSWER, UNFINISHED):
         answer_cache.set(cache_key, response, settings.chat_cache_seconds)
