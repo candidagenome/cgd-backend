@@ -1799,3 +1799,30 @@ class TestServerListForSearchOnlyAnswers:
         result = self.run(monkeypatch, [tool_call("get_orthologs", {"gene": "ERG11"})], reply,
                           "Which genes are orthologs of ERG11?")
         assert result.reply == reply and not result.tables
+
+
+def test_go_block_answers_keep_only_the_lead_block_and_cites():
+    block = "**GO annotations of EFG1:** 51 process terms; all are on its [GO tab](/locus/EFG1?tab=go)."
+    reply = ("EFG1 (CR_07890W_A) - a bHLH transcription factor. Its GO annotations are:\n\n"
+             "**Biological process annotations**\n\n- positive regulation of phenotypic switching - evidence: IMP\n\n"
+             "**Main GO processes:** [a](/go/1).\n\nOther GO annotations (all annotated to EFG1) include\n\n"
+             "CGD's description cites: [Lin et al. 2013](/reference/CAL1).\n\n"
+             "(Only the first two description references are shown on the gene page.)")
+    assert chat_service._with_go_block(reply, [block]) == (
+        f"EFG1 (CR_07890W_A) - a bHLH transcription factor.\n\n{block}\n\n"
+        "CGD's description cites: [Lin et al. 2013](/reference/CAL1).")
+
+
+def test_go_block_answers_skip_notes_and_annotation_lead_ins():
+    block = "**GO annotations of ALS3:** 15 process terms; all are on its [GO tab](/locus/ALS3?tab=go)."
+    for reply in ("**ALS3 (CR_07070C_A)** is annotated to the following Gene Ontology (GO) terms in CGD.",
+                  "(Annotations are supported by experimental evidence (IGI, IMP) as indicated in CGD.)"):
+        assert chat_service._with_go_block(reply, [block]) == block
+    reply = "ALS3 (CR_07070C_A) is a cell-wall adhesin. It is annotated to 23 GO terms."
+    assert chat_service._with_go_block(reply, [block]) == f"ALS3 (CR_07070C_A) is a cell-wall adhesin.\n\n{block}"
+
+
+def test_go_block_lead_loses_a_sentence_cut_before_a_list():
+    block = "**GO annotations of EFG1:** 51 process terms; all are on its [GO tab](/locus/EFG1?tab=go)."
+    reply = "EFG1 is a Verified ORF. Its protein, Efg1, is a bHLH transcription factor and\n- [a](/go/GO:1) (IMP)"
+    assert chat_service._with_go_block(reply, [block]) == f"EFG1 is a Verified ORF.\n\n{block}"

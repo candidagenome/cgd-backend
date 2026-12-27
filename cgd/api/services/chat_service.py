@@ -182,6 +182,8 @@ GO_HEADING_RE = re.compile(r"^\s*(?:#{1,6}\s*)?[*_]*\s*(?:GO annotations?|Gene O
                            r"(?:\s*\([^)\n]{0,40}\))?\s*[*_:]*\s*$", re.IGNORECASE)
 # A line of the model's own that only points to the GO tab ("(These are a subset of ... on the EFG1 GO tab.)")
 GO_TAB_POINTER_RE = re.compile(r"^\s*\(?[^\n]*(?:\bGO (?:tab|page)\b|\?tab=go\b)[^\n]*\)?\.?\s*$", re.IGNORECASE)
+# A sentence of the model's about GO annotations or their evidence, which a GO block answer gives itself
+GO_TALK_RE = re.compile(r"\bannotat|\bGO\b|Gene Ontology|\bevidence\b", re.IGNORECASE)
 # A question asking for the transcription factors among a process's genes, and descriptions that say so
 TF_QUESTION_RE = re.compile(r"\btranscription(?:al)? (?:factors?|regulators?)\b", re.IGNORECASE)
 TF_DESCRIPTION_RE = chat_tools.TF_DESCRIPTION_RE
@@ -910,30 +912,39 @@ def _transcription_factor_table(tables: list[dict]) -> Optional[dict]:
 
 def _with_go_block(text: str, blocks: Optional[list[str]]) -> str:
     """
-    A "what GO annotations ..." answer about one gene gets the server's GO block (counts per aspect, GO tab, terms
-    with evidence) in place of the Main GO line, and loses the model's own term list and its closing summary.
+    A "what GO annotations ..." answer about one gene is the model's opening paragraph (what the gene is), the
+    server's GO block (counts per aspect, GO tab, terms with evidence) and the "CGD's description cites" line. All
+    else the model writes goes: its own term lists, headings, Main GO line, GO tab pointers and summaries came in a
+    new wording each run, and the block already says it.
     """
     if not blocks or len(blocks) != 1:
         return text
-    lines = text.split("\n")
-    drop = set()
-    for i, line in enumerate(lines):
-        if (LIST_ITEM_RE.match(line) and re.search(r"\]\(/go/|\bGO:\d", line) or GO_CLOSER_RE.match(line)
-                or GO_HEADING_RE.match(line) or GO_TAB_POINTER_RE.match(line)):
-            drop.add(i)
-    for i in sorted(drop):  # the model's line introducing its term list
-        j = i - 1
-        while j >= 0 and not lines[j].strip():
-            j -= 1
-        if j >= 0 and j not in drop and lines[j].rstrip().endswith(":") and LIST_ITEM_RE.match(lines[i]):
-            drop.add(j)
-    text = re.sub(r"\n{3,}", "\n\n", "\n".join(line for i, line in enumerate(lines) if i not in drop)).strip()
-    if MAIN_GO_LINE_RE.search(text):
-        return MAIN_GO_LINE_RE.sub(lambda m: blocks[0], text, count=1)
-    cites = re.search(r"^[ \t]*\**CGD['\u2019]s description[^\n]*cites", text, re.MULTILINE | re.IGNORECASE)
-    if cites:
-        return f"{text[:cites.start()].rstrip()}\n\n{blocks[0]}\n\n{text[cites.start():]}"
-    return f"{text}\n\n{blocks[0]}" if text else blocks[0]
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+    cites = next((p for p in paragraphs if CITES_START_RE.match(p)), None)
+    lead = None
+    for paragraph in paragraphs:
+        first = paragraph.split("\n")[0]
+        if (paragraph is cites or LIST_ITEM_RE.match(first) or MAIN_GO_LINE_RE.match(first)
+                or GO_HEADING_RE.match(first) or HEADING_LINE_RE.match(first) or GO_TAB_POINTER_RE.match(first)
+                or paragraph.startswith("(")):
+            continue
+        # The paragraph up to any list in it, without a sentence introducing what follows ("Its GO terms are:")
+        kept = []
+        for line in paragraph.split("\n"):
+            if LIST_ITEM_RE.match(line):
+                break
+            kept.append(line)
+        sentences = re.split(r"(?<!\b[A-Z]\.)(?<=[.!?])\s+", " ".join(kept).strip())
+        # Sentences about the annotations themselves ("ALS3 is annotated to the following GO terms") are the block's
+        sentences = [x for x in sentences if not GO_TALK_RE.search(x)]
+        # nor one introducing what followed it, nor one the cut left unfinished ("... transcription factor and")
+        while sentences and (re.search(r"(?::|\binclude[sd]?|\bare)\s*$", sentences[-1])
+                             or not re.search(r"[.!?)\u201d\"]\s*$", sentences[-1])):
+            sentences.pop()
+        lead = " ".join(sentences).strip() or None
+        if lead:
+            break
+    return "\n\n".join(part for part in (lead, blocks[0], cites) if part)
 
 
 def _with_papers(text: str, papers: Optional[list[str]]) -> str:
