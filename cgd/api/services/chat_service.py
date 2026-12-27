@@ -447,9 +447,21 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
         if m.group(2) not in allowed_links:  # a CGD page no lookup returned
             return f"[{page_label(m.group(1), m.group(2))}]({m.group(2)})"
         label = page_label(m.group(1), m.group(2))
-        return f"[{_reference_label(label, references.get(m.group(2)))}]({m.group(2)})"
+        record = references.get(m.group(2))
+        if record and label.strip() == m.group(2):  # a paper labelled by its path: CGD's label
+            return f"[{record['label']}]({m.group(2)})"
+        return f"[{_reference_label(label, record)}]({m.group(2)})"
 
     text = MD_LINK_RE.sub(link, text)
+    # A paper written as "Author et al. YEAR (PMID N)" gets its link and CGD's label, matched by PMID
+    by_pmid = {n: (path, r) for path, r in references.items() if path in allowed_links
+               for n in r["numbers"] if len(n) > 4}
+
+    def cite_pmid(m):
+        found = by_pmid.get(m.group(2))
+        return f"[{found[1]['label']}]({found[0]})" if found else m.group(0)
+
+    text = re.sub(r"(?<!\[)\b([A-Z][\w'-]+ et al\.? \d{4}) \(PMID:? ?(\d+)\)", cite_pmid, text)
     # A paper written as CGD's label without its link ("**Hoyer et al. 1998, PMID 9644209**") gets the link
     for path, record in references.items():
         if path in allowed_links:
@@ -838,12 +850,18 @@ def _drop_conclusions(text: str) -> str:
     A gene answer without the model's own conclusions ("Thus, ...", "Overall, ...", "These mutations are the ones
     CGD lists"): they went beyond what CGD says ("constitutive" efflux, a list CGD does not keep).
     """
-    # Nothing of the model's after the last description-cites line: it added notes with mislabelled links there
-    # ("[ALS3](/locus/C1_02420C_A) (gene page) and the supporting references ..."); the server's own lines
-    # (location, sequences, papers) are added after this
-    cites = list(CITES_LINE_RE.finditer(text))  # the last one: a two-gene answer has one per gene
+    # After the last description-cites line the model added notes led by a mislabelled link ("[ALS3](/locus/
+    # C1_02420C_A) (gene page) and the supporting references ..."): those go. Its answer may also continue there
+    # (a list of ERG11 mutations after a cites sentence in the opening paragraph): that stays, and a single cites
+    # line moves to the end, where the server's own lines (location, sequences, papers) follow it
+    cites = list(CITES_LINE_RE.finditer(text))  # a two-gene answer has one per gene
     if cites:
-        text = text[:cites[-1].end()]
+        last = cites[-1]
+        after = [x for x in text[last.end():].split("\n") if not LINK_LED_LINE_RE.match(x)]
+        rest = "\n".join(after).strip()
+        text = text[:last.end()] if not rest else (
+            f"{text[:last.start()].rstrip()}\n\n{rest}\n\n{last.group(0).strip()}" if len(cites) == 1
+            else f"{text[:last.end()]}\n\n{rest}")
     lines = []
     for line in text.split("\n"):
         line = CONCLUSION_CLAUSE_RE.sub(".", line)
@@ -998,6 +1016,11 @@ def _drop_gene_link_lines(text: str) -> str:
     return "\n".join(lines).strip()
 
 
+# Per-gene lookups that bring the gene's summary when the model did not ask for it (not regulation: its answers
+# keep their list layout)
+SUMMARY_COMPANION_OF = {"get_phenotypes", "get_references", "get_interactions", "get_orthologs"}
+
+
 def _with_go_lookups(calls: list[dict], used: list[ToolUse], question: str = "") -> list[dict]:
     """
     A gene summary lookup comes with the gene's GO lookup, so every gene answer gets the Main GO line (the model
@@ -1008,6 +1031,23 @@ def _with_go_lookups(calls: list[dict], used: list[ToolUse], question: str = "")
     names = [c.get("function", {}).get("name") for c in calls] + [t.name for t in used]
     if any(n in GENE_LIST_TOOLS for n in names):
         return calls
+    # A gene's phenotypes, papers, interactions or orthologs looked up without its summary: the summary too, so the
+    # answer names the gene from CGD (the model wrote "EFG1 (systematic name EFG1)") and gets Main GO and cites
+    summarized = {str(t.arguments.get("gene", "")).upper() for t in used if t.name == "get_gene"} | {
+        str(_parse_arguments(c.get("function", {}).get("arguments")).get("gene", "")).upper()
+        for c in calls if c.get("function", {}).get("name") == "get_gene"}
+    summaries = []
+    for call in calls:
+        if call.get("function", {}).get("name") not in SUMMARY_COMPANION_OF:
+            continue
+        args = _parse_arguments(call.get("function", {}).get("arguments"))
+        gene = str(args.get("gene") or "").strip()
+        if gene and gene.upper() not in summarized:
+            summarized.add(gene.upper())
+            summaries.append({"id": f"auto_s{len(used) + len(calls) + len(summaries)}", "type": "function",
+                              "function": {"name": "get_gene", "arguments": json.dumps(
+                                  {"gene": gene, **({"organism": args["organism"]} if args.get("organism") else {})})}})
+    calls = calls + summaries
     companions = ["get_go_annotations"] + (["get_references"] if PAPERS_QUESTION_RE.search(question) else [])
 
     def made(tool: str) -> set[str]:
@@ -1053,6 +1093,8 @@ FALLBACK_FILLER_RE = re.compile(r"\b(?:when|deleted|deletion|result|results|resu
 # A concluding clause inside a sentence ("...; thus, mutations in FKS1 can confer echinocandin resistance.")
 CONCLUSION_CLAUSE_RE = re.compile(r"[;,]\s*(?:thus|hence|therefore|thereby|indicating|suggesting|implying)\b[^.\n]*\.",
                                   re.IGNORECASE)
+# A line led by a link that is not a list item ("[ALS3](/locus/...) (gene page) and ..."), or a parenthesized one
+LINK_LED_LINE_RE = re.compile(r"^\s*\(?\[[^\]\n]+\]\([^)\s]+\)")
 # The whole description-cites line of a gene answer
 CITES_LINE_RE = re.compile(r"^[ \t]*\**CGD['\u2019]s description[^\n]*\bcites\b[^\n]*", re.IGNORECASE | re.MULTILINE)
 # A concluding sentence of the model's own in a gene answer ("Thus, CDR1 provides a constitutive ..."), or one

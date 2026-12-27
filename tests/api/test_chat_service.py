@@ -1945,3 +1945,36 @@ def test_a_long_phenotype_result_keeps_its_page_link_as_a_source(monkeypatch):
     assert text.endswith("[truncated]")
     assert chat_tools.sources("get_phenotypes", {"gene": "EFG1"}, text) == [
         {"label": "EFG1 phenotypes", "link": "/locus/EFG1?tab=phenotype"}]
+
+
+class TestAnswerContinuesAfterCites:
+    def test_content_after_a_single_cites_line_stays_and_the_cites_line_moves_last(self):
+        text = ("ERG11 is a demethylase.\n\nCGD's description cites: [Kelly et al. 1995](/reference/CAL1).\n\n"
+                "Mutations associated with fluconazole resistance:\n- Y257H - in C. albicans\n\n"
+                "[ALS3](/locus/C5_00660C_A) (gene page) and references give details.")
+        assert chat_service._drop_conclusions(text) == (
+            "ERG11 is a demethylase.\n\nMutations associated with fluconazole resistance:\n- Y257H - in C. albicans"
+            "\n\nCGD's description cites: [Kelly et al. 1995](/reference/CAL1).")
+
+    def test_a_phenotype_lookup_brings_the_gene_summary_and_its_go(self, enabled, monkeypatch):
+        ran = []
+        monkeypatch.setattr(chat_tools, "run_tool_with_tables",
+                            lambda db, name, args: (ran.append(name), ("{}", []))[1])
+        scripted_model(monkeypatch, [{"content": "", "tool_calls": [tool_call("get_phenotypes", {"gene": "EFG1"})]},
+                                     {"content": "Phenotypes."}])
+        chat_service.chat(None, ask("What phenotypes have been reported for an EFG1 null mutant?"))
+        assert ran == ["get_phenotypes", "get_gene", "get_go_annotations"]
+
+    def test_author_year_pmid_citations_get_cgd_links(self):
+        refs = {"/reference/CAL1": {"label": "Nobile et al. 2012, PMID 22265407", "author": "Nobile",
+                                    "numbers": {"2012", "22265407"}}}
+        reply = "CGD's description cites: Nobile et al. 2012 (PMID 22265407) and Prasad et al. 1995 (PMID 7614555)."
+        assert chat_service._clean_reply(reply, {"/reference/CAL1"}, references=refs) == (
+            "CGD's description cites: [Nobile et al. 2012, PMID 22265407](/reference/CAL1) and Prasad et al. 1995 "
+            "(PMID 7614555).")
+
+    def test_a_paper_link_labelled_by_its_path_gets_cgd_label(self):
+        refs = {"/reference/CAL1": {"label": "Kelly et al. 1995, PMID 7864896", "author": "Kelly",
+                                    "numbers": {"1995", "7864896"}}}
+        assert chat_service._clean_reply("See ([/reference/CAL1](/reference/CAL1)).", {"/reference/CAL1"},
+                                         references=refs) == "See ([Kelly et al. 1995, PMID 7864896](/reference/CAL1))."
