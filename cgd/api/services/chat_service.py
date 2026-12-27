@@ -160,8 +160,6 @@ GENE_LINE_RE = re.compile(r"^\s*(?:\*\*)?\[[^\]]+\]\(/locus/[^)]+\)")
 LINK_ONLY_RE = re.compile(r"^\s*\[[^\]]+\]\([^)]+\)\.?\s*$")
 # A sentence that turns a gene list into genes needed for something ("genes that CGD records as needed for")
 NECESSITY_RE = re.compile(r"\b(?:needed|required|essential|necessary) for\b", re.IGNORECASE)
-# A sentence of the model's own that sizes up the list in words ("many of these genes"), not the lookup's numbers
-VAGUE_AMOUNT_RE = re.compile(r"\b(?:many|most|majority|several|numerous)\b", re.IGNORECASE)
 # Emphasis kept in a gene answer: bold at the start of a line ("**ALS3** (CR_07070C_A)"), on the Main GO label or an
 # ORF status, and italics on species names (*Candida albicans*, *C. auris*, *Streptococcus gordonii*)
 KEPT_BOLD_RE = re.compile(r"^[ \t]*(?:[-•][ \t]+)?\*\*[^*\n]+\*\*|\*\*(?:Main GO processes:?|Verified|Uncharacterized|"
@@ -688,10 +686,9 @@ def _replace_examples_intro(text: str, intro: str) -> str:
 
 def _drop_lead_claims(text: str, opening: Optional[str]) -> str:
     """
-    Drop the model's own sentences after the lookup's opening (and its caveat and counts) on the opening's line that
-    call the genes needed or required, size the list up in words ("many of these genes are required for hyphal
-    development") or restate the opening's numbers: the opening already gives them. A sentence ending in a colon
-    (the examples intro) stays.
+    Drop the model's own sentences after the lookup's opening (and its caveat and counts) on the opening's line,
+    keeping only a sentence ending in a colon (the examples intro): they restated the opening's numbers, sized the
+    list up in words ("many of these genes are required"), or pointed to the GO term page the opening links.
     """
     if not opening:
         return text
@@ -706,14 +703,9 @@ def _drop_lead_claims(text: str, opening: Optional[str]) -> str:
         if end < 0:
             return text
         rest = re.split(r"(?<![A-Z]\.)(?<=[.!?])\s+", line[end:].strip()) if line[end:].strip() else []
-        # Numbers of the opening's own (gene count, composition): a sentence giving two of them restates it
-        numbers = {n.replace(",", "") for n in re.findall(r"\b\d[\d,]*\b", re.sub(r"GO:\d+", "", opening))}
-
-        def restates(sentence: str) -> bool:
-            return len(numbers & {n.replace(",", "") for n in re.findall(r"\b\d[\d,]*\b", sentence)}) >= 2
-
-        kept = [r for r in rest if r.rstrip().endswith(":")
-                or not (NECESSITY_RE.search(r) or VAGUE_AMOUNT_RE.search(r) or restates(r))]
+        # Only the examples intro stays: every other sentence of the model's there restates the opening, sizes the
+        # list up in words, calls the genes required, or points to pages the opening and table already link
+        kept = [r for r in rest if r.rstrip().endswith(":")]
         lines[i] = " ".join([line[:end]] + kept)
         break
     return "\n".join(lines)

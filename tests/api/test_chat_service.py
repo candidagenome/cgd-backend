@@ -1051,7 +1051,7 @@ class TestListAnswers:
         reply = ("CGD links *112 *Candida albicans* genes* to hyphal growth in C. albicans. The GO definition "
                  "reads: \"Growth of fungi.\"")
         assert chat_service._tidy_list_answer(reply, {opening}) == (
-            f"{opening} {chat_service.GO_PROCESS_NOTE} The GO definition reads: \"Growth of fungi.\"")
+            f"{opening} {chat_service.GO_PROCESS_NOTE}")  # the model's sentences after the opening go
 
     def test_go_list_drops_the_repeated_go_link_and_a_needed_for_closer(self):
         opening = ("*Candida albicans* has 112 genes annotated to the GO process "
@@ -1063,7 +1063,7 @@ class TestListAnswers:
                  "See the table for all of them.")
         intro = "Examples with the most CGD papers for this term:"
         assert chat_service._tidy_list_answer(reply, {opening}, {intro}) == (
-            f"{opening} {chat_service.GO_PROCESS_NOTE} The GO definition reads: \u201cGrowth of fungi.\u201d\n\n"
+            f"{opening} {chat_service.GO_PROCESS_NOTE}\n\n"
             f"{intro}\n- [EFG1](/locus/CR_07890W_A) - required for hyphal growth.\n"
             "- [ALS1](/locus/C6_03700W_A) - adhesin.")  # nothing of the model's follows the bullets
 
@@ -1125,7 +1125,7 @@ class TestListAnswers:
                     "*Candida albicans* has 1,303 genes whose CGD descriptions mention required or hyphal."}
         reply = "*Candida albicans* has **1,303** genes whose CGD descriptions mention hyphal growth. More."
         assert chat_service._tidy_list_answer(reply, openings) == (
-            "*Candida albicans* has 1,303 genes whose CGD descriptions mention required or hyphal. More.")
+            "*Candida albicans* has 1,303 genes whose CGD descriptions mention required or hyphal.")
 
     def test_regulation_answers_get_their_opening_and_caveat(self, enabled, monkeypatch):
         opening = ("In *Candida albicans*, CGD documents 62 transcription factors that regulate EFG1, including EFG1 "
@@ -1140,7 +1140,7 @@ class TestListAnswers:
                         "regulators of EFG1. Examples include BRG1."},
         ])
         reply = chat_service.chat(None, ask("Which transcription factors regulate EFG1?")).reply
-        assert reply == f"{opening} {chat_service.REGULATION_NOTE} Examples include BRG1."
+        assert reply == f"{opening} {chat_service.REGULATION_NOTE}"  # model sentences after it go
 
     def test_regulator_bullets_keep_direction_and_evidence_apart(self):
         row = {"gene": "WOR1", "systematic_name": "C1_10150W_A", "link": "/locus/C1_10150W_A",
@@ -1313,7 +1313,7 @@ def test_model_claims_after_the_go_opening_go():
     out = chat_service._tidy_list_answer(reply, {opening}, {intro})
     head = out.split("\n")[0]
     assert "many of these" not in head
-    assert head.endswith(f"(IMP or IGI). They cover C. albicans morphology. {intro}")
+    assert head.endswith(f"(IMP or IGI). {intro}")  # no model sentence stays between the opening and intro
 
 
 def test_a_complete_set_pointer_after_the_bullets_goes():
@@ -1826,3 +1826,14 @@ def test_go_block_lead_loses_a_sentence_cut_before_a_list():
     block = "**GO annotations of EFG1:** 51 process terms; all are on its [GO tab](/locus/EFG1?tab=go)."
     reply = "EFG1 is a Verified ORF. Its protein, Efg1, is a bHLH transcription factor and\n- [a](/go/GO:1) (IMP)"
     assert chat_service._with_go_block(reply, [block]) == f"EFG1 is a Verified ORF.\n\n{block}"
+
+
+def test_a_pointer_after_the_list_opening_goes():
+    opening = ("*Candida albicans* has 110 genes annotated to the GO process [response to oxidative stress "
+               "(GO:0006979)](/go/GO:0006979) or its child terms. In 53 of them, the CGD description mentions "
+               '"oxidative" or "stress"; 83 have mutant evidence (IMP or IGI).')
+    intro = "Examples, ranked by relevance:"
+    reply = (f"{opening} The full list is shown in CGD\u2019s GO term page /go/GO:0006979. {intro}\n"
+             "- **CAP1** - factor.")
+    head = chat_service._tidy_list_answer(reply, {opening}, {intro}).split("\n")[0]
+    assert "full list" not in head and head.endswith(f"(IMP or IGI). {intro}")
