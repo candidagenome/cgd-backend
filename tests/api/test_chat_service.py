@@ -1998,3 +1998,27 @@ class TestSmallTidies:
                 "[fungal-type cell wall (1->3)-beta-D-glucan biosynthetic process](/go/GO:0071970).")
         out = chat_service._drop_main_go_restatement(text)
         assert out.startswith("FKS1 is a glucan synthase.\n\n**Main GO processes:**")
+
+
+class TestCitationsFromCgd:
+    def test_reference_links_labelled_by_id_get_citations(self, monkeypatch):
+        monkeypatch.setattr(chat_tools, "reference_labels", lambda db, ids: {
+            "CAL0000158281": "Morio et al. 2010, PMID 23216650"})
+        response = chat_service.ChatResponse(reply="- Y257H ([CAL0000158281](/reference/CAL0000158281)), "
+                                                   "[CAL9](/reference/CAL9)", model="m")
+        out = chat_service._with_reference_labels(None, response)
+        assert out.reply == ("- Y257H ([Morio et al. 2010, PMID 23216650](/reference/CAL0000158281)), "
+                             "[CAL9](/reference/CAL9)")
+
+    def test_a_gene_answer_without_the_cites_line_gets_it(self, enabled, monkeypatch):
+        gene = json.dumps({"Candida albicans SC5314": {"gene_name": "EFG1", "description_references": [
+            {"label": "Lin et al. 2013, PMID 23637598", "link": "/reference/CAL1"},
+            {"label": "Stoldt et al. 1997, PMID 9155024", "link": "/reference/CAL2"},
+            {"label": "X et al. 2000", "link": "/reference/CAL3"}]}})
+        monkeypatch.setattr(chat_tools, "run_tool_with_tables",
+                            lambda db, name, args: (gene if name == "get_gene" else "{}", []))
+        scripted_model(monkeypatch, [{"content": "", "tool_calls": [tool_call("get_gene", {"gene": "EFG1"})]},
+                                     {"content": "EFG1 null mutants are viable."}])
+        reply = chat_service.chat(None, ask("What phenotypes have been reported for an EFG1 null mutant?")).reply
+        assert reply.endswith("CGD's description cites: [Lin et al. 2013, PMID 23637598](/reference/CAL1), "
+                              "[Stoldt et al. 1997, PMID 9155024](/reference/CAL2).")

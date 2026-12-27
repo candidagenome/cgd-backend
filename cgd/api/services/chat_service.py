@@ -750,7 +750,7 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
               openings: Optional[set] = None, intros: Optional[set] = None,
               known_ids: Optional[set] = None, papers: Optional[list[str]] = None,
               extras: Optional[set] = None, go_blocks: Optional[list[str]] = None,
-              question: str = "") -> ChatResponse:
+              question: str = "", cites_lines: Optional[dict] = None) -> ChatResponse:
     # A Main GO line belongs to an answer about one gene, not to a gene list or regulation answer with a table
     reply = _clean_reply(content, links, gene_links, references, None if tables else main_go, known_ids)
     tf_table = (_transcription_factor_table(tables) if tables and TF_QUESTION_RE.search(question)
@@ -775,6 +775,9 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
         reply = _drop_main_go_restatement(_drop_conclusions(_tidy_gene_prose(reply)))
         reply = _with_gene_facts(reply, extras)
         reply = _with_go_block(reply, go_blocks)
+        if reply and cites_lines and len(cites_lines) == 1 and not CITES_LINE_RE.search(reply):
+            # A one-gene answer that left out the description's citations: CGD's own line
+            reply = f"{reply}\n\n{next(iter(cites_lines.values()))}"
         reply = _with_papers(reply, papers)
     for table in tables:
         table.pop("source_title", None)
@@ -782,6 +785,45 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
                         tools_used=used,
                         sources=[Source(**s) for s in sources],
                         tables=[GeneTable(**t) for t in tables[:MAX_TABLES]], model=settings.llm_model)
+
+
+# A paper link labelled only by its CGD reference ID (or path): "[CAL0000158281](/reference/CAL0000158281)"
+ID_LABELLED_REF_RE = re.compile(r"\[(?:/reference/)?(CAL\d+)\]\(/reference/\1\)")
+
+
+def _cites_lines(result: str) -> dict[str, str]:
+    """A gene summary's "CGD's description cites" line (its newest and oldest description papers), by gene."""
+    try:
+        data = json.loads(result)
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    entries = [(org, d) for org, d in data.items() if isinstance(d, dict) and d.get("description_references")]
+    if not entries:
+        return {}
+    org, d = next(((o, x) for o, x in entries if o.startswith("Candida albicans")), entries[0])
+    refs = [f"[{r['label']}]({r['link']})" for r in d["description_references"][:2]]
+    gene = (d.get("gene_name") or d.get("systematic_name") or org).upper()
+    return {gene: f"CGD's description cites: {', '.join(refs)}."}
+
+
+def _with_reference_labels(db: Session, response: ChatResponse) -> ChatResponse:
+    """
+    Paper links the model labelled with a CGD reference ID get the paper's citation from CGD's reference table
+    (papers from a site search come without one).
+    """
+    ids = ID_LABELLED_REF_RE.findall(response.reply)
+    if not ids:
+        return response
+    try:
+        labels = chat_tools.reference_labels(db, ids)
+    except Exception as exc:  # the answer stands with ID labels
+        logger.warning("chat: reference labels failed: %s", exc)
+        return response
+    reply = ID_LABELLED_REF_RE.sub(lambda m: f"[{labels[m.group(1)]}](/reference/{m.group(1)})"
+                                   if m.group(1) in labels else m.group(0), response.reply)
+    return response.model_copy(update={"reply": reply})
 
 
 def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
@@ -794,6 +836,7 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
         if cached is not None:
             return cached.model_copy(update={"cached": True})
     response = _with_fallback_list(db, _answer(db, history), history[-1].content)
+    response = _with_reference_labels(db, response)
     if cache_key and response.reply not in (NO_ANSWER, UNFINISHED):
         answer_cache.set(cache_key, response, settings.chat_cache_seconds)
     return response
@@ -1181,6 +1224,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     question = history[-1].content if history else ""
     papers: list[str] = []  # server-written paper lists for "what papers ..." questions about one gene
     extras: set[str] = set()  # server-written Location / Sequences lines for questions asking for them
+    cites_lines: dict[str, str] = {}  # gene -> its "CGD's description cites" line, for answers that leave it out
     go_blocks: list[str] = []  # server-written GO term lists for "what GO annotations ..." questions
     # Systematic names the answer may give: those the conversation or a lookup gave
     known_ids = {i.lower() for m in recent for i in SYSTEMATIC_ID_RE.findall(m.content)}
@@ -1215,7 +1259,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
                 messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
                 content = _final_answer(messages, tools)
             return _response(content, NO_ANSWER, used, links, gene_links, tables, sources, references, main_go,
-                             openings, intros, known_ids, papers, extras, go_blocks, question)
+                             openings, intros, known_ids, papers, extras, go_blocks, question, cites_lines)
         calls = _with_go_lookups(calls, used, question)
         messages.append({"role": "assistant", "content": message.get("content") or "", "tool_calls": calls})
         for i, call in enumerate(calls):
@@ -1242,6 +1286,8 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
             links.update(TOOL_LINK_RE.findall(result))
             references.update(_reference_records(result))
             main_go.update(json.loads(f'"{x}"') for x in MAIN_GO_RESULT_RE.findall(result))
+            if name == "get_gene":
+                cites_lines.update(_cites_lines(result))
             if LOCATION_QUESTION_RE.search(question) and not LOCALIZATION_QUESTION_RE.search(question):
                 extras.update(json.loads(f'"{x}"') for x in LOCATION_RESULT_RE.findall(result))
             if SEQUENCE_QUESTION_RE.search(question):
@@ -1258,4 +1304,4 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     # out: without the tool list, Bedrock's gpt-oss still answers with a lookup call and no text
     messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
     return _response(_final_answer(messages, tools), UNFINISHED, used, links, gene_links, tables, sources, references,
-                     main_go, openings, intros, known_ids, papers, extras, go_blocks, question)
+                     main_go, openings, intros, known_ids, papers, extras, go_blocks, question, cites_lines)

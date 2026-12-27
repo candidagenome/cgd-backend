@@ -1039,6 +1039,16 @@ def _short_citation(citation: Optional[str]) -> str:
     return f"{m.group(1)} et al. {m.group(2)}" if m else (citation or "")
 
 
+def reference_labels(db: Session, dbxref_ids: list[str]) -> dict[str, str]:
+    """CGD reference ID -> its short citation and PMID ("Morio et al. 2010, PMID 23216650")."""
+    ids = sorted({i for i in dbxref_ids if i})
+    if not ids:
+        return {}
+    rows = db.query(Reference.dbxref_id, Reference.citation, Reference.pubmed).filter(
+        Reference.dbxref_id.in_(ids[:900])).all()
+    return {r.dbxref_id: _short_citation(r.citation) + (f", PMID {r.pubmed}" if r.pubmed else "") for r in rows}
+
+
 def _study_summary(st: dict, counts: dict) -> str:
     """
     One sentence per study with its numbers and its own definitions, so the model cannot pair one study's
