@@ -2022,3 +2022,10 @@ class TestCitationsFromCgd:
         reply = chat_service.chat(None, ask("What phenotypes have been reported for an EFG1 null mutant?")).reply
         assert reply.endswith("CGD's description cites: [Lin et al. 2013, PMID 23637598](/reference/CAL1), "
                               "[Stoldt et al. 1997, PMID 9155024](/reference/CAL2).")
+
+
+def test_a_references_line_without_papers_goes():
+    text = ("FKS1 is a glucan synthase.\n\n**References**: [FKS1](/locus/C1_02420C_A) | [GO:0071466](/go/GO:0071466) "
+            "(cellular response to xenobiotic stimulus).\n\nReferences: [Mio et al. 1997](/reference/CAL1)")
+    assert chat_service._drop_conclusions(text) == (
+        "FKS1 is a glucan synthase.\n\nReferences: [Mio et al. 1997](/reference/CAL1)")

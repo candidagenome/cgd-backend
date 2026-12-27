@@ -925,6 +925,8 @@ def _drop_conclusions(text: str) -> str:
             else f"{text[:last.end()]}\n\n{rest}")
     lines = []
     for line in text.split("\n"):
+        if PAPERLESS_REFERENCES_RE.match(line) and not re.search(r"/reference/|\bPMID\b", line):
+            continue  # "**References:** FKS1 | GO:0071466": gene and GO links the answer already shows
         line = CONCLUSION_CLAUSE_RE.sub(".", line)
         sentences = re.split(r"(?<!\b[A-Z]\.)(?<=[.!?])\s+", line)
         kept = [x for x in sentences if not CONCLUSION_RE.search(x)]
@@ -1154,6 +1156,8 @@ FALLBACK_FILLER_RE = re.compile(r"\b(?:when|deleted|deletion|result|results|resu
 # A concluding clause inside a sentence ("...; thus, mutations in FKS1 can confer echinocandin resistance.")
 CONCLUSION_CLAUSE_RE = re.compile(r"[;,]\s*(?:thus|hence|therefore|thereby|indicating|suggesting|implying)\b[^.\n]*\.",
                                   re.IGNORECASE)
+# A "References:" or "See also:" line of the model's own
+PAPERLESS_REFERENCES_RE = re.compile(r"^\s*\**(?:References?|See also|Links?)\**\s*:", re.IGNORECASE)
 # A line led by a link that is not a list item ("[ALS3](/locus/...) (gene page) and ..."), or a parenthesized one
 LINK_LED_LINE_RE = re.compile(r"^\s*\(?\[[^\]\n]+\]\([^)\s]+\)")
 # The whole description-cites line of a gene answer
