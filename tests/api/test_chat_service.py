@@ -2884,3 +2884,21 @@ def test_gene_phenotypes_are_listed_from_the_annotations(monkeypatch):
         "- **resistance to chemicals: decreased** (1 annotation); strains: SN152 (1); chemicals: fluconazole\n\n"
         "All annotations, with their papers, are on the [Phenotype tab](/locus/EFG1?tab=phenotype).\n\n"
         "**Main GO processes:** x.\n\nCGD's description cites: [Lin](/reference/CAL1).")
+
+
+def test_go_term_enrichment_question_is_a_go_term_finder_howto(monkeypatch):
+    sections = [{"path": "/help/go-term-finder", "section": "Background and Description", "text": "The GO Term Finder "
+                 "tool allows you to find shared GO terms."},
+                {"path": "/help/go-term-finder", "section": "Query Page", "anchor": "query", "text": "Options below. "
+                 "Step 1: Choose Strain: Pick one. Step 2: Enter genes: Type them."},
+                {"path": "/help/gene-list-workbench", "section": "Enrichment tabs", "anchor": "enrichment",
+                 "text": "Each tab lists the terms shared by more genes in your list than expected. A term is tested."}]
+    monkeypatch.setattr(chat_tools, "_help_sections", lambda: (sections, {}))
+    monkeypatch.setattr(chat_tools, "site_pages", lambda: {"/help/go-term-finder": "GO Term Finder",
+                                                           "/go-term-finder": "GO Term Finder"})
+    reply = chat_service._answer_tool_howto(
+        "I have a list of 50 upregulated genes. How do I test them for GO term enrichment?").reply
+    assert "  - Step 2: Enter genes: Type them." in reply
+    assert reply.endswith('Also: the [Gene List Workbench](/gene-list-workbench) tests a pasted list in its '
+                          '[enrichment tabs](/help/gene-list-workbench#enrichment): "Each tab lists the terms shared '
+                          'by more genes in your list than expected."')

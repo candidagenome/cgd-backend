@@ -1062,7 +1062,8 @@ HOWTO_QUESTION_RE = re.compile(r"\bhow (?:do|can|should) (?:i|you|we)\b|\bhow to
                                r"\binstructions?\b|\bguide me\b", re.IGNORECASE)
 TOOL_HELP_PAGES = (  # (question words, help page, tool page)
     (r"\bbatch download\b", "/help/batch-download", "/batch-download"),
-    (r"\bgo term finder\b|\b(?:go|gene ontology) enrichment\b", "/help/go-term-finder", "/go-term-finder"),
+    (r"\bgo term finder\b|\b(?:go|gene ontology)(?: terms?)? enrichment\b|\benriched (?:go|gene ontology) terms?\b|"
+     r"\benrichment (?:for|of|in) (?:go|gene ontology)\b", "/help/go-term-finder", "/go-term-finder"),
     (r"\bcrispr\b|\bsgrnas?\b|\bguide rnas?\b", "/help/crispr", "/crispr"),
     (r"\bblast\b", "/help/blast", "/blast"),
     (r"\bpatmatch\b|\bpattern match", "/help/patmatch", "/patmatch"),
@@ -1131,6 +1132,18 @@ def _howto_lead(text: str, tool: str) -> str:
     return lead[:1].upper() + lead[1:]
 
 
+def _workbench_enrichment_line() -> Optional[str]:
+    """The Gene List Workbench's own sentence on its enrichment tabs, as the other way to test a gene list."""
+    sec = next((x for x in chat_tools._help_sections()[0] if x.get("path") == "/help/gene-list-workbench"
+                and x.get("section") == "Enrichment tabs" and x.get("text")), None)
+    if not sec:
+        return None
+    first = SENTENCE_SPLIT_RE.split(sec["text"].strip())[0]
+    link = f"/help/gene-list-workbench#{sec['anchor']}" if sec.get("anchor") else "/help/gene-list-workbench"
+    return (f"Also: the [Gene List Workbench](/gene-list-workbench) tests a pasted list in its "
+            f"[enrichment tabs]({link}): \"{first}\"")
+
+
 def _answer_tool_howto(question: str) -> Optional[ChatResponse]:
     """
     "How to batch download ...", "How to use GO Term Finder ...", "How to design CRISPR sgRNA ...": the tool's help
@@ -1175,9 +1188,13 @@ def _answer_tool_howto(question: str) -> Optional[ChatResponse]:
     if not steps:
         return None
     lead = _howto_lead(intro["text"], tool_title)
-    reply = "\n\n".join(
-        [f"From CGD's [{tool_title} help page]({help_path}): {lead}", "\n".join(steps),
-         f"The [help page]({help_path}) has the full instructions. Open the tool: [{tool_title}]({tool_path})."])
+    parts = [f"From CGD's [{tool_title} help page]({help_path}): {lead}", "\n".join(steps),
+             f"The [help page]({help_path}) has the full instructions. Open the tool: [{tool_title}]({tool_path})."]
+    if help_path == "/help/go-term-finder":
+        alternative = _workbench_enrichment_line()
+        if alternative:
+            parts.append(alternative)
+    reply = "\n\n".join(parts)
     return ChatResponse(reply=reply, model=settings.llm_model,
                         tools_used=[ToolUse(name="search_help", arguments={"query": tool_title})],
                         sources=[Source(label=f"CGD help: {title}", link=help_path),
