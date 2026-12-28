@@ -1190,15 +1190,15 @@ def _answer_tool_howto(question: str) -> Optional[ChatResponse]:
     lead = _howto_lead(intro["text"], tool_title)
     parts = [f"From CGD's [{tool_title} help page]({help_path}): {lead}", "\n".join(steps),
              f"The [help page]({help_path}) has the full instructions. Open the tool: [{tool_title}]({tool_path})."]
+    sources = [Source(label=f"CGD help: {title}", link=help_path), Source(label=tool_title, link=tool_path)]
     if help_path == "/help/go-term-finder":
         alternative = _workbench_enrichment_line()
         if alternative:
             parts.append(alternative)
+            sources.append(Source(label="CGD help: Gene List Workbench", link="/help/gene-list-workbench"))
     reply = "\n\n".join(parts)
-    return ChatResponse(reply=reply, model=settings.llm_model,
-                        tools_used=[ToolUse(name="search_help", arguments={"query": tool_title})],
-                        sources=[Source(label=f"CGD help: {title}", link=help_path),
-                                 Source(label=tool_title, link=tool_path)])
+    return ChatResponse(reply=reply, model=settings.llm_model, sources=sources,
+                        tools_used=[ToolUse(name="search_help", arguments={"query": tool_title})])
 
 
 # "Which gene corresponds to orf19.610, and what is its current Assembly 22 identifier?": written by the server (the

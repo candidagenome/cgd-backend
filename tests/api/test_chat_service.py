@@ -2896,8 +2896,11 @@ def test_go_term_enrichment_question_is_a_go_term_finder_howto(monkeypatch):
     monkeypatch.setattr(chat_tools, "_help_sections", lambda: (sections, {}))
     monkeypatch.setattr(chat_tools, "site_pages", lambda: {"/help/go-term-finder": "GO Term Finder",
                                                            "/go-term-finder": "GO Term Finder"})
-    reply = chat_service._answer_tool_howto(
-        "I have a list of 50 upregulated genes. How do I test them for GO term enrichment?").reply
+    answer = chat_service._answer_tool_howto(
+        "I have a list of 50 upregulated genes. How do I test them for GO term enrichment?")
+    reply = answer.reply
+    assert [src.link for src in answer.sources] == ["/help/go-term-finder", "/go-term-finder",
+                                                    "/help/gene-list-workbench"]
     assert "  - Step 2: Enter genes: Type them." in reply
     assert reply.endswith('Also: the [Gene List Workbench](/gene-list-workbench) tests a pasted list in its '
                           '[enrichment tabs](/help/gene-list-workbench#enrichment): "Each tab lists the terms shared '
