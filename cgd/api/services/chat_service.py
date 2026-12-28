@@ -1526,9 +1526,108 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     response = _with_reference_labels(db, response)
     response = _with_second_list(db, response, history[-1].content)
     response = _with_conservation(db, response, history[-1].content)
+    response = _with_qualifier_evidence(db, response, history[-1].content)
+    response = response.model_copy(update={"reply": _drop_repeated_systematic_line(response.reply)})
     if cache_key and response.reply not in (NO_ANSWER, UNFINISHED):
         answer_cache.set(cache_key, response, settings.chat_cache_seconds)
     return response
+
+
+# "Is EFG1 a verified or uncharacterized ORF, and what evidence supports that?": CGD's rule and the gene's own
+# experimental GO annotations, written by the server (the model said the description's papers verified it)
+QUALIFIER_QUESTION_RE = re.compile(r"\b(?:verified|uncharacteri[sz]ed|dubious)\b", re.IGNORECASE)
+# Codes that do not count as experimental for CGD's Verified label (the help pages' list, plus ND: no data)
+NON_EXPERIMENTAL_CODES = {"IEA", "ISS", "RCA", "ISA", "ISM", "ISO", "NAS", "ND"}
+QUALIFIER_HELP_PAGES = ("/help/locus", "/help/feature-search", "/help/sequence")
+ALBICANS_NAME_RE = re.compile(r"C[1-7R]_\d{5}[WC]_[AB]|orf19\.\d+(?:\.\d+)?", re.IGNORECASE)
+QUALIFIER_CLAIM_RE = re.compile(r"verif|evidence|uncharacteri|dubious", re.IGNORECASE)
+
+
+def _qualifier_rule(qualifier: str) -> Optional[tuple[str, str]]:
+    """CGD's help-page sentence saying when an ORF gets ``qualifier`` (Verified, Uncharacterized, Dubious)."""
+    sections = chat_tools._help_sections()[0]
+    for path in QUALIFIER_HELP_PAGES:
+        for sec in sections:
+            if sec.get("path") != path or not sec.get("text"):
+                continue
+            for sentence in SENTENCE_SPLIT_RE.split(sec["text"]):
+                if re.search(rf"\b{qualifier}\b", sentence) and re.search(
+                        r"labeled as|meaning|\bclassified (?:in CGD )?as|if there|\bare unlikely", sentence):
+                    link = f"{path}#{sec['anchor']}" if sec.get("anchor") else path
+                    return sentence.strip(), link
+    return None
+
+
+def _with_qualifier_evidence(db: Session, response: ChatResponse, question: str) -> ChatResponse:
+    """A question whether a gene is Verified, Uncharacterized or Dubious: the model's evidence paragraph is
+    replaced by CGD's rule (quoted from the help pages) and the gene's GO terms with experimental evidence codes."""
+    found = GENE_NAME_RE.search(question)
+    if not QUALIFIER_QUESTION_RE.search(question) or not found:
+        return response
+    try:
+        data = chat_tools.get_gene(db, found.group(1))
+        if not isinstance(data, dict) or data.get("error") or not data:
+            return response
+        org = next((o for o in data if o.startswith("Candida albicans")), next(iter(data)))
+        gene = data[org]
+        qualifier = (gene.get("qualifier") or "").split("|")[0].strip()
+        rule = _qualifier_rule(qualifier) if qualifier else None
+        go = chat_tools.get_go_annotations(db, gene.get("systematic_name") or found.group(1), org)
+    except Exception as exc:  # the model's answer stands
+        logger.warning("chat: no qualifier evidence for %s: %s", found.group(1), exc)
+        return response
+    if not rule or not isinstance(go, dict) or go.get("error"):
+        return response
+    go = go.get(org) or next(iter(go.values()), {})
+    terms = [t for aspect in ("biological_process", "molecular_function", "cellular_component")
+             for t in go.get(aspect) or []]
+    experimental = [(t, [e for e in t.get("evidence") or [] if e not in NON_EXPERIMENTAL_CODES]) for t in terms]
+    experimental = [(t, codes) for t, codes in experimental if codes]
+    name = gene.get("gene_name") or gene.get("systematic_name") or found.group(1)
+    go_tab = go.get("go_page") or f"{gene.get('link') or '/locus/' + name}?tab=go"
+    if qualifier == "Dubious":
+        evidence = ""  # GO evidence does not decide Dubious (comparative analysis does)
+    elif not terms:
+        evidence = f"**{name}'s experimental GO evidence:** it has no GO annotations yet; see its [GO tab]({go_tab})."
+    elif experimental:
+        process = [x for x in experimental if x[0] in (go.get("biological_process") or [])][:2]
+        others = [x for x in experimental if x not in process][:1]
+        shown = ", ".join(f"[{t['term']}]({t['link']}) ({', '.join(codes)})" for t, codes in process + others)
+        evidence = (f"**{name}'s experimental GO evidence:** {len(experimental)} of its {len(terms)} GO terms have "
+                    f"experimental evidence codes, such as {shown}; all are on its [GO tab]({go_tab}).")
+    else:
+        evidence = (f"**{name}'s experimental GO evidence:** none of its {len(terms)} GO terms has an experimental "
+                    f"evidence code; see its [GO tab]({go_tab}).")
+    block = f"**How CGD assigns {qualifier}:** {rule[0]} ([CGD help]({rule[1]}))"
+    block += f"\n\n{evidence}" if evidence else ""
+    paragraphs = response.reply.split("\n\n")
+    kept = [p for p in paragraphs[1:]
+            if not QUALIFIER_CLAIM_RE.search(p) or p.lstrip("*").startswith(("Main GO", "CGD"))]
+    opening = paragraphs[0]
+    if QUALIFIER_CLAIM_RE.search(opening) or not opening.strip():
+        # The model's own qualifier sentence ("Dubious ..., meaning it is ... considered uncharacterized"): CGD's
+        species = org.split()
+        label = f"*{' '.join(species[:2])}* {' '.join(species[2:])}".strip()
+        shown = name if name == gene.get("systematic_name") or not gene.get("systematic_name") \
+            else f"{name} ({gene['systematic_name']})"
+        article = "an" if qualifier[:1] in "AEIOU" else "a"
+        opening = f"**{shown}** is {article} **{qualifier}** ORF in {label}."
+    kept = [opening] + kept
+    reply = "\n\n".join([kept[0], block] + kept[1:])
+    sources = list(response.sources)
+    if not any(src.link == rule[1].split("#")[0] for src in sources):
+        sources.append(Source(label="CGD help: ORF classification", link=rule[1].split("#")[0]))
+    return response.model_copy(update={"reply": reply, "sources": sources})
+
+
+SYSTEMATIC_LINE_RE = re.compile(r"^\*\*Systematic name:\*\*\s*([\w.]+)\s*$", re.MULTILINE)
+
+
+def _drop_repeated_systematic_line(text: str) -> str:
+    """A "Systematic name: C5_00660C_A" line under an opening that already shows the name ("ERG11 (C5_00660C_A)")."""
+    opening = text.split("\n\n", 1)[0]
+    out = SYSTEMATIC_LINE_RE.sub(lambda m: "" if m.group(1) in opening else m.group(0), text)
+    return re.sub(r"\n{3,}", "\n\n", out).strip() if out != text else text
 
 
 def _shorten_reply(text: str) -> str:
@@ -2185,6 +2284,9 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
         for i, call in enumerate(calls):
             name = call.get("function", {}).get("name", "")
             args = _parse_arguments(call.get("function", {}).get("arguments"))
+            if (isinstance(args.get("gene"), str) and args.get("organism")
+                    and ALBICANS_NAME_RE.fullmatch(args["gene"].strip())):
+                args["organism"] = "albicans"  # C1_00010W_A or orf19.610 is C. albicans (the model asked C. auris)
             if name == "find_genes" and isinstance(args.get("keywords"), str):
                 # The words the user asked about, not ones the model added ("transporter" for drug resistance)
                 args["keywords"] = chat_tools.asked_keywords(args["keywords"], asked)

@@ -2695,3 +2695,53 @@ def test_allele_concept_question_quotes_the_help_pages(monkeypatch):
     assert "- **CRISPR Guide RNA Designer** ([CRISPR Guide RNA Designer](/help/crispr)): C. albicans SC5314 is " \
         "diploid with A and B allele chromosomes. The tool identifies allelic pairs." in reply
     assert chat_service._answer_alleles_concept(None, "How do the ALS3 A and B alleles differ?") is None
+
+
+def test_qualifier_question_gets_cgds_rule_and_experimental_go(monkeypatch):
+    from cgd.schemas.chat_schema import ChatResponse
+    monkeypatch.setattr(chat_tools, "get_gene", lambda db, g, o=None: {"Candida albicans SC5314": {
+        "gene_name": "EFG1", "systematic_name": "CR_07890W_A", "qualifier": "Verified", "link": "/locus/EFG1"}})
+    monkeypatch.setattr(chat_tools, "get_go_annotations", lambda db, g, o=None: {"Candida albicans SC5314": {
+        "go_page": "/locus/EFG1?tab=go",
+        "biological_process": [{"term": "phenotypic switching", "link": "/go/GO:1", "evidence": ["IGI", "IMP"]},
+                               {"term": "growth", "link": "/go/GO:2", "evidence": ["IEA"]}],
+        "molecular_function": [{"term": "DNA binding", "link": "/go/GO:3", "evidence": ["IDA", "ISS"]}]}})
+    monkeypatch.setattr(chat_tools, "_help_sections", lambda: ([{
+        "path": "/help/feature-search", "section": "Properties", "anchor": "props",
+        "text": "ORFs are labeled as Verified if there is experimental characterization (curated GO terms with "
+                "experimental evidence codes)."}], {}))
+    reply = ("EFG1 (CR_07890W_A) is a **Verified** ORF.\n\nIts verification is based on the studies Lin et al.\n\n"
+             "**Main GO processes:** x.\n\nCGD's description cites: [Lin](/reference/CAL1).")
+    out = chat_service._with_qualifier_evidence(None, ChatResponse(reply=reply, model="m"),
+                                                "Is EFG1 a verified or uncharacterized ORF, and what evidence?").reply
+    assert out == (
+        "**EFG1 (CR_07890W_A)** is a **Verified** ORF in *Candida albicans* SC5314.\n\n"
+        "**How CGD assigns Verified:** ORFs are labeled as Verified if "
+        "there is experimental characterization (curated GO terms with experimental evidence codes). ([CGD help]"
+        "(/help/feature-search#props))\n\n**EFG1's experimental GO evidence:** 2 of its 3 GO terms have experimental "
+        "evidence codes, such as [phenotypic switching](/go/GO:1) (IGI, IMP), [DNA binding](/go/GO:3) (IDA); all are "
+        "on its [GO tab](/locus/EFG1?tab=go).\n\n**Main GO processes:** x.\n\nCGD's description cites: "
+        "[Lin](/reference/CAL1).")
+
+
+def test_repeated_systematic_name_line_is_dropped():
+    text = "**ERG11 (C5_00660C_A)** is a Verified ORF.\n\n**Systematic name:** C5_00660C_A\n\n**Aliases:** ERG16"
+    assert chat_service._drop_repeated_systematic_line(text) == (
+        "**ERG11 (C5_00660C_A)** is a Verified ORF.\n\n**Aliases:** ERG16")
+    other = "**ERG11** is a Verified ORF.\n\n**Systematic name:** C5_00660C_A"
+    assert chat_service._drop_repeated_systematic_line(other) == other
+
+
+def test_dubious_gene_gets_cgds_rule_without_go_evidence(monkeypatch):
+    from cgd.schemas.chat_schema import ChatResponse
+    monkeypatch.setattr(chat_tools, "get_gene", lambda db, g, o=None: {"Candida albicans SC5314": {
+        "gene_name": None, "systematic_name": "C1_00010W_A", "qualifier": "Dubious"}})
+    monkeypatch.setattr(chat_tools, "get_go_annotations", lambda db, g, o=None: {"Candida albicans SC5314": {}})
+    monkeypatch.setattr(chat_tools, "_help_sections", lambda: ([{
+        "path": "/help/locus", "section": "Basic", "text": "Dubious genes are unlikely to encode a product."}], {}))
+    reply = "C1_00010W_A is a Dubious ORF, meaning it is considered uncharacterized.\n\nSee: [C1_00010W_A](/locus/x)."
+    out = chat_service._with_qualifier_evidence(None, ChatResponse(reply=reply, model="m"),
+                                                "Is C1_00010W_A verified or uncharacterized?").reply
+    assert out == ("**C1_00010W_A** is a **Dubious** ORF in *Candida albicans* SC5314.\n\n**How CGD assigns "
+                   "Dubious:** Dubious genes are unlikely to encode a product. ([CGD help](/help/locus))\n\n"
+                   "See: [C1_00010W_A](/locus/x).")
