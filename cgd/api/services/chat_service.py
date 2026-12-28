@@ -403,6 +403,18 @@ def _reference_label(label: str, record: Optional[dict]) -> str:
     return record["label"] if wrong_number or wrong_author else label
 
 
+INLINE_LATEX_RE = re.compile(r"\\\((.{1,80}?)\\\)")
+
+
+def _plain_latex(match: re.Match) -> str:
+    """Inline LaTeX as plain text: \\text{CAG} -> CAG, ^{CAG} -> (CAG), _{2} -> 2."""
+    inner = match.group(1)
+    inner = re.sub(r"\\(?:text|mathrm|textit|mathit)\{([^{}]*)\}", r"\1", inner)
+    inner = re.sub(r"\^\{?([^{}\s]+?)\}?(?=\s|$)", r"(\1)", inner)
+    inner = re.sub(r"_\{?([^{}\s]+?)\}?(?=\s|$)", r"\1", inner)
+    return inner.replace("\\", "").strip()
+
+
 def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Optional[dict] = None,
                  references: Optional[dict] = None, main_go: Optional[set] = None,
                  known_ids: Optional[set] = None) -> str:
@@ -414,6 +426,7 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
     GO lookup's (``main_go``), so its terms are always the same, when the lookups gave one gene's.
     """
     text = THINK_RE.sub("", content or "").strip().translate(PLAIN_CHARACTERS)
+    text = INLINE_LATEX_RE.sub(_plain_latex, text)  # "serine-tRNA\\(^\\text{CAG}\\)" -> "serine-tRNA(CAG)"
     # Escaped brackets around a path ("\\[/help/batch-download\\]") are plain brackets to the link checks below, and so
     # is a path in code formatting ("`/download`")
     text = re.sub(r"\\\[(/[^\]\s\\]+)\\\]", r"[\1]", text)
@@ -1258,6 +1271,108 @@ def _answer_alleles_concept(db: Session, question: str) -> Optional[ChatResponse
                         tools_used=[ToolUse(name="search_help", arguments={"query": "A and B alleles haplotypes"})])
 
 
+# "Which genes lie within 10 kb of CDR1?": the genes around it from CGD's coordinates (the model said CGD could not
+# tell)
+NEAR_QUESTION_RE = re.compile(r"\bwithin\s+(\d+(?:\.\d+)?)\s*(kb|kbp|bp)\b|\bgenes?\s+(?:near|nearby|close to|"
+                              r"adjacent to|surrounding|next to)\b|\bnearby genes\b", re.IGNORECASE)
+
+
+def _answer_nearby(db: Session, question: str) -> Optional[ChatResponse]:
+    """The genes within a distance of a named gene (10 kb unless the question gives one), written by the server."""
+    asked = NEAR_QUESTION_RE.search(question)
+    found = GENE_NAME_RE.search(question) or OLD_NAME_RE.search(question)
+    if not asked or not found:
+        return None
+    distance = 10000
+    if asked.group(1):
+        distance = int(float(asked.group(1)) * (1 if asked.group(2).lower() == "bp" else 1000))
+    data = chat_tools.genes_near(db, found.group(1), distance)
+    if data.get("error"):
+        return None
+    where, window = data["location"], data["window"]
+    gene = f"**[{data['gene']}]({data['link']})**" if data.get("link") else f"**{data['gene']}**"
+    sys_name = f"{data['systematic_name']}; " if data["systematic_name"] != data["gene"] else ""
+    browser = f" ([genome browser]({data['genome_browser']}))" if data.get("genome_browser") else ""
+    count = data["total"]
+    lines = [f"**{count} gene{'' if count == 1 else 's'}** lie{'s' if count == 1 else ''} within {data['distance']} "
+             f"of {gene} ({sys_name}{where['chromosome']}, {where['start']:,}-{where['stop']:,}, {where['strand']} "
+             f"strand). The window searched is {where['chromosome']}, {window['start']:,}-{window['stop']:,}"
+             f"{browser}."]
+    if data["genes"]:
+        shown = []
+        for g in data["genes"][:10]:
+            label = g.get("gene") or g["feature_name"]
+            named = f"[{label}](/locus/{g['feature_name']})" + (f" ({g['feature_name']})" if g.get("gene") else "")
+            shown.append(f"- {named}: {g['distance']}, {g['strand']} strand")
+        lines.append("Nearest first:\n" + "\n".join(shown)
+                     + ("\n\nThe table below lists them all." if count > 10 else ""))
+    table = data.get("table")
+    return ChatResponse(reply="\n\n".join(lines), model=settings.llm_model,
+                        tools_used=[ToolUse(name="genes_near", arguments={"gene": found.group(1),
+                                                                          "distance_bp": distance})],
+                        sources=[Source(label=f"{data['gene']} gene summary", link=data.get("link"))],
+                        tables=[GeneTable(**table)] if table and count >= chat_tools.MIN_TABLE_ROWS else [])
+
+
+# "How do I download the protein sequences for all C. albicans SC5314 ORFs?": CGD's ready-made files (the model
+# invented Batch Download steps and a file name)
+BULK_VERB_RE = re.compile(r"\b(?:download|get|obtain|retrieve|fasta)\b", re.IGNORECASE)
+BULK_ALL_RE = re.compile(r"\b(?:all|every|whole[- ]genome|genome[- ]wide|entire|complete)\b", re.IGNORECASE)
+BULK_KIND_RE = re.compile(r"\b(protein|translations?|coding|cds|genomic|dna|chromosomes?|orfs?|sequences?)\b",
+                          re.IGNORECASE)
+STRAIN_NAME_RE = re.compile(r"SC5314|B8441|B11221|CBS138|CDC317|CD36|WO1|MYA3404", re.IGNORECASE)
+BULK_LIST_RE = re.compile(r"\b(?:my|a|these|those) (?:gene )?list\b|\blist of (?:genes|names)\b", re.IGNORECASE)
+# Species -> (download folder, file prefix, protein file): checked against the download directory
+BULK_DOWNLOADS = (
+    (r"\balbicans\b", "C_albicans_SC5314", "C_albicans_SC5314/Assembly22/current", "C_albicans_SC5314_A22_current_",
+     "orf_trans_all"),
+    (r"\bauris\b", "C_auris_B8441", "C_auris_B8441/current", "C_auris_B8441_current_", "orf_trans_all"),
+    (r"\bglabrata\b|\bNakaseomyces\b", "C_glabrata_CBS138", "C_glabrata_CBS138/current", "C_glabrata_CBS138_current_",
+     "orf_trans_all"),
+    (r"\bparapsilosis\b", "C_parapsilosis_CDC317", "C_parapsilosis_CDC317/current",
+     "C_parapsilosis_CDC317_current_", "orf_trans_all"),
+    (r"\bdubliniensis\b", "C_dubliniensis_CD36", "C_dubliniensis_CD36/current", "C_dubliniensis_CD36_current_",
+     "orf_trans_all"),
+    (r"\btropicalis\b", "C_tropicalis_MYA-3404", "C_tropicalis_MYA-3404/current", "C_tropicalis_current_",
+     "default_protein"),
+)
+
+
+def _answer_bulk_download(db: Session, question: str) -> Optional[ChatResponse]:
+    """Sequences of all of a species' genes: the FASTA files in CGD's download directory, linked."""
+    if not (BULK_VERB_RE.search(question) and BULK_ALL_RE.search(question) and BULK_KIND_RE.search(question)) \
+            or BULK_LIST_RE.search(question) \
+            or any(not STRAIN_NAME_RE.fullmatch(n) for n in GENE_NAME_RE.findall(question)):
+        return None
+    species = next((b for b in BULK_DOWNLOADS if re.search(b[0], question, re.IGNORECASE)), BULK_DOWNLOADS[0])
+    _, strain, folder, prefix, protein = species
+    kinds = {k.lower() for k in BULK_KIND_RE.findall(question)}
+    files = []
+    if kinds & {"protein", "translation", "translations"}:
+        files.append(("Protein sequences of all ORFs", f"{prefix}{protein}.fasta.gz"))
+    if kinds & {"coding", "cds"}:
+        files.append(("Coding sequences of all ORFs", f"{prefix}orf_coding.fasta.gz"))
+    if kinds & {"genomic", "dna"}:
+        files.append(("Genomic sequences of all ORFs", f"{prefix}orf_genomic.fasta.gz"))
+    if kinds & {"chromosome", "chromosomes"}:
+        files.append(("Chromosome sequences", f"{prefix}chromosomes.fasta.gz"))
+    if not files:  # "all sequences" / "all ORFs": the main ones
+        files = [("Protein sequences of all ORFs", f"{prefix}{protein}.fasta.gz"),
+                 ("Coding sequences of all ORFs", f"{prefix}orf_coding.fasta.gz"),
+                 ("Chromosome sequences", f"{prefix}chromosomes.fasta.gz")]
+    base = f"/download/sequence/{folder}/"
+    words = strain.split("_")
+    label = f"*{words[0]}. {words[1]}* {' '.join(words[2:])}"
+    lines = [f"CGD has ready-made FASTA files for {label} in its sequence download directory, "
+             f"[{folder}]({base}):",
+             "\n".join(f"- **{what}:** [{name}]({base}{name})" for what, name in files),
+             "The directory also has the other sequence sets and earlier versions; other species are in the "
+             "[sequence download directory](/download/sequence/). For the sequences of your own list of genes, use "
+             "[Batch Download](/batch-download)."]
+    return ChatResponse(reply="\n\n".join(lines), model=settings.llm_model,
+                        sources=[Source(label=f"Sequence downloads: {folder}", link=base)])
+
+
 SYNTENY_QUESTION_RE = re.compile(r"\bsynten\w*|\bgene order\b|\bneighbou?ring genes\b|\bflanking genes\b",
                                  re.IGNORECASE)
 
@@ -1496,6 +1611,14 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     topics = _answer_topics_for_term(db, history[-1].content)
     if topics:
         return topics
+    for server_answer in (_answer_nearby, _answer_bulk_download):
+        try:
+            answered = server_answer(db, history[-1].content)
+        except Exception as exc:  # the model answers instead
+            logger.warning("chat: %s failed: %s", server_answer.__name__, exc)
+            answered = None
+        if answered:
+            return answered
     synteny = _answer_synteny(db, history[-1].content)
     if synteny:
         return synteny
@@ -1527,7 +1650,14 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     response = _with_second_list(db, response, history[-1].content)
     response = _with_conservation(db, response, history[-1].content)
     response = _with_qualifier_evidence(db, response, history[-1].content)
-    response = response.model_copy(update={"reply": _drop_repeated_systematic_line(response.reply)})
+    reply = _drop_repeated_systematic_line(response.reply)
+    if not any(t.name == "get_gene" for t in response.tools_used):
+        # No gene description behind the answer: its "CGD's description cites:" line lists pages, not papers
+        reply = DESCRIPTION_CITES_LABEL_RE.sub("See:", reply)
+    if "**Location of " in reply:
+        located = _with_location_opening(db, reply, history[-1].content)
+        reply = located if located != reply else _drop_model_location(reply)
+    response = response.model_copy(update={"reply": _comma_numbers(reply)})
     if cache_key and response.reply not in (NO_ANSWER, UNFINISHED):
         answer_cache.set(cache_key, response, settings.chat_cache_seconds)
     return response
@@ -1623,7 +1753,67 @@ def _with_qualifier_evidence(db: Session, response: ChatResponse, question: str)
     return response.model_copy(update={"reply": reply, "sources": sources})
 
 
-SYSTEMATIC_LINE_RE = re.compile(r"^\*\*Systematic name:\*\*\s*([\w.]+)\s*$", re.MULTILINE)
+DESCRIPTION_CITES_LABEL_RE = re.compile(r"CGD[\u2019']s description cites:")
+# The model's own location clause ("- is located on chromosome 4, positions 762 835-764 739 on the Watson strand")
+MODEL_LOCATION_RE = re.compile(r"[ \t]*(?:[-\u2013\u2014,][ \t]*)?(?:and[ \t]+)?(?:is[ \t]+)?"
+                               r"located on chromosome[^.\n]*?(?:strand|\d)(?=[.;])")
+# ... or its own location bullet ("- Chromosome 4, positions 762 835 - 764 739 on the Watson strand.")
+MODEL_LOCATION_LINE_RE = re.compile(r"^[ \t]*[-*\u2022][ \t]*(?:Location:[ \t]*)?chromosome[ \t]+\w+,?[ \t]+"
+                                    r"(?:positions?[ \t]+)?\d[^\n]*\n?", re.IGNORECASE | re.MULTILINE)
+SPACED_NUMBER_RE = re.compile(r"\b\d{1,3}(?:[ \u00a0\u202f\u2009]\d{3})+\b")
+
+
+LOCATION_QUESTION_RE = re.compile(r"\bcoordinates?\b|\bstrand\b|\blocation\b|\bwhere is\b|\bchromosom|"
+                                  r"\bpositions?\b|\blength\b|\bhow (?:long|big)\b", re.IGNORECASE)
+
+
+def _with_location_opening(db: Session, text: str, question: str) -> str:
+    """
+    A question about a gene's location or length: the server's Location and Sequences lines answer it, so the
+    model's opening (which restates the coordinates in a new wording each time) becomes the server's one-line
+    opening.
+    """
+    found = GENE_NAME_RE.search(question) or OLD_NAME_RE.search(question)
+    if not LOCATION_QUESTION_RE.search(question) or not found or "**Location of " not in text:
+        return text
+    try:
+        data = chat_tools.get_gene(db, found.group(1))
+    except Exception as exc:  # the model's opening stays
+        logger.warning("chat: no gene for the location opening of %s: %s", found.group(1), exc)
+        return text
+    if not isinstance(data, dict) or data.get("error") or not data:
+        return text
+    org = next((o for o in data if o.startswith("Candida albicans")), next(iter(data)))
+    gene = data[org]
+    name, systematic = gene.get("gene_name"), gene.get("systematic_name")
+    shown = f"**{name}** ({systematic})" if name and systematic and name != systematic else f"**{name or systematic}**"
+    qualifier = (gene.get("qualifier") or "").split("|")[0].strip()
+    species = org.split()
+    label = f"*{' '.join(species[:2])}* {' '.join(species[2:])}".strip()
+    if qualifier:
+        article = "an" if qualifier[:1] in "AEIOU" else "a"
+        opening = f"{shown} is {article} **{qualifier}** {gene.get('feature_type') or 'ORF'} in {label}."
+    else:
+        opening = f"{shown} in {label}:"
+    return opening + "\n\n" + text[text.index("**Location of "):]
+
+
+def _drop_model_location(text: str) -> str:
+    """The model's coordinates in the opening when the server's Location line gives them ("HWP1 (C4_03570W_A) - a
+    Verified ORF - is located on chromosome 4, positions ..." -> "HWP1 (C4_03570W_A) - a Verified ORF.")."""
+    head, sep, rest = text.partition("**Location of ")
+    head = MODEL_LOCATION_RE.sub("", head)
+    head = re.sub(r"[ \t]*[-\u2013\u2014][ \t]*(?=[.;])", "", head)  # "a Verified ORF - ." left behind
+    head = MODEL_LOCATION_LINE_RE.sub("", head)
+    return re.sub(r"\n{3,}", "\n\n", head) + sep + rest
+
+
+def _comma_numbers(text: str) -> str:
+    """Numbers grouped with spaces ("1 146 044", "4 506 bp") written with commas."""
+    return SPACED_NUMBER_RE.sub(lambda m: re.sub(r"[ \u00a0\u202f\u2009]", ",", m.group(0)), text)
+
+
+SYSTEMATIC_LINE_RE = re.compile(r"^\*\*Systematic name:\*\*[ \t]*(\w+(?:\.\d+)?)\.?[ \t]*$", re.MULTILINE)
 
 
 def _drop_repeated_systematic_line(text: str) -> str:

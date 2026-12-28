@@ -1540,7 +1540,7 @@ class TestLocationAndSequences:
                                           "(Crick strand), "
                                           "[genome browser](/jbrowse2/?loc=x).")
         assert entry["sequence_line"] == (
-            "**Sequences of CR_07070C_A:** 3,468 bp (genomic), 1,155 aa (protein); FASTA: "
+            "**Sequences of CR_07070C_A:** 3,468 bp (genomic), 3,468 bp (coding), 1,155 aa (protein); FASTA: "
             "[genomic](/api/sequence/fasta/CR_07070C_A?type=genomic) · "
             "[coding](/api/sequence/fasta/CR_07070C_A?type=coding) · "
             "[protein](/api/sequence/fasta/CR_07070C_A?type=protein); [Sequence tab](/locus/CR_07070C_A?tab=sequence).")
@@ -2730,6 +2730,8 @@ def test_repeated_systematic_name_line_is_dropped():
     text = "**ERG11 (C5_00660C_A)** is a Verified ORF.\n\n**Systematic name:** C5_00660C_A\n\n**Aliases:** ERG16"
     assert chat_service._drop_repeated_systematic_line(text) == (
         "**ERG11 (C5_00660C_A)** is a Verified ORF.\n\n**Aliases:** ERG16")
+    assert chat_service._drop_repeated_systematic_line(text + "\n\n**Systematic name:** C5_00660C_A.") == (
+        "**ERG11 (C5_00660C_A)** is a Verified ORF.\n\n**Aliases:** ERG16")
     other = "**ERG11** is a Verified ORF.\n\n**Systematic name:** C5_00660C_A"
     assert chat_service._drop_repeated_systematic_line(other) == other
 
@@ -2746,3 +2748,67 @@ def test_dubious_gene_gets_cgds_rule_without_go_evidence(monkeypatch):
                                                 "Is C1_00010W_A verified or uncharacterized?").reply
     assert out == ("**C1_00010W_A** is a **Dubious** ORF in *Candida albicans* SC5314.\n\n**How CGD assigns "
                    "Dubious:** Dubious genes are unlikely to encode a product. ([CGD help](/help/locus))")
+
+
+def test_inline_latex_becomes_plain_text():
+    out = chat_service._clean_reply("A novel serine-tRNA\\(^\\text{CAG}\\) carries G33.", set())
+    assert out == "A novel serine-tRNA(CAG) carries G33."
+
+
+def test_description_cites_label_and_model_location(monkeypatch):
+    assert chat_service.DESCRIPTION_CITES_LABEL_RE.sub("See:", "CGD’s description cites: [CUG](/help/x).") == \
+        "See: [CUG](/help/x)."
+    text = ("**HWP1** (systematic name C4_03570W_A) - a Verified ORF - is located on chromosome 4, positions "
+            "762 835-764 739 on the Watson strand. Its coding sequence is 1 905 bp long.\n\n**Location of HWP1:** x")
+    out = chat_service._comma_numbers(chat_service._drop_model_location(text))
+    assert out == ("**HWP1** (systematic name C4_03570W_A) - a Verified ORF. Its coding sequence is 1,905 bp long."
+                   "\n\n**Location of HWP1:** x")
+    assert chat_service._comma_numbers("chromosome 3, 1 146 044-1 150 549") == "chromosome 3, 1,146,044-1,150,549"
+
+
+def test_nearby_genes_answer(monkeypatch):
+    data = {"gene": "CDR1", "systematic_name": "C3_05220W_A", "link": "/locus/CDR1", "distance": "10.0 kb",
+            "location": {"chromosome": "chromosome 3", "start": 1146044, "stop": 1150549, "strand": "Watson"},
+            "window": {"start": 1136044, "stop": 1160549}, "genome_browser": "/jbrowse2/?loc=x", "total": 2,
+            "genes": [{"feature_name": "C3_05210C_A", "gene": None, "distance": "1.2 kb upstream", "strand": "Crick"},
+                      {"feature_name": "C3_05230W_A", "gene": "ABC1", "distance": "3.0 kb downstream",
+                       "strand": "Watson"}], "table": None}
+    monkeypatch.setattr(chat_tools, "genes_near", lambda db, g, d=10000, o=None: data)
+    reply = chat_service._answer_nearby(None, "Which genes lie within 10 kb of CDR1?").reply
+    assert reply.startswith("**2 genes** lie within 10.0 kb of **[CDR1](/locus/CDR1)** (C3_05220W_A; chromosome 3, "
+                            "1,146,044-1,150,549, Watson strand). The window searched is chromosome 3, "
+                            "1,136,044-1,160,549 ([genome browser](/jbrowse2/?loc=x)).")
+    assert "- [C3_05210C_A](/locus/C3_05210C_A): 1.2 kb upstream, Crick strand" in reply
+    assert "- [ABC1](/locus/C3_05230W_A) (C3_05230W_A): 3.0 kb downstream, Watson strand" in reply
+    assert chat_service._answer_nearby(None, "What are the neighboring genes of KAR9?") is None
+
+
+def test_bulk_download_answer_names_real_files():
+    reply = chat_service._answer_bulk_download(
+        None, "How do I download the protein sequences for all C. albicans SC5314 ORFs?").reply
+    base = "/download/sequence/C_albicans_SC5314/Assembly22/current/"
+    assert f"- **Protein sequences of all ORFs:** [C_albicans_SC5314_A22_current_orf_trans_all.fasta.gz]" \
+        f"({base}C_albicans_SC5314_A22_current_orf_trans_all.fasta.gz)" in reply
+    auris = chat_service._answer_bulk_download(None, "Where can I get all C. auris coding sequences?").reply
+    assert "C_auris_B8441_current_orf_coding.fasta.gz" in auris and "trans_all" not in auris
+    assert chat_service._answer_bulk_download(None, "How do I download sequences for my gene list?") is None
+    assert chat_service._answer_bulk_download(None, "Download the ACT1 protein sequence") is None
+
+
+def test_model_location_bullet_is_dropped():
+    bullets = ("**HWP1 (C4_03570W_A)** - *Candida albicans* SC5314\n- Chromosome 4, positions 762 835 - 764 739 on the "
+               "Watson strand.\n- Coding sequence length 1 905 bp.\n\n**Location of HWP1:** x")
+    assert chat_service._drop_model_location(bullets) == (
+        "**HWP1 (C4_03570W_A)** - *Candida albicans* SC5314\n- Coding sequence length 1 905 bp.\n\n"
+        "**Location of HWP1:** x")
+
+
+def test_location_question_opening_is_the_servers(monkeypatch):
+    monkeypatch.setattr(chat_tools, "get_gene", lambda db, g, o=None: {"Candida albicans SC5314": {
+        "gene_name": "HWP1", "systematic_name": "C4_03570W_A", "qualifier": "Verified", "link": "/locus/HWP1"}})
+    reply = ("**HWP1 (C4_03570W_A)** - a Verified ORF.\nIts chromosomal location is chromosome 4, positions 762,835 - "
+             "764,739.\n\n**Location of HWP1 (C4_03570W_A):** chromosome 4.\n\n**Main GO processes:** x.")
+    out = chat_service._with_location_opening(None, reply, "What are the coordinates and strand of HWP1?")
+    assert out == ("**HWP1** (C4_03570W_A) is a **Verified** ORF in *Candida albicans* SC5314.\n\n"
+                   "**Location of HWP1 (C4_03570W_A):** chromosome 4.\n\n**Main GO processes:** x.")
+    assert chat_service._with_location_opening(None, reply, "What does HWP1 do?") == reply

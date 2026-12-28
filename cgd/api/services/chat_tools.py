@@ -26,8 +26,9 @@ from cgd.api.services import (
     genome_version_service, go_service, locus_service, pangenome_service, regulation_service, search_service,
 )
 from cgd.core.settings import settings
-from cgd.models.models import (Alias, ExptExptprop, ExptProperty, Feature, Go, GoAnnotation, GoPath, GoQualifier, GoRef,
-                               Organism, PhenoAnnotation, Phenotype, RefProperty, Reference, RefpropFeat)
+from cgd.models.models import (Alias, ExptExptprop, ExptProperty, FeatLocation, Feature, Go, GoAnnotation, GoPath,
+                               GoQualifier, GoRef, Organism, PhenoAnnotation, Phenotype, RefProperty, Reference,
+                               RefpropFeat)
 
 logger = logging.getLogger(__name__)
 
@@ -626,6 +627,70 @@ def get_gene(db: Session, gene: str, organism: Optional[str] = None) -> dict:
     return out
 
 
+# Feature types listed as nearby genes (not CDSs, introns, exons, repeats or the chromosome itself)
+NEARBY_GENE_TYPES = ("ORF", "tRNA", "snoRNA", "snRNA", "ncRNA", "rRNA", "pseudogene", "blocked_reading_frame")
+MAX_NEARBY_BP = 50000
+
+
+def _bp_label(bp: int) -> str:
+    return f"{bp:,} bp" if bp < 1000 else f"{bp / 1000:.1f} kb"
+
+
+def genes_near(db: Session, gene: str, distance_bp: int = 10000, organism: Optional[str] = None) -> dict:
+    """
+    The genes within ``distance_bp`` of a gene on its chromosome (C. albicans first when the name is in several
+    species): each with its coordinates, strand and distance (0 when it overlaps), nearest first, and a genome
+    browser link for the window.
+    """
+    distance_bp = max(0, min(int(distance_bp), MAX_NEARBY_BP))
+    data = get_gene(db, gene, organism)
+    if not isinstance(data, dict) or data.get("error") or not data:
+        return _not_found(gene, organism)
+    org = next((o for o in data if o.startswith("Candida albicans")), next(iter(data)))
+    entry = data[org]
+    where, name = entry.get("location"), entry.get("systematic_name")
+    if not where or not name:
+        return {"error": f"CGD has no chromosome location for {gene}."}
+    feature = (db.query(Feature.feature_no, FeatLocation.root_seq_no)
+               .join(FeatLocation, FeatLocation.feature_no == Feature.feature_no)
+               .filter(Feature.feature_name == name, FeatLocation.is_loc_current == "Y").first())
+    if not feature:
+        return {"error": f"CGD has no chromosome location for {gene}."}
+    start, stop = where["start"], where["stop"]
+    low, high = max(1, start - distance_bp), stop + distance_bp
+    left = func.least(FeatLocation.start_coord, FeatLocation.stop_coord)
+    right = func.greatest(FeatLocation.start_coord, FeatLocation.stop_coord)
+    rows = (db.query(Feature.feature_name, Feature.gene_name, Feature.headline, FeatLocation.start_coord,
+                     FeatLocation.stop_coord, FeatLocation.strand)
+            .join(FeatLocation, FeatLocation.feature_no == Feature.feature_no)
+            .filter(FeatLocation.root_seq_no == feature.root_seq_no, FeatLocation.is_loc_current == "Y",
+                    Feature.feature_type.in_(NEARBY_GENE_TYPES), Feature.feature_no != feature.feature_no,
+                    left <= high, right >= low)
+            .all())
+    genes = []
+    for r in rows:
+        r_low, r_high = min(r.start_coord, r.stop_coord), max(r.start_coord, r.stop_coord)
+        gap = 0 if r_low <= stop and r_high >= start else (r_low - stop if r_low > stop else start - r_high)
+        before = r_high < start
+        side = ("overlapping" if gap == 0 else
+                ("upstream" if before == (where["strand"] == "Watson") else "downstream"))
+        genes.append({"feature_name": r.feature_name, "gene": r.gene_name, "description": r.headline,
+                      "coordinates": f"{r_low:,}-{r_high:,}",
+                      "strand": "Watson" if r.strand == "W" else "Crick",
+                      "distance": "overlapping" if gap == 0 else f"{_bp_label(gap)} {side}",
+                      "gap": gap})
+    genes.sort(key=lambda g: g["gap"])
+    browser = entry.get("genome_browser")
+    if browser:
+        browser = re.sub(r"(loc=[^&%]+%3A)\d+\.\.\d+", rf"\g<1>{low}..{high}", browser)
+    label = entry.get("gene_name") or name
+    table = _gene_table(db, f"Genes within {_bp_label(distance_bp)} of {label}", org, genes,
+                        columns=[("coordinates", "Coordinates"), ("strand", "Strand"), ("distance", "Distance")])
+    return {"gene": label, "systematic_name": name, "organism": org, "link": entry.get("link"),
+            "location": where, "distance": _bp_label(distance_bp), "window": {"start": low, "stop": high},
+            "genome_browser": browser, "total": len(genes), "genes": genes, "table": table}
+
+
 def _chromosome_name(name: str) -> str:
     """A chromosome as people write it: Ca22chrRA_C_albicans_SC5314 -> chromosome R, Chr1_C_auris -> chromosome 1."""
     short = name.split("_C_")[0]
@@ -674,7 +739,9 @@ def _add_location_and_sequences(db: Session, gene: str, out: dict) -> None:
                      else name)
             entry["location_line"] = (f"**Location of {label}:** {where['chromosome']}, "
                                       f"{where['start']:,}-{where['stop']:,} ({strand} strand){browser_link}.")
+            # The coding length is the protein's codons plus the stop codon (HWP1: 634 aa -> 1,905 bp)
             sizes = [f"{lengths['genomic']:,} bp (genomic)" if lengths.get("genomic") else "",
+                     f"{(lengths['protein'] + 1) * 3:,} bp (coding)" if lengths.get("protein") else "",
                      f"{lengths['protein']:,} aa (protein)" if lengths.get("protein") else ""]
             entry["sequence_line"] = (f"**Sequences of {label}:** "
                                       f"{', '.join(x for x in sizes if x) or 'see the Sequence tab'}; "
