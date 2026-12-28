@@ -2955,10 +2955,32 @@ def test_drug_block_names_the_asked_gene_and_a_compared_species(monkeypatch):
 
 
 def test_main_go_bullets_repeating_the_line_go():
-    text = ("**Main GO processes:** [a](/go/GO:1), [b](/go/GO:2).\n- [a](/go/GO:1)\n- [b](/go/GO:2)\n\n"
-            "CGD's description cites: [R](/reference/A).")
-    assert chat_service._drop_main_go_bullets(text) == (
-        "**Main GO processes:** [a](/go/GO:1), [b](/go/GO:2).\n\nCGD's description cites: [R](/reference/A).")
+    line = "**Main GO processes:** [a](/go/GO:0000001), [b](/go/GO:0000002)."
+    text = f"{line}\n- [a](/go/GO:0000001)\n- [b](/go/GO:0000002)\n\nCGD's description cites: [R](/reference/A)."
+    assert chat_service._drop_main_go_bullets(text) == f"{line}\n\nCGD's description cites: [R](/reference/A)."
 
-    worded = ("**Main GO processes:** [a](/go/GO:1).\n- symbiont-mediated cytolysis [GO:1](/go/GO:1)\n\nNext.")
-    assert chat_service._drop_main_go_bullets(worded) == "**Main GO processes:** [a](/go/GO:1).\n\nNext."
+    worded = f"{line}\n- symbiont-mediated cytolysis [GO:0000001](/go/GO:0000001)\n\nNext."
+    assert chat_service._drop_main_go_bullets(worded) == f"{line}\n\nNext."
+
+    plain = "**Main GO processes:** [a](/go/GO:0001897).\n- symbiont-mediated cytolysis (GO:0001897)\n\nNext."
+    assert chat_service._drop_main_go_bullets(plain) == "**Main GO processes:** [a](/go/GO:0001897).\n\nNext."
+
+
+def test_fallback_list_skips_a_question_about_one_named_gene(monkeypatch):
+    from cgd.schemas.chat_schema import ChatResponse, ToolUse as TU
+    monkeypatch.setattr(chat_tools, "phenotype_terms", lambda *a, **k: {"observable": "resistance to chemicals"})
+    response = ChatResponse(reply="FKS1 encodes ...", model="m", tools_used=[TU(name="get_gene", arguments={})])
+    out = chat_service._with_fallback_list(
+        None, response, "How do FKS1 mutations contribute to echinocandin resistance?")
+    assert out.reply == "FKS1 encodes ..." and not out.tables
+
+
+def test_link_prefix_written_by_the_model_goes():
+    assert re.sub(r"\s*\(\s*link\s*:\s*(?=\[)", " (", "resistance(link:[Barker](/reference/X)).") == \
+        "resistance ([Barker](/reference/X))."
+
+
+def test_about_one_named_gene():
+    assert chat_service._about_one_named_gene("How do FKS1 mutations contribute to echinocandin resistance?")
+    assert not chat_service._about_one_named_gene("Which genes besides FKS1 confer caspofungin resistance?")
+    assert not chat_service._about_one_named_gene("Which gene deletions decrease resistance to fluconazole?")

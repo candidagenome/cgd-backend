@@ -1773,8 +1773,9 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     response = _with_conservation(db, response, history[-1].content)
     response = _with_qualifier_evidence(db, response, history[-1].content)
     response = _with_gene_phenotypes(db, response, history[-1].content)
-    reply = _with_paper_species(_drop_orphan_links(_drop_main_go_bullets(_drop_repeated_systematic_line(
-        response.reply))), history[-1].content, response)
+    reply = re.sub(r"\s*\(\s*link\s*:\s*(?=\[)", " (", response.reply)  # "resistance(link:[Barker ...](...))"
+    reply = _with_paper_species(_drop_orphan_links(_drop_main_go_bullets(_drop_repeated_systematic_line(reply))),
+                                history[-1].content, response)
     if not any(t.name == "get_gene" for t in response.tools_used):
         # No gene description behind the answer: its "CGD's description cites:" line lists pages, not papers
         reply = DESCRIPTION_CITES_LABEL_RE.sub("See:", reply)
@@ -2024,9 +2025,10 @@ def _drop_main_go_bullets(text: str) -> str:
             continue
         shown = set(re.findall(r"\]\((/go/[^)\s]+)\)", line))
         j = i + 1
-        # Each bullet names one of the line's terms ("- [hemolysis ...](/go/X)" or "- hemolysis ... [GO:X](/go/X)")
+        # Each bullet names one of the line's terms ("- [hemolysis ...](/go/X)", "- hemolysis [GO:X](/go/X)" or
+        # "- hemolysis (GO:X)")
         while j < len(lines) and re.match(r"\s*[-*\u2022]\s", lines[j]) \
-                and set(re.findall(r"\]\((/go/[^)\s]+)\)", lines[j])) & shown:
+                and {f"/go/{g}" for g in re.findall(r"GO:\d{7}", lines[j])} & shown:
             j += 1
         del lines[i + 1:j]
         break
@@ -2573,6 +2575,18 @@ def _final_answer(messages: list[dict], tools: list[dict]) -> Optional[str]:
 
 
 # A question about mutants ("which genes, when deleted, ..."), answered from curated phenotypes
+GENES_QUESTION_RE = re.compile(r"\b(?:which|what|list|other|all)\b[^.?]*\bgenes\b|\bgenes (?:whose|with|that)\b",
+                               re.IGNORECASE)
+GENE_QUESTION_NOTE = ("Not looked up: the question is about the gene it names. Answer from that gene's own lookups "
+                      "(get_gene, get_phenotypes, get_references).")
+
+
+def _about_one_named_gene(question: str) -> bool:
+    """A question naming a gene and not asking for a list of genes ("How do FKS1 mutations ...?")."""
+    named = [n for n in GENE_NAME_RE.findall(question) if not STRAIN_NAME_RE.fullmatch(n)]
+    return bool(named) and not GENES_QUESTION_RE.search(question)
+
+
 MUTANT_QUESTION_RE = re.compile(r"\b(?:delet\w*|null|knock[- ]?outs?|mutants?|mutations?|disrupt\w*|"
                                 r"overexpress\w*|deficien\w*|lacking)\b", re.IGNORECASE)
 # Words of a "which genes ..." question that are not about the genes' descriptions, left out of a server search
@@ -2649,8 +2663,10 @@ def _with_fallback_list(db: Session, response: ChatResponse, question: str) -> C
     # "Which genes, when deleted, ...": CGD's curated mutant phenotypes, unless the model already used them (or
     # answered from regulation, orthologs or a gene's own data)
     own_data = {"genes_with_phenotype", "get_regulation", "get_orthologs", "get_phenotypes"}
+    # (not for a question about one named gene: "How do FKS1 mutations contribute to echinocandin resistance?")
     phenotype = (chat_tools.phenotype_terms(db, question, organism.get("organism"))
-                 if MUTANT_QUESTION_RE.search(question) and not used & own_data else None)
+                 if MUTANT_QUESTION_RE.search(question) and not used & own_data
+                 and not _about_one_named_gene(question) else None)
     if phenotype:
         name, args = "genes_with_phenotype", phenotype
     else:
@@ -2756,6 +2772,12 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
                     rest = TF_SEARCH_WORDS_RE.sub(" ", args["keywords"]).split()
                     args["keywords"] = " ".join(rest) or args["keywords"]
                     args["transcription_factors"] = True  # the filter runs in the search, so counts are exact
+            if name == "genes_with_phenotype" and _about_one_named_gene(question):
+                # "How do FKS1 mutations contribute to echinocandin resistance?": a list of all genes with the
+                # phenotype would replace the answer about FKS1
+                messages.append({"role": "tool", "tool_call_id": call.get("id") or f"call_{len(used)}_{i}",
+                                 "name": name, "content": json.dumps({"note": GENE_QUESTION_NOTE})})
+                continue
             used.append(ToolUse(name=name, arguments=args))
             result, new_tables = chat_tools.run_tool_with_tables(db, name, args)
             if (name == "get_go_annotations" and args.get("gene")
