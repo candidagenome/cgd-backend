@@ -810,8 +810,12 @@ def get_phenotypes(db: Session, gene: str, organism: Optional[str] = None) -> di
     return out
 
 
-def get_references(db: Session, gene: str, organism: Optional[str] = None, limit: int = 10) -> dict:
-    """How many papers CGD links to the gene, the literature topics, and the most recent papers."""
+def get_references(db: Session, gene: str, organism: Optional[str] = None, limit: int = 10,
+                   topic: Optional[str] = None) -> dict:
+    """
+    How many papers CGD links to the gene, the literature topics, and the most recent papers (each with its CGD
+    literature topics and the other genes it covers); with ``topic``, only the papers CGD tags with that topic.
+    """
     results, gene = _per_gene(db, locus_service.get_locus_references, gene, organism)
     if not results:
         return _not_found(gene, organism)
@@ -820,19 +824,30 @@ def get_references(db: Session, gene: str, organism: Optional[str] = None, limit
         refs = sorted(d.get("references") or [], key=lambda r: r.get("year") or 0, reverse=True)
         topics = Counter()
         for group in d.get("topic_groups") or []:
-            for topic in group.get("topics") or []:
-                topics[topic["topic_name"]] += topic.get("count") or 0
+            for entry in group.get("topics") or []:
+                topics[entry["topic_name"]] += entry.get("count") or 0
+        tagged = [r for r in refs if topic and any(t.lower() == topic.lower() for t in r.get("topics") or [])]
+        shown = tagged if topic else refs
         out[org] = {
             "literature_page": f"/locus/{gene}?tab=literature",
             "reference_count": len(refs),
             "top_topics": dict(topics.most_common(10)),
+            **({"topic": topic, "topic_paper_count": len(tagged)} if topic else {}),
             "recent_papers": [
                 {"citation": r.get("citation"), "pmid": r.get("pubmed"),
-                 "link": f"/reference/{r['dbxref_id']}" if r.get("dbxref_id") else None}
-                for r in refs[:max(1, min(limit, 25))]
+                 "link": f"/reference/{r['dbxref_id']}" if r.get("dbxref_id") else None,
+                 "topics": sorted(r.get("topics") or [])[:8], "other_genes": (r.get("other_genes") or [])[:15]}
+                for r in shown[:max(1, min(limit, 25))]
             ],
         }
     return out
+
+
+def literature_topic_in(question: str, topics: list[str]) -> Optional[str]:
+    """The CGD literature topic a question names ("Biofilms" for "... associated with biofilms"), longest first."""
+    asked = question.lower()
+    named = [t for t in topics if t and re.search(rf"\b{re.escape(_stem(t.lower()).rstrip('s'))}", asked)]
+    return max(named, key=len) if named else None
 
 
 # A gene's GO annotations written for an answer to "what GO annotations ...": terms shown per aspect
@@ -889,6 +904,28 @@ def papers_block(db: Session, gene: str, organism: Optional[str] = None, count: 
     name = gene.upper()
     papers = d["recent_papers"]
     lead = "The most recent:"
+    tag = literature_topic_in(" ".join(topic), list(d.get("top_topics") or {})) if topic else None
+    if tag:
+        # A CGD literature topic named in the question: the papers curators tagged with it, with their other genes
+        tagged = get_references(db, gene, organism, limit=25, topic=tag)[org]
+        papers = tagged["recent_papers"]
+        if not papers:
+            return None
+        others = Counter(g for p in papers for g in p.get("other_genes") or [])
+        lines = [f"CGD links {d['reference_count']:,} papers to {name}; {tagged['topic_paper_count']:,} are tagged "
+                 f"with the literature topic \"{tag}\" (all are on its [literature page]({d['literature_page']})):"]
+        for paper in papers[:max(count, 10)]:
+            match = re.match(r"(.+?) \((\d{4})\) (.*)", paper.get("citation") or "")
+            label = f"{match.group(1)} {match.group(2)}" if match else (paper.get("citation") or "")
+            label += f", PMID {paper['pmid']}" if paper.get("pmid") else ""
+            title = f" - {match.group(3)}" if match and match.group(3) else ""
+            genes = paper.get("other_genes") or []
+            more = f"; other genes: {', '.join(genes[:8])}{' ...' if len(genes) > 8 else ''}" if genes else ""
+            lines.append((f"- [{label}]({paper['link']}){title}" if paper.get("link") else f"- {label}{title}") + more)
+        if others:
+            common = ", ".join(f"{g} ({n})" for g, n in others.most_common(10))
+            lines.append(f"Other genes in these papers, by number of papers: {common}.")
+        return "\n".join(lines)
     if topic:
         stems = [_stem(w.lower()) for w in topic]
         papers = [p for p in papers if any(st in (p.get("citation") or "").lower() for st in stems)][:count]
@@ -904,6 +941,47 @@ def papers_block(db: Session, gene: str, organism: Optional[str] = None, count: 
         title = f" - {match.group(3)}" if match and match.group(3) else ""
         lines.append(f"- [{label}]({paper['link']}){title}" if paper.get("link") else f"- {label}{title}")
     return "\n".join(lines)
+
+
+def get_coexpressed_genes(db: Session, gene: str, organism: Optional[str] = None, top: int = 25) -> dict:
+    """
+    Genes most co-expressed with a gene across CGD's RNA-seq studies (SPELL-like score, as in the Gene List
+    Workbench's co-expression source), best first, with a table.
+    """
+    from cgd.api.services import gene_list_network_service  # heavy imports, only when asked
+    organism_no = _organism_no(organism)
+    if organism_no is None:
+        return {"error": f"Unknown organism {organism}."}
+    try:
+        found = gene_list_network_service.coexpressed_genes(db, gene, organism_no, max(5, min(top, 50)))
+    except Exception as exc:  # no model for the species, gene without expression data, unknown gene
+        detail = getattr(exc, "detail", None) or str(exc) or "no co-expression data"
+        return {"gene": gene, "message": f"No co-expression result: {detail}."}
+    data = _as_dict(found)
+    genes = data.get("genes") or []
+    query, partners = (genes[0] if genes else {}), genes[1:]
+    organism_name = db.query(Organism.organism_name).filter(Organism.organism_no == organism_no).scalar()
+    species = " ".join((organism_name or "").split()[:2])
+    label = query.get("gene_name") or query.get("feature_name") or gene.upper()
+    opening = (f"*{species}* has {len(partners)} genes listed as most co-expressed with {label} across CGD's RNA-seq "
+               "studies (a SPELL-like score combining the gene's correlation in each study; it is not specific to one "
+               "condition).")
+    rows = [{"feature_name": p.get("feature_name"), "gene": p.get("gene_name"),
+             "score": round(p.get("score") or 0, 2)} for p in partners]
+    table = _gene_table(db, f"Genes co-expressed with {label}", organism_name, rows, [("score", "Score")],
+                        workbench=f"/gene-list-workbench?coexpressed={quote(label)}&organism={organism_no}")
+    if table:
+        details = {r["systematic_name"]: r for r in table["rows"]}
+        table.update({"opening": opening, "examples_intro": "The most co-expressed, highest score first:",
+                      "examples": [f"- [{r['gene']}]({r['link']})"
+                                   + (f" ({r['systematic_name']})" if r["gene"] != r["systematic_name"] else "")
+                                   + f" - score {r['score']}" + (f"; {_brief(r['description'], 120)}"
+                                                                 if r.get("description") else "")
+                                   for r in list(details.values())[:EXAMPLE_GENES] if r.get("link")]})
+    return _with_tables({"gene": label, "organism": organism_name, "opening": opening,
+                         "partners": [{"gene": p.get("gene_name") or p.get("feature_name"),
+                                       "systematic_name": p.get("feature_name"),
+                                       "score": round(p.get("score") or 0, 2)} for p in partners[:15]]}, [table])
 
 
 def get_interactions(db: Session, gene: str, organism: Optional[str] = None) -> dict:
@@ -1426,6 +1504,12 @@ TOOLS: dict[str, tuple[Callable, dict]] = {
             "goid": {"type": "string", "description": "e.g. GO:0042493"}, "organism": SPECIES_ARG},
             "required": ["goid"]},
     }),
+    "get_coexpressed_genes": (get_coexpressed_genes, {
+        "description": "Genes most co-expressed with a gene across CGD's RNA-seq studies (SPELL-like score). "
+                       "For 'which genes are co-expressed with X' questions.",
+        "parameters": {"type": "object", "properties": {"gene": GENE_ARG, "organism": ORGANISM_ARG},
+                       "required": ["gene"]},
+    }),
     "genes_with_phenotype": (genes_with_phenotype, {
         "description": "Genes whose mutants show a phenotype in CGD's curated phenotype data, e.g. observable "
                        "'virulence' qualifier 'decreased' (default null mutants). For 'which genes, when deleted "
@@ -1559,6 +1643,7 @@ def sources(name: str, arguments: dict, result: str) -> list[dict]:
     pages = {
         "get_go_term": (f"GO term {goid}", data.get("link")),
         "genes_with_go_term": (f"genes annotated to {goid}", data.get("link")),
+        "get_coexpressed_genes": (f"co-expressed genes: {data.get('gene') or ''}", None),
         "genes_with_phenotype": (" ".join(["genes whose mutants show", data.get("qualifier") or "",
                                            data.get("observable") or ""]).replace("  ", " "), None),
         "get_pangenome_studies": ("pangenome studies", data.get("pangenome_page")),

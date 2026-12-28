@@ -120,7 +120,7 @@ PLAIN_CHARACTERS = str.maketrans({"\u2014": "-", "\u2013": "-", "\u2011": "-", "
 NO_ANSWER = "Sorry, I have no answer for that."
 UNFINISHED = "Sorry, I could not finish that answer."
 # Lookups whose gene lists are shown as tables: answers about them cite no papers per example gene
-GENE_LIST_TOOLS = {"find_genes", "genes_with_go_term", "genes_with_phenotype"}
+GENE_LIST_TOOLS = {"find_genes", "genes_with_go_term", "genes_with_phenotype", "get_coexpressed_genes"}
 # The citations after the label run to the end of the line, linked or not ("**Lin et al. 2013** (PMID 23637598)")
 DESCRIPTION_CITES_RE = re.compile(r"[ \t]*\**CGD['\u2019]s description(?: of [\w.-]+)? cites:?\**:?\**[^\n]*",
                                   re.IGNORECASE)
@@ -205,6 +205,7 @@ TOOL_WORDS = {
     "search_cgd": "a CGD search", "find_genes": "a gene description search",
     "genes_with_go_term": "the genes annotated to a GO term", "search_help": "the CGD help pages",
     "genes_with_phenotype": "the genes with a mutant phenotype",
+    "get_coexpressed_genes": "the co-expressed genes",
     "get_pangenome_studies": "the pangenome studies", "get_genome_versions": "the genome version history",
     "get_gene": "the gene summary", "get_go_annotations": "the GO annotations", "get_phenotypes": "the phenotypes",
     "get_references": "the literature", "get_interactions": "the interactions", "get_regulation": "the regulation data",
@@ -215,6 +216,8 @@ TOOL_NAME_RE = re.compile(r"(?:the\s+)?`?\b(" + "|".join(sorted(TOOL_WORDS, key=
 BARE_CITATION_RE = re.compile(r"\s*(?:【\s*(/[^】\s]+)\s*】|\[(/[^\]\s]+)\](?!\())")
 # Any other 【...】 marker is a model's internal citation code (e.g. 【functions.get_gene†0】): drop it
 CITATION_CODE_RE = re.compile(r"\s*【[^】]*】")
+# A leaked tool call of the model's ("【functions.x to=assistant<|channel|>commentary <|message|>{...}"): to the line end
+TOOL_CALL_LEAK_RE = re.compile(r"[ \t]*(?:【[^】\n]*|<\|(?:channel|message|start|end|call|constrain)\|>)[^\n]*")
 # A gene name in bold (**EFG1**), not already inside a link
 BOLD_NAME_RE = re.compile(r"(?<!\[)\*\*([A-Za-z][\w.-]{1,30})\*\*(?!\])")
 # A CGD page path written as plain text (/locus/EFG1?tab=regulation), not already a link
@@ -425,6 +428,7 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
 
     text = BARE_CITATION_RE.sub(cite, text)
     text = CITATION_CODE_RE.sub("", text)
+    text = TOOL_CALL_LEAK_RE.sub("", text)
     text = PAREN_PATH_RE.sub(lambda m: f" ([{page_label(m.group(1), m.group(1))}]({m.group(1)}))"
                              if known(m.group(1)) else "", text)
     if main_go and len(main_go) == 1:
@@ -1493,7 +1497,8 @@ PAPER_QUESTION_FILLER = {"what", "which", "are", "the", "five", "ten", "three", 
                          "that", "this", "does", "have", "has", "been", "reported", "describe", "describing", "its",
                          "identify", "identified", "identifies", "members", "member", "important", "set", "any",
                          "these", "those", "them", "they", "show", "shown", "shows", "were", "there", "which",
-                         "studies", "study", "role", "roles"}
+                         "studies", "study", "role", "roles", "topic", "topics", "tag", "tags", "tagged",
+                         "associated", "literature", "related", "linked", "connected", "curated"}
 
 
 def _paper_topic(question: str, gene: str) -> Optional[list[str]]:
@@ -1626,6 +1631,31 @@ GENE_LIST_QUESTION_RE = re.compile(r"\b(?:which|what) (?:[\w-]+ ){0,4}genes?\b|\
 SPECIES_WORD_RE = re.compile(r"\b(auris|glabrata|parapsilosis|tropicalis|dubliniensis)\b", re.IGNORECASE)
 
 
+# A question about a gene's papers or literature topics ("Which genes in the GRP2 literature topic tags ...")
+LITERATURE_QUESTION_RE = re.compile(r"\b(?:literature|topics?|papers?|publications?|references?)\b", re.IGNORECASE)
+GENE_NAME_RE = re.compile(r"\b([A-Z][A-Z0-9]{1,5}\d[A-Z]?|[A-Z]\d_\d{5}[CW]_[AB])\b")
+
+
+def _literature_fallback(db: Session, response: ChatResponse, question: str, used: set) -> Optional[ChatResponse]:
+    """
+    A literature question about a named gene answered without the gene's papers (the model only searched the site):
+    the server's paper block for that gene, by the literature topic the question names.
+    """
+    if "get_references" in used or response.tables or not LITERATURE_QUESTION_RE.search(question):
+        return None
+    if not all(t.name in SITE_SEARCH_TOOLS | {"find_genes"} for t in response.tools_used):
+        return None
+    for gene in dict.fromkeys(GENE_NAME_RE.findall(question)):
+        block = chat_tools.papers_block(db, gene, topic=_paper_topic(question, gene))
+        if block:
+            return response.model_copy(update={
+                "reply": block, "tables": [],
+                "tools_used": list(response.tools_used) + [ToolUse(name="get_references", arguments={"gene": gene})],
+                "sources": [x for x in response.sources if x.link]
+                + [Source(label=f"{gene} references", link=f"/locus/{gene}?tab=literature")]})
+    return None
+
+
 def _with_fallback_list(db: Session, response: ChatResponse, question: str) -> ChatResponse:
     """
     A "which genes ..." question answered without any gene list: unanswered, or answered by the model from site and
@@ -1636,6 +1666,9 @@ def _with_fallback_list(db: Session, response: ChatResponse, question: str) -> C
     if not GENE_LIST_QUESTION_RE.search(question):
         return response
     used = {t.name for t in response.tools_used}
+    literature = _literature_fallback(db, response, question, used)
+    if literature:
+        return literature
     species = SPECIES_WORD_RE.search(question)
     organism = {"organism": species.group(1).lower()} if species else {}
     # "Which genes, when deleted, ...": CGD's curated mutant phenotypes, unless the model already used them (or

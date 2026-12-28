@@ -2367,3 +2367,63 @@ class TestDrugAnswersForAGene:
 def test_old_assembly_features_are_not_in_go_lists():
     assert chat_tools._old_assembly_name("orf19.3524") and chat_tools._old_assembly_name("ORF21.10")
     assert not chat_tools._old_assembly_name("C2_04930C_A") and not chat_tools._old_assembly_name(None)
+
+
+class TestTopicPapersAndCoexpression:
+    def test_a_named_literature_topic_filters_by_tags(self, monkeypatch):
+        refs = [{"citation": "Thomas DP et al. (2006) Proteomics of biofilms. Eukaryot Cell", "pubmed": 1,
+                 "dbxref_id": "CAL1", "year": 2006, "topics": ["Biofilms"], "other_genes": ["ADH1", "ENO1"]},
+                {"citation": "Hua X et al. (2009) Strains associated with keratomycosis. Mol Vis", "pubmed": 2,
+                 "dbxref_id": "CAL2", "year": 2009, "topics": ["Virulence"], "other_genes": []}]
+        monkeypatch.setattr(chat_tools.locus_service, "get_locus_references", lambda db, gene: {"results": {
+            "Candida albicans SC5314": {"references": refs, "topic_groups": [
+                {"topics": [{"topic_name": "Biofilms", "count": 1}, {"topic_name": "Virulence", "count": 1}]}]}}})
+        block = chat_tools.papers_block(None, "GRP2", topic=["biofilms"])
+        assert 'tagged with the literature topic "Biofilms"' in block
+        assert "Thomas DP et al. 2006, PMID 1" in block and "keratomycosis" not in block
+        assert "other genes: ADH1, ENO1" in block
+
+    def test_topic_filler_is_not_a_paper_topic(self):
+        q = 'Which genes in the GRP2 literature topic tags are associated with "biofilms"?'
+        assert chat_service._paper_topic(q, "GRP2") == ["biofilms"]
+
+    def test_coexpressed_genes_give_an_opening_and_table(self, monkeypatch):
+        from cgd.api.services import gene_list_network_service
+        monkeypatch.setattr(gene_list_network_service, "coexpressed_genes", lambda db, gene, org, top: {
+            "genes": [{"feature_name": "C2_00680C_A", "gene_name": "SOD5", "score": None},
+                      {"feature_name": "C1_1", "gene_name": "ATO1", "score": 1.49}]})
+        monkeypatch.setattr(chat_tools, "_gene_table", lambda db, title, org, genes, columns, workbench=None: {
+            "title": title, "organism": org, "total": len(genes), "columns": [], "workbench": workbench,
+            "rows": [{"gene": g["gene"], "systematic_name": g["feature_name"], "link": "/l", "description": "",
+                      "score": g["score"]} for g in genes]})
+
+        class DB:
+            def query(self, *a):
+                class Q:
+                    def filter(self, *a):
+                        return self
+
+                    def scalar(self):
+                        return "Candida albicans SC5314"
+                return Q()
+
+        out = chat_tools.get_coexpressed_genes(DB(), "SOD5")
+        assert out["opening"].startswith("*Candida albicans* has 1 genes listed as most co-expressed with SOD5")
+        assert out["_tables"][0]["workbench"].startswith("/gene-list-workbench?coexpressed=SOD5")
+
+
+def test_a_literature_question_answered_by_site_searches_gets_the_paper_block(enabled, monkeypatch):
+    monkeypatch.setattr(chat_tools, "run_tool_with_tables", lambda db, name, args: ("{}", []))
+    monkeypatch.setattr(chat_tools, "papers_block", lambda db, gene, organism=None, topic=None: (
+        f'CGD links 38 papers to {gene}; 5 are tagged with the literature topic "Biofilms"' if topic else None))
+    scripted_model(monkeypatch, [{"content": "", "tool_calls": [tool_call("search_cgd", {"query": "GRP2 biofilms"})]},
+                                 {"content": "Only GRP2."}])
+    reply = chat_service.chat(None, ask('Which genes in the GRP2 literature topic tags are associated with '
+                                        '"biofilms"?')).reply
+    assert reply.startswith('CGD links 38 papers to GRP2; 5 are tagged with the literature topic "Biofilms"')
+
+
+def test_a_leaked_tool_call_goes():
+    reply = ('GRP2 has 5 papers tagged Biofilms【functions.the literature to=assistant<|channel|>commentary '
+             '<|message|>{"gene": "GRP2"}\n\nCGD links 38 papers.')
+    assert chat_service._clean_reply(reply, set()) == "GRP2 has 5 papers tagged Biofilms\n\nCGD links 38 papers."
