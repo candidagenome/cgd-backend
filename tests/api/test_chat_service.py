@@ -2500,4 +2500,5 @@ def test_papers_lead_when_the_model_wrote_no_opening():
 def test_has_no_studies_claims_go_when_papers_are_added():
     text = "In other words, CGD currently has no studies that directly associate WOR1 with drug resistance."
     assert chat_service._drop_missing_claims(text) == ""
-    assert chat_service._drop_missing_claims("CGD has no papers that link X to Y. X is a factor.") == "X is a factor."
+    assert chat_service._drop_missing_claims("CGD has no papers that link WOR1 to azoles. WOR1 is a factor.") == (
+        "WOR1 is a factor.")
