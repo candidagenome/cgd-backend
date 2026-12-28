@@ -2502,3 +2502,9 @@ def test_has_no_studies_claims_go_when_papers_are_added():
     assert chat_service._drop_missing_claims(text) == ""
     assert chat_service._drop_missing_claims("CGD has no papers that link WOR1 to azoles. WOR1 is a factor.") == (
         "WOR1 is a factor.")
+
+
+def test_the_model_narrating_its_empty_searches_goes():
+    text = ("CGD's literature search for \u201cWOR1 drug resistance\u201d (including the term \u201cfluconazole\u201d) "
+            "returned no results. WOR1 is a regulator.")
+    assert chat_service._drop_missing_claims(text) == "WOR1 is a regulator."

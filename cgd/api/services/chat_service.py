@@ -1078,7 +1078,9 @@ MISSING_CLAIM_RE = re.compile(r"\b(?:does not|doesn't|do not|cannot|can't) (?:\w
                               r"\bnot (?:available|provided|listed|recorded)\b|\bcannot be (?:identified|determined)\b|"
                               r"\b(?:has|have|contains?|holds?) no (?:\w+ )?"
                               r"(?:studies|papers|data|records?|information|evidence|annotations?)\b|"
-                              r"\bno (?:\w+ )?(?:studies|papers) (?:that )?(?:\w+ )?(?:link|associate|connect|tie)",
+                              r"\bno (?:\w+ )?(?:studies|papers) (?:that )?(?:\w+ )?(?:link|associate|connect|tie)|"
+                              r"\bsearch(?:es)?\b[^.]*\b(?:returned|gave|found|yielded) (?:no|nothing|zero)\b|"
+                              r"\b(?:returned|gave|yielded) no (?:results|hits|matches)\b",
                               re.IGNORECASE)
 
 
