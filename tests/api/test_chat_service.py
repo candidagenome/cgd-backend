@@ -3190,3 +3190,48 @@ def test_old_name_source_labels_use_the_gene_name():
                                                            Src(label="ORF19.6844 GO annotations", link="/x")])
     assert [s.label for s in chat_service._with_gene_source_labels(response).sources] == [
         "ICL1 gene summary", "ICL1 GO annotations"]
+
+
+def test_ortholog_lacks_and_one_to_one_lines(monkeypatch):
+    from cgd.schemas.chat_schema import ChatResponse
+    monkeypatch.setattr(chat_tools, "get_orthologs", lambda db, g, o=None: {"Candida albicans SC5314": {
+        "homology_page": "/locus/FKS1?tab=homology", "orthologs": [
+            {"organism": "Candida glabrata CBS138", "id": "FKS2/CAGL0K04037g", "source": "CGD",
+             "status": "VERIFIED"}]}})
+    monkeypatch.setattr(chat_service, "_ortholog_line", lambda db, o: f"- {o['organism']}: {o['id']}")
+    monkeypatch.setattr(chat_service, "_best_hits", lambda db, g: {"glabrata": "FKS1 (CAGL0G01034g)",
+                                                                   "auris": "B9J08_1"})
+    gene, lines, _ = chat_service._ortholog_lines(None, "Which species have an ortholog of FKS1, and which do not?")
+    assert lines[-1] == ("- **No ortholog in CGD's data:** *C. auris* (BLAST best hit B9J08_1, not an ortholog); "
+                         "*C. parapsilosis*; *C. tropicalis*; *C. dubliniensis*.")
+    gene, lines, _ = chat_service._ortholog_lines(None, "Is FKS1 1-to-1 with its C. glabrata ortholog?")
+    assert lines[-1] == ("- CGD's CGOB data lists **one ortholog per species** for FKS1. BLAST best hits that differ "
+                         "from the ortholog: *C. glabrata* FKS1 (CAGL0G01034g).")
+    reply = "FKS1 is a glucan synthase.\n\n* C. glabrata - two co-orthologs are reported: FKS1 and FKS2.\n* Done."
+    out = chat_service._with_ortholog_block(None, ChatResponse(reply=reply, model="m"),
+                                            "Compare FKS1 in C. glabrata: are they 1-to-1 orthologs?").reply
+    assert "two co-orthologs" not in out and "* Done." in out
+
+
+def test_paralog_question_lists_the_name_family(monkeypatch):
+    class Row:
+        def __init__(self, gene, fn):
+            self.gene_name, self.feature_name, self.headline = gene, fn, "ALS family protein"
+
+    class Q:
+        def query(self, *a):
+            return self
+
+        def filter(self, *a):
+            return self
+
+        def all(self):
+            return [Row("ALS3", "CR_07070C_A"), Row("ALS1", "C6_03700W_A")]
+
+    monkeypatch.setattr(chat_tools, "_organism_no", lambda o: 1)
+    monkeypatch.setattr(chat_tools.locus_service, "get_locus_by_organism", lambda db, n: {"results": {}})
+    monkeypatch.setattr(chat_tools, "organism_label", lambda db, n: "Candida albicans SC5314")
+    monkeypatch.setattr(chat_tools, "_gene_table", lambda *a, **k: None)
+    reply = chat_service._answer_gene_family(Q(), "List the paralogs of ALS3 in C. albicans.").reply
+    assert reply.startswith("CGD does not record paralogs.")
+    assert "- **ALS:** 1 genes (ALS1)" in reply

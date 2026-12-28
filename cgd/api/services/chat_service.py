@@ -1330,13 +1330,84 @@ def _ortholog_lines(db: Session, question: str) -> Optional[tuple[str, list[str]
     else:
         lines = [x for x in (_ortholog_line(db, o) for o in orthologs) if x]
     gene = names[0].upper()
+    if LACKS_QUESTION_RE.search(question) or ONE_TO_ONE_RE.search(question):
+        hits = _best_hits(db, names[0])
+        if LACKS_QUESTION_RE.search(question):
+            missing = [sp for sp in MAIN_SPECIES if not any(sp in (o.get("organism") or "").lower() and
+                                                            o.get("source") == "CGD" for o in orthologs)]
+            if missing:
+                lines.append("- **No ortholog in CGD's data:** " + "; ".join(
+                    f"*C. {sp}*" + (f" (BLAST best hit {hits[sp]}, not an ortholog)" if sp in hits else "")
+                    for sp in missing) + ".")
+        if ONE_TO_ONE_RE.search(question):
+            differ = []
+            for sp, hit in hits.items():
+                ortholog = next((o for o in orthologs if sp in (o.get("organism") or "").lower()), None)
+                if ortholog and ortholog.get("id", "").rpartition("/")[2] not in hit:
+                    differ.append(f"*C. {sp}* {hit}")
+            # A same-named gene in an asked species that lists this gene among its own orthologs (C. glabrata
+            # FKS1 for C. albicans FKS1, whose CGOB ortholog there is FKS2): not 1-to-1 in that species
+            extra = []
+            for sp in sorted({w.lower() for w in SPECIES_WORD_RE.findall(question)}):
+                ortholog = next((o for o in orthologs if sp in (o.get("organism") or "").lower()), None)
+                try:
+                    other = chat_tools.get_orthologs(db, names[0], sp)
+                except Exception:  # noqa: BLE001 - the line stays without it
+                    other = None
+                found = next(((k, v) for k, v in (other or {}).items() if isinstance(v, dict) and sp in k.lower()),
+                             None) if isinstance(other, dict) and not other.get("error") else None
+                if not found:
+                    continue
+                org, data = found
+                own = (data.get("homology_page") or "").split("/locus/")[-1].split("?")[0]
+                if ortholog and own and own in (ortholog.get("id") or ""):
+                    continue
+                lists_back = any((o.get("organism") or "").startswith("Candida albicans SC5314")
+                                 for o in data.get("orthologs") or [])
+                if lists_back:
+                    extra.append(f"*C. {sp}* {names[0].upper()} ({own}) also lists *C. albicans* {gene} among its "
+                                 "orthologs")
+            one = not extra
+            lines.append(("- CGD's CGOB data lists **one ortholog per species** for " + gene + "." if one else
+                          "- **Not 1-to-1 in every species:** " + "; ".join(extra) + ", besides the ortholog above.")
+                         + (" BLAST best hits that differ from the ortholog: " + "; ".join(differ) + "."
+                            if differ else ""))
     return (gene, lines, entry.get("homology_page") or f"/locus/{gene}?tab=homology") if lines else None
+
+
+LACKS_QUESTION_RE = re.compile(r"\b(?:do not|don't|lack\w*|without|missing|absent|no ortholog)", re.IGNORECASE)
+ONE_TO_ONE_RE = re.compile(r"\b(?:1[- ]to[- ]1|one[- ]to[- ]one|1:1)\b", re.IGNORECASE)
+MAIN_SPECIES = ("auris", "glabrata", "parapsilosis", "tropicalis", "dubliniensis")
+
+
+def _best_hits(db: Session, gene: str) -> dict[str, str]:
+    """Species word -> the C. albicans gene's BLAST best hit there ("FKS1 (CAGL0G01034g)"), from its Homology tab."""
+    try:
+        # by systematic name: the homology lookup does not resolve aliases (FKS1 -> GSC1)
+        info = chat_tools.get_gene(db, gene, "albicans")
+        name = next((v.get("systematic_name") for k, v in info.items() if k.startswith("Candida albicans")
+                     and isinstance(v, dict)), None) if isinstance(info, dict) and not info.get("error") else None
+        results, _ = chat_tools._per_gene(db, chat_tools.locus_service.get_locus_homology_details, name or gene,
+                                          "albicans")
+    except Exception as exc:  # no best hits shown
+        logger.warning("chat: no best hits for %s: %s", gene, exc)
+        return {}
+    entry = next((v for k, v in (results or {}).items() if k.startswith("Candida albicans")), {}) or {}
+    out = {}
+    for org, hits in ((entry.get("best_hits_cgd") or {}).get("by_species") or {}).items():
+        sp = next((w for w in MAIN_SPECIES if w in org.lower()), None)
+        if sp and hits:
+            h = hits[0]
+            out[sp] = f"{h['gene_name']} ({h['feature_name']})" if h.get("gene_name") else h["feature_name"]
+    return out
 
 
 def _answer_orthologs(db: Session, question: str) -> Optional[ChatResponse]:
     """The orthologs of a named C. albicans gene in the species asked about (all CGD species and S. cerevisiae when
     none is named), from the gene's homology data."""
-    if not ORTHOLOG_QUESTION_RE.search(question) or ORTHOLOG_MORE_RE.search(question):
+    # (a 1-to-1 question is answered from the data alone: the model contradicted CGD's ortholog groups)
+    if not ORTHOLOG_QUESTION_RE.search(question) or (ORTHOLOG_MORE_RE.search(question)
+                                                     and not ONE_TO_ONE_RE.search(question)):
         return None
     found = _ortholog_lines(db, question)
     if not found:
@@ -1368,7 +1439,12 @@ def _with_ortholog_block(db: Session, response: ChatResponse, question: str) -> 
     gene, lines, homology = found
     block = (f"**Orthologs of {gene} in CGD's data:**\n" + "\n".join(lines)
              + f"\n\nAll of {gene}'s orthologs and best hits are on its [Homology tab]({homology}).")
-    paragraphs = _drop_missing_claims(response.reply).split("\n\n")
+    text = _drop_missing_claims(response.reply)
+    if ONE_TO_ONE_RE.search(question):
+        # "C. glabrata - two orthologs, FKS1 and FKS2": CGD's ortholog data has one per species
+        many = re.compile(r"\b(?:two|multiple|several|2)\s+(?:co-?)?orthologs?\b", re.IGNORECASE)
+        text = "\n".join(line for line in text.split("\n") if not many.search(line))
+    paragraphs = text.split("\n\n")
     reply = "\n\n".join(paragraphs[:1] + [block] + paragraphs[1:])
     return response.model_copy(update={"reply": reply})
 
@@ -1459,6 +1535,7 @@ def _answer_recent_papers(db: Session, question: str) -> Optional[ChatResponse]:
 # "Which C. albicans gene families, such as ALS or SAP, are expanded relative to S. cerevisiae?": the genes CGD names
 # with each prefix and their S. cerevisiae orthologs (the description search matched "als" inside "antifungals")
 FAMILY_QUESTION_RE = re.compile(r"\bfamil(?:y|ies)\b", re.IGNORECASE)
+PARALOG_QUESTION_RE = re.compile(r"\bparalog", re.IGNORECASE)
 FAMILY_PREFIX_RE = re.compile(r"\b([A-Z]{2,5})\b")
 NOT_FAMILY = {"DNA", "RNA", "GO", "CGD", "SGD", "ORF", "ORFS", "ABC", "MFS", "TF", "TFS", "PMID", "ID", "CTG", "CUG",
               "GPI", "AND", "OR", "THE", "NCBI", "WGD", "UTR"}
@@ -1467,9 +1544,18 @@ MAX_FAMILY_GENES = 40
 
 def _answer_gene_family(db: Session, question: str) -> Optional[ChatResponse]:
     """Genes named with a family prefix (ALS1, ALS2 ...), current assembly allele A, with S. cerevisiae orthologs."""
-    if not FAMILY_QUESTION_RE.search(question):
+    exclude = None
+    if PARALOG_QUESTION_RE.search(question):
+        # "List the paralogs of ALS3": CGD records no paralogs; the genes sharing its name prefix
+        named = [n for n in GENE_NAME_RE.findall(question) if not STRAIN_NAME_RE.fullmatch(n)]
+        prefix = re.match(r"[A-Z]{2,5}(?=\d)", named[0].upper()) if named else None
+        if not prefix:
+            return None
+        prefixes, exclude = [prefix.group(0)], named[0].upper()
+    elif FAMILY_QUESTION_RE.search(question):
+        prefixes = [p for p in dict.fromkeys(FAMILY_PREFIX_RE.findall(question)) if p not in NOT_FAMILY]
+    else:
         return None
-    prefixes = [p for p in dict.fromkeys(FAMILY_PREFIX_RE.findall(question)) if p not in NOT_FAMILY]
     if not prefixes:
         return None
     organism_no = chat_tools._organism_no("albicans")
@@ -1483,6 +1569,7 @@ def _answer_gene_family(db: Session, question: str) -> Optional[ChatResponse]:
                                                      "^C[1-7R]_[0-9]{5}[WC]_A$"))
                  .all())
         found.sort(key=lambda r: int(re.sub(r"\D", "", r.gene_name) or 0))
+        found = [r for r in found if r.gene_name.upper() != exclude]
         rows.append((prefix, found[:MAX_FAMILY_GENES]))
     if not any(found for _, found in rows):
         return None
@@ -1512,10 +1599,18 @@ def _answer_gene_family(db: Session, question: str) -> Optional[ChatResponse]:
     organism = chat_tools.organism_label(db, organism_no)
     table = chat_tools._gene_table(db, f"C. albicans genes named {' or '.join(p for p, f in rows if f)} + a number",
                                    organism, table_rows, [("sc_ortholog", "S. cerevisiae")])
-    reply = ("CGD does not record gene-family expansion. What it has: the *C. albicans* genes named with each family "
-             "prefix (current assembly) and, from its ortholog data, which of them have an *S. cerevisiae* "
-             "ortholog. Some genes share a prefix by name only; their descriptions are in the table.\n\n"
-             + "\n".join(lines))
+    if exclude:
+        reply = (f"CGD does not record paralogs. Paralogs are genes related by duplication within one genome; "
+                 f"orthologs are the corresponding genes in different species, which CGD records (see {exclude}'s "
+                 f"[Homology tab](/locus/{exclude}?tab=homology)). What CGD has: the other *C. albicans* genes named "
+                 f"{prefixes[0]} with a number (current assembly), with their *S. cerevisiae* orthologs. A shared "
+                 f"name suggests, but does not prove, common descent; their descriptions are in the table.\n\n"
+                 + "\n".join(lines))
+    else:
+        reply = ("CGD does not record gene-family expansion. What it has: the *C. albicans* genes named with each "
+                 "family prefix (current assembly) and, from its ortholog data, which of them have an *S. cerevisiae* "
+                 "ortholog. Some genes share a prefix by name only; their descriptions are in the table.\n\n"
+                 + "\n".join(lines))
     return ChatResponse(reply=reply, model=settings.llm_model, tables=[GeneTable(**table)] if table else [],
                         tools_used=[ToolUse(name="find_genes", arguments={"keywords": " ".join(prefixes)})],
                         sources=[Source(label="CGD gene names and ortholog data")])
