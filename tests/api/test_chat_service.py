@@ -2630,8 +2630,8 @@ def test_tool_howto_questions_are_answered_from_the_help_page(enabled, monkeypat
 
     monkeypatch.setattr(chat_service, "_call_model", no_model)
     reply = chat_service.chat(None, ask("How to design CRISPR sgRNA for a specific Candida gene?")).reply
-    assert reply.startswith("From CGD's help page for the CRISPR Guide RNA Designer ([About the CRISPR Guide RNA "
-                            "Designer](/help/crispr)): The CRISPR Guide RNA Designer designs sgRNAs for Candida.")
+    assert reply.startswith("From CGD's [CRISPR Guide RNA Designer help page](/help/crispr): The CRISPR Guide RNA "
+                            "Designer designs sgRNAs for Candida.")
     assert '- **[Quick Start](/help/crispr#quick-start):** Enter your target: a gene name or DNA. Click "Design ' \
         'Guides".' in reply
     assert "Warning Flags" not in reply and reply.endswith("Open the tool: [CRISPR Guide RNA Designer](/crispr).")
@@ -2653,8 +2653,8 @@ def test_howto_steps_split_at_step_marks_and_run_on_labels():
 
 
 def test_howto_lead_starts_where_the_intro_names_the_tool():
-    text = ("The GO project gives a common language. Genes are annotated to granular terms. It is useful to move up "
-            "the GO tree to find parent terms genes share. The GO Term Finder tool allows you to do this. "
+    text = ("The GO project gives a common language. Genes are annotated to granular terms. However, it is useful to "
+            "move up the GO tree to find parent terms genes share. The GO Term Finder tool allows you to do this. "
             "It is described in Boyle et al (2004).")
     assert chat_service._howto_lead(text, "GO Term Finder") == (
         "It is useful to move up the GO tree to find parent terms genes share. The GO Term Finder tool allows you to "

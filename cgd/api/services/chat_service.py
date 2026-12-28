@@ -1094,6 +1094,8 @@ def _howto_steps(text: str) -> tuple[str, list[str]]:
     return text, []
 
 
+LEAD_CONNECTIVE_RE = re.compile(r"^(?:However|Thus|Therefore|In addition|Additionally|Also|Moreover|Furthermore|"
+                                r"Instead|Similarly|Hence),\s*")
 # An opening sentence that already says what the tool does ("This resource allows simultaneous retrieval of ...")
 DESCRIBES_TOOL_RE = re.compile(r"\b(?:allows?|lets you|enables?|is a tool|designed to|this (?:resource|tool))\b",
                                re.IGNORECASE)
@@ -1110,7 +1112,10 @@ def _howto_lead(text: str, tool: str) -> str:
         return _sentences_upto(text, 420)
     if re.search(r"\b(?:this|these|that|it)\.?$", sentences[i].rstrip(".")) or len(sentences[i]) < 60:
         i -= 1
-    return _sentences_upto(" ".join(sentences[i:]), 420)
+    lead = _sentences_upto(" ".join(sentences[i:]), 420)
+    # Started mid-paragraph: "However, for many purposes ..." -> "For many purposes ..."
+    lead = LEAD_CONNECTIVE_RE.sub("", lead)
+    return lead[:1].upper() + lead[1:]
 
 
 def _answer_tool_howto(question: str) -> Optional[ChatResponse]:
@@ -1158,7 +1163,7 @@ def _answer_tool_howto(question: str) -> Optional[ChatResponse]:
         return None
     lead = _howto_lead(intro["text"], tool_title)
     reply = "\n\n".join(
-        [f"From CGD's help page for the {tool_title} ([{title}]({help_path})): {lead}", "\n".join(steps),
+        [f"From CGD's [{tool_title} help page]({help_path}): {lead}", "\n".join(steps),
          f"The [help page]({help_path}) has the full instructions. Open the tool: [{tool_title}]({tool_path})."])
     return ChatResponse(reply=reply, model=settings.llm_model,
                         tools_used=[ToolUse(name="search_help", arguments={"query": tool_title})],
