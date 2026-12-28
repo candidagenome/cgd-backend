@@ -2600,3 +2600,16 @@ class TestRealIdsAndToolPages:
                                                                      "title": "CGD Help: GO Term Finder"}], {}))
         pages = chat_tools.site_pages()
         assert pages["/go-term-finder"] == "GO Term Finder" and pages["/help/go-term-finder"] == "GO Term Finder"
+
+
+def test_emphasis_tidy_keeps_list_indentation():
+    text = "- Get the target sequence\n  - Use the Gene/Sequence Resources tool.\n- Enter   the target"
+    assert chat_service._tidy_emphasis(text) == (
+        "- Get the target sequence\n  - Use the Gene/Sequence Resources tool.\n- Enter the target")
+
+
+def test_a_path_in_code_formatting_becomes_a_link(monkeypatch):
+    monkeypatch.setattr(chat_tools, "site_pages", lambda: {"/help/batch-download": "Batch Download",
+                                                           "/batch-download": "Batch Download"})
+    out = chat_service._clean_reply("Open the help page - `/help/batch-download`.", set())
+    assert "[Batch Download](/help/batch-download)" in out and "`" not in out

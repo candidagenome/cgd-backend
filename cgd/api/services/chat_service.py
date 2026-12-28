@@ -414,8 +414,10 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
     GO lookup's (``main_go``), so its terms are always the same, when the lookups gave one gene's.
     """
     text = THINK_RE.sub("", content or "").strip().translate(PLAIN_CHARACTERS)
-    # Escaped brackets around a path ("\\[/help/batch-download\\]") are plain brackets to the link checks below
+    # Escaped brackets around a path ("\\[/help/batch-download\\]") are plain brackets to the link checks below, and so
+    # is a path in code formatting ("`/download`")
     text = re.sub(r"\\\[(/[^\]\s\\]+)\\\]", r"[\1]", text)
+    text = re.sub(r"`(/[\w./?=&#:-]+)`", r"[\1]", text)
 
     pages = chat_tools.site_pages()
 
@@ -725,7 +727,7 @@ def _tidy_emphasis(text: str) -> str:
         text = pattern.sub(keep, text)
     text = re.sub(r"(?m)^([ \t]*)\*(?=[ \t])", "\\1\x01", text)  # bullets
     text = text.replace("*", "").replace("\x01", "*")
-    text = re.sub(r"[ \t]{2,}", " ", text)
+    text = re.sub(r"(?<=\S)[ \t]{2,}", " ", text)  # inside a line only: leading spaces nest list items
     return re.sub(r"\x00(\d+)\x00", lambda m: kept[int(m.group(1))], text)
 
 
