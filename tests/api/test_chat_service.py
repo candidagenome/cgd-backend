@@ -3072,3 +3072,8 @@ def test_gene_labelled_paper_links_and_cannot_confirm_claims_go(monkeypatch):
     linked = re.sub(r"[ \t]*/?[ \t]*\[([A-Za-z][A-Za-z0-9]{1,5}\d[A-Za-z]?)\]\(/reference/[^)\s]+\)", "",
                     "STE12 (YHR084W) /[STE12](/reference/CAL0081944).")
     assert linked == "STE12 (YHR084W)."
+
+
+def test_inline_main_go_goes_with_its_lead_in():
+    text = "Cph1 is required for cytokine responses. Its main GO processes include development of symbiont.\n\nNext."
+    assert chat_service.INLINE_MAIN_GO_RE.sub("", text) == "Cph1 is required for cytokine responses.\n\nNext."

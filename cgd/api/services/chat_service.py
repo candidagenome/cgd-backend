@@ -248,7 +248,10 @@ EMPTY_PAREN_RE = re.compile(r"[ \t]*\((?:\s*(?:e\.g\.|i\.e\.|systematic name|sys
 LINK_ROW_RE = re.compile(r"^[ \t]*\[[^\]\n]+\]\([^)\s]+\)(?:[ \t]*[|\u00b7\u2022][ \t]*\[[^\]\n]+\]\([^)\s]+\))+"
                          r"[ \t]*\.?[ \t]*(?:\n|$)", re.MULTILINE)
 # The model's own Main GO list inside a paragraph ("... by hypoxia. **Main GO processes:** cellular response to ... .")
-INLINE_MAIN_GO_RE = re.compile(r"[ \t]*\**Main GO (?:biological )?processes\**:?\**[^\n]*?\.(?=\s|$)", re.IGNORECASE)
+# (with the words leading into it: "Its main GO processes include ...", "CPH1's main GO processes are ...")
+INLINE_MAIN_GO_RE = re.compile(r"[ \t]*(?:(?:Its|Their|The gene['\u2019]s|The protein['\u2019]s|[A-Z][\w-]*['\u2019]s)"
+                               r"[ \t]+)?\**Main GO (?:biological )?processes\**:?\**[^\n]*?\.(?=\s|$)",
+                               re.IGNORECASE)
 CITES_START_RE = re.compile(r"[ \t]*\**CGD['\u2019]s description(?: of [\w.-]+)? cites", re.IGNORECASE)
 
 
@@ -1970,6 +1973,9 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     response = _with_gene_phenotypes(db, response, history[-1].content)
     response = _with_ortholog_block(db, response, history[-1].content)
     reply = re.sub(r"\s*\(\s*link\s*:\s*(?=\[)", " (", response.reply)  # "resistance(link:[Barker ...](...))"
+    # A stub left at a paragraph's end after a cleanup dropped the rest of its sentence ("... responses. Its")
+    reply = re.sub(r"(?<=[.!?])[ \t]+[A-Za-z]\S*(?:[ \t]+\S+){0,2}[ \t]*(?=\n\n|$)",
+                   lambda m: m.group(0) if re.search(r"[.!?:)\]]\s*$", m.group(0)) else "", reply)
     # A paper link labelled with a gene name ("STE12 (YHR084W) /[STE12](/reference/CAL0081944)") points to a paper,
     # not the gene: it goes
     reply = re.sub(r"[ \t]*/?[ \t]*\[([A-Za-z][A-Za-z0-9]{1,5}\d[A-Za-z]?)\]\(/reference/[^)\s]+\)", "", reply)
