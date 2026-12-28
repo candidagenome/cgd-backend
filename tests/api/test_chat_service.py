@@ -2338,3 +2338,27 @@ def test_a_description_overlap_is_not_intersected_again():
                                    rows=[{"gene": "SOD5", "systematic_name": "C_SOD5", "link": "/l"}])
     response = chat_service.ChatResponse(reply="x", tables=[table], model="m")
     assert chat_service._with_second_list(None, response, "genes in oxidative stress also in hyphal") is response
+
+
+class TestDrugAnswersForAGene:
+    def test_the_drug_block_lists_antifungals_first(self, monkeypatch):
+        monkeypatch.setattr(chat_tools, "get_gene", lambda db, gene, organism=None: {
+            "Candida albicans SC5314": {"gene_name": "CAP1", "systematic_name": "C3_02220W_A"}})
+        monkeypatch.setattr(chat_tools, "phenotypes_of_genes", lambda db, names, observable, qualifier=None: {
+            "C3_02220W_A": {"gene": "CAP1", "description": "", "organism_no": 3, "annotations": {
+                ("increased", "gain of function", "fluconazole"), ("decreased", "null", "flucytosine"),
+                ("increased", "activation", "cadmium")}}})
+        assert chat_service._drug_block(None, "CAP1") == (
+            "**Chemicals in CGD's phenotype annotations for CAP1:** fluconazole: increased (gain of function); "
+            "flucytosine: decreased (null). Other chemicals: cadmium. The gene's phenotype tab has the conditions "
+            "and references.")
+
+    def test_the_model_drug_section_gives_way_to_the_drug_block(self):
+        text = ("CAP1 is a bZIP factor.\n\nDrug responses\n\nThe mutant data show:\n- Amphotericin B - more drug."
+                "\n\n**Main GO processes:** [x](/go/1).\n\nCGD's description cites: A.")
+        out = chat_service._drop_drug_section(text)
+        assert out == "CAP1 is a bZIP factor.\n\n**Main GO processes:** [x](/go/1).\n\nCGD's description cites: A."
+
+    def test_reflecting_clauses_go(self):
+        text = "CAP1 mutants show altered resistance to chemicals, reflecting a broader role in xenobiotic response."
+        assert chat_service._drop_conclusions(text) == "CAP1 mutants show altered resistance to chemicals."

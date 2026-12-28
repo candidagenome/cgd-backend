@@ -761,6 +761,7 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
                        if t.name in PER_GENE_TOOLS and t.arguments.get("gene")}
     if len(_distinct_genes(genes_looked_up)) > 1:
         main_go, cites_lines, papers = set(), {}, []
+        extras = {e for e in extras or set() if not e.startswith(DRUG_BLOCK_START)}
     # A Main GO line belongs to an answer about one gene, not to a gene list or regulation answer with a table
     reply = _clean_reply(content, links, gene_links, references, None if tables else main_go, known_ids)
     both = ((_two_lists_table(tables, question) or _all_words_table(tables, question))
@@ -790,6 +791,8 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
     else:
         reply = _drop_gene_link_lines(_tidy_emphasis(reply))
         reply = _drop_main_go_restatement(_drop_conclusions(_tidy_gene_prose(reply)))
+        if any(e.startswith(DRUG_BLOCK_START) for e in extras or ()):
+            reply = _drop_drug_section(reply)  # the server's drug line replaces the model's version
         reply = _with_gene_facts(reply, extras)
         reply = _with_go_block(reply, go_blocks)
         if reply and cites_lines and len(cites_lines) == 1 and not CITES_LINE_RE.search(reply):
@@ -987,6 +990,49 @@ def _summarize(annotations: set, chemicals: Optional[set] = None) -> str:
         if chem and chem.lower() in chemicals:
             by_chemical[chem].add(change(q, m))
     return "; ".join(f"{chem}: {', '.join(sorted(v))}" for chem, v in sorted(by_chemical.items()))
+
+
+DRUG_BLOCK_START = "**Chemicals in CGD's phenotype annotations"
+# The model's own drug section: a short heading line ("Drug responses", "**Drug resistance**")
+DRUG_HEADING_RE = re.compile(r"^\W*(?:#+\s*)?(?:\*\*)?(?:drug|antifungal|chemical)s?\b[^.\n]{0,40}$", re.IGNORECASE)
+
+
+def _drug_block(db: Session, gene: str, organism: Optional[str] = None) -> Optional[str]:
+    """
+    One gene's chemicals from CGD's "resistance to chemicals" phenotypes, antifungal drugs first with direction
+    and mutant type ("fluconazole: increased (gain of function)"), for drug questions about the gene.
+    """
+    found = chat_tools.get_gene(db, gene, organism)
+    if not isinstance(found, dict) or found.get("found") is False or not found:
+        return None
+    org = next((o for o in found if o.startswith("Candida albicans")), next(iter(found)))
+    entry = found[org] if isinstance(found[org], dict) else {}
+    name, label = entry.get("systematic_name"), entry.get("gene_name") or entry.get("systematic_name")
+    if not name:
+        return None
+    phenotypes = chat_tools.phenotypes_of_genes(db, [name], "resistance to chemicals").get(name)
+    lead = f"{DRUG_BLOCK_START} for {label}:**"
+    if not phenotypes:
+        return f"{lead} none (no curated resistance-to-chemicals phenotypes)."
+    annotations = phenotypes["annotations"]
+    drugs = _summarize(annotations, chat_tools.ANTIFUNGALS)
+    others = sorted({c for _, _, c in annotations if c and c.lower() not in chat_tools.ANTIFUNGALS})
+    more = f", and {len(others) - 10} more" if len(others) > 10 else ""
+    text = f"{lead} {drugs}." if drugs else f"{lead} no antifungal drugs."
+    if others:
+        text += f" Other chemicals: {', '.join(others[:10])}{more}."
+    return text + " The gene's phenotype tab has the conditions and references."
+
+
+def _drop_drug_section(text: str) -> str:
+    """The model's own drug section (a drug heading and what follows, up to the Main GO or cites line)."""
+    lines = text.split("\n")
+    start = next((i for i, line in enumerate(lines) if DRUG_HEADING_RE.match(line.strip())), None)
+    if start is None:
+        return text
+    end = next((i for i in range(start + 1, len(lines)) if MAIN_GO_LINE_RE.match(lines[i])
+                or CITES_START_RE.match(lines[i])), len(lines))
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines[:start] + lines[end:])).strip()
 
 
 def _answer_about_previous_list(db: Session, history: list[ChatMessage]) -> Optional[ChatResponse]:
@@ -1555,7 +1601,8 @@ FALLBACK_FILLER_RE = re.compile(r"\b(?:when|deleted|deletion|result|results|resu
                                 r"show|shows|reduced|increased|decreased|mutants?|null|does|do|in|of|a|an)\b",
                                 re.IGNORECASE)
 # A concluding clause inside a sentence ("...; thus, mutations in FKS1 can confer echinocandin resistance.")
-CONCLUSION_CLAUSE_RE = re.compile(r"[;,]\s*(?:thus|hence|therefore|thereby|indicating|suggesting|implying)\b[^.\n]*\.",
+CONCLUSION_CLAUSE_RE = re.compile(r"[;,]\s*(?:thus|hence|therefore|thereby|indicating|suggesting|implying|"
+                                  r"reflecting)\b[^.\n]*\.",
                                   re.IGNORECASE)
 # Words marking the model's own inference inside a sentence. Six CGD descriptions use "and thus" ("role in assembly
 # of box H/ACA snoRNPs and thus pre-rRNA processing"), so "thus" counts only as "thus," (no description has it)
@@ -1707,6 +1754,14 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
             main_go.update(json.loads(f'"{x}"') for x in MAIN_GO_RESULT_RE.findall(result))
             if name == "get_gene":
                 cites_lines.update(_cites_lines(result))
+            if name in ("get_gene", "get_phenotypes") and args.get("gene") and DRUG_QUESTION_RE.search(question):
+                try:
+                    block = _drug_block(db, str(args["gene"]), args.get("organism"))
+                except Exception as exc:  # the answer stands without it
+                    logger.warning("chat: no drug block for %s: %s", args["gene"], exc)
+                    block = None
+                if block:
+                    extras.add(block)
             if LOCATION_QUESTION_RE.search(question) and not LOCALIZATION_QUESTION_RE.search(question):
                 extras.update(json.loads(f'"{x}"') for x in LOCATION_RESULT_RE.findall(result))
             if SEQUENCE_QUESTION_RE.search(question):

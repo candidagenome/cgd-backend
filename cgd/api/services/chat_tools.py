@@ -780,17 +780,22 @@ def get_phenotypes(db: Session, gene: str, organism: Optional[str] = None) -> di
     for org, d in results.items():
         counts: Counter = Counter()
         conditions: dict = defaultdict(set)
+        chemicals: dict = defaultdict(set)  # the chemical tested, e.g. fluconazole for "resistance to chemicals"
         for ann in d.get("annotations") or []:
             key = (ann["phenotype"]["display_name"], ann.get("qualifier"), ann.get("mutant_type"))
             counts[key] += 1
             for detail in ann.get("details") or []:
                 if detail.get("property_type") in ("Condition", "virulence_model") and detail.get("property_value"):
                     conditions[key].add(detail["property_value"])
+                chemical = detail.get("property_value")
+                if detail.get("property_type") in ("chebi_ontology", "Chemical_pending") and chemical:
+                    chemicals[key].add(chemical)
         out[org] = {
             "phenotype_page": f"/locus/{gene}?tab=phenotype",
             "annotation_count": sum(counts.values()),
             "phenotypes": [
                 {"observable": obs, "qualifier": qual, "mutant_type": mut, "annotations": n,
+                 **({"chemicals": sorted(chemicals[(obs, qual, mut)])[:8]} if chemicals[(obs, qual, mut)] else {}),
                  "conditions": sorted(conditions[(obs, qual, mut)])[:4]}
                 for (obs, qual, mut), n in counts.most_common(30)
             ],
