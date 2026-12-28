@@ -2905,3 +2905,57 @@ def test_go_term_enrichment_question_is_a_go_term_finder_howto(monkeypatch):
     assert reply.endswith('Also: the [Gene List Workbench](/gene-list-workbench) tests a pasted list in its '
                           '[enrichment tabs](/help/gene-list-workbench#enrichment): "Each tab lists the terms shared '
                           'by more genes in your list than expected."')
+
+
+def test_sentences_are_not_cut_inside_links_or_after_et_al():
+    text = "Pores form. CGD does not record which paper says so [Russell et al. 2022, PMID 1](/reference/A). Done."
+    assert chat_service._split_sentences(text) == [
+        "Pores form.", "CGD does not record which paper says so [Russell et al. 2022, PMID 1](/reference/A).", "Done."]
+    assert chat_service._drop_missing_claims(text) == "Pores form. Done."
+
+
+def test_orphan_link_tails_are_removed():
+    text = "It forms pores in epithelial cells. 2022, PMID 36173096](/reference/A), [Birse et al. 1993](/reference/B)."
+    assert chat_service._drop_orphan_links(text) == (
+        "It forms pores in epithelial cells. [Birse et al. 1993](/reference/B).")
+    fine = "See [Russell et al. 2022, PMID 1](/reference/A) and [B](/locus/B)."
+    assert chat_service._drop_orphan_links(fine) == fine
+
+
+def test_repeated_cites_keep_the_sentences_own_prose():
+    cites = "CGD's description cites: [Russell et al. 2022](/reference/A), [Birse et al. 1993](/reference/B)."
+    text = (f"Ece1 is processed. The toxin forms pores in epithelial cells (CGD's description cites [Russell et al. "
+            f"2022](/reference/A), [Birse et al. 1993](/reference/B)).\n\n{cites}")
+    assert chat_service._drop_repeated_cites(text) == (
+        f"Ece1 is processed. The toxin forms pores in epithelial cells.\n\n{cites}")
+
+
+def test_paper_links_name_another_species_and_lose_emphasis():
+    from cgd.schemas.chat_schema import ChatResponse, ToolUse as TU
+    response = ChatResponse(reply="", model="m", tools_used=[TU(name="get_gene", arguments={"gene": "ERG11"})])
+    text = ("- V125A [ERG11 mutations in Clade III *Candida auris* isolates, PMID 4](/reference/X)\n"
+            "- L321F [The new mutation L321F in *Candida albicans* ERG11, PMID 2](/reference/Y)")
+    assert chat_service._with_paper_species(text, "Which ERG11 substitutions cause azole resistance?", response) == (
+        "- V125A [ERG11 mutations in Clade III Candida auris isolates, PMID 4](/reference/X) (*C. auris* paper)\n"
+        "- L321F [The new mutation L321F in Candida albicans ERG11, PMID 2](/reference/Y)")
+    asked = chat_service._with_paper_species(text, "Which ERG11 substitutions in C. auris?", response)
+    assert "(*C. auris* paper)" not in asked and "(*C. albicans* paper)" in asked
+
+
+def test_drug_block_names_the_asked_gene_and_a_compared_species(monkeypatch):
+    def gene(db, g, o=None):
+        if o == "glabrata":
+            return {"Candida glabrata CBS138": {"gene_name": "FKS1", "systematic_name": "CAGL0G01034g"}}
+        return {"Candida albicans SC5314": {"gene_name": "GSC1", "systematic_name": "C1_02420C_A"}}
+    monkeypatch.setattr(chat_tools, "get_gene", gene)
+    monkeypatch.setattr(chat_service, "_drug_summary", lambda db, n: f"{n} drugs.")
+    assert chat_service._drug_block(None, "FKS1", None, "glabrata") == (
+        "**Chemicals in CGD's phenotype annotations for GSC1 (FKS1):** C1_02420C_A drugs. **In *C. glabrata*, FKS1 "
+        "(CAGL0G01034g):** CAGL0G01034g drugs. The genes' phenotype tabs have the conditions and references.")
+
+
+def test_main_go_bullets_repeating_the_line_go():
+    text = ("**Main GO processes:** [a](/go/GO:1), [b](/go/GO:2).\n- [a](/go/GO:1)\n- [b](/go/GO:2)\n\n"
+            "CGD's description cites: [R](/reference/A).")
+    assert chat_service._drop_main_go_bullets(text) == (
+        "**Main GO processes:** [a](/go/GO:1), [b](/go/GO:2).\n\nCGD's description cites: [R](/reference/A).")

@@ -713,7 +713,7 @@ def _replace_examples(text: str, examples: list[str], intro: Optional[str]) -> s
         if intro and paragraphs[0].rstrip().endswith(":"):
             # The model's own intro ends the opening ("... mention drug. Notable examples include:"): the lookup's
             # intro line replaces it rather than following it
-            sentences = re.split(r"(?<![A-Z]\.)(?<=[.!?])\s+", paragraphs[0].rstrip())
+            sentences = _split_sentences(paragraphs[0].rstrip())
             paragraphs[0] = " ".join(sentences[:-1]) if len(sentences) > 1 else paragraphs[0]
         block = "\n".join(([intro] if intro else []) + examples)
         return "\n\n".join([paragraphs[0], block] + paragraphs[1:])
@@ -784,7 +784,7 @@ def _drop_lead_claims(text: str, opening: Optional[str]) -> str:
         end = max((line.find(p) + len(p) for p in parts if p in line), default=-1)
         if end < 0:
             return text
-        rest = re.split(r"(?<![A-Z]\.)(?<=[.!?])\s+", line[end:].strip()) if line[end:].strip() else []
+        rest = _split_sentences(line[end:].strip()) if line[end:].strip() else []
         # Only the examples intro stays: every other sentence of the model's there restates the opening, sizes the
         # list up in words, calls the genes required, or points to pages the opening and table already link
         kept = [r for r in rest if r.rstrip().endswith(":")]
@@ -1514,31 +1514,91 @@ DRUG_BLOCK_START = "**Chemicals in CGD's phenotype annotations"
 DRUG_HEADING_RE = re.compile(r"^\W*(?:#+\s*)?(?:\*\*)?(?:drug|antifungal|chemical)s?\b[^.\n]{0,40}$", re.IGNORECASE)
 
 
-def _drug_block(db: Session, gene: str, organism: Optional[str] = None) -> Optional[str]:
+def _drug_summary(db: Session, name: str) -> str:
+    """A gene's chemicals from its "resistance to chemicals" phenotypes, antifungal drugs first."""
+    phenotypes = chat_tools.phenotypes_of_genes(db, [name], "resistance to chemicals").get(name)
+    if not phenotypes:
+        return "none (no curated resistance-to-chemicals phenotypes)."
+    annotations = phenotypes["annotations"]
+    drugs = _summarize(annotations, chat_tools.ANTIFUNGALS)
+    others = sorted({c for _, _, c in annotations if c and c.lower() not in chat_tools.ANTIFUNGALS})
+    more = f", and {len(others) - 10} more" if len(others) > 10 else ""
+    text = f"{drugs}." if drugs else "no antifungal drugs."
+    return text + (f" Other chemicals: {', '.join(others[:10])}{more}." if others else "")
+
+
+def _drug_block(db: Session, gene: str, organism: Optional[str] = None,
+                compare: Optional[str] = None) -> Optional[str]:
     """
     One gene's chemicals from CGD's "resistance to chemicals" phenotypes, antifungal drugs first with direction
-    and mutant type ("fluconazole: increased (gain of function)"), for drug questions about the gene.
+    and mutant type ("fluconazole: increased (gain of function)"), for drug questions about the gene. With
+    ``compare`` (a species the question also names: "how does this differ in C. glabrata?"), the same for that
+    species' gene of the same name (the model said CGD had no C. glabrata data).
     """
     found = chat_tools.get_gene(db, gene, organism)
-    if not isinstance(found, dict) or found.get("found") is False or not found:
+    if not isinstance(found, dict) or found.get("found") is False or found.get("error") or not found:
         return None
     org = next((o for o in found if o.startswith("Candida albicans")), next(iter(found)))
     entry = found[org] if isinstance(found[org], dict) else {}
     name, label = entry.get("systematic_name"), entry.get("gene_name") or entry.get("systematic_name")
     if not name:
         return None
-    phenotypes = chat_tools.phenotypes_of_genes(db, [name], "resistance to chemicals").get(name)
-    lead = f"{DRUG_BLOCK_START} for {label}:**"
-    if not phenotypes:
-        return f"{lead} none (no curated resistance-to-chemicals phenotypes)."
-    annotations = phenotypes["annotations"]
-    drugs = _summarize(annotations, chat_tools.ANTIFUNGALS)
-    others = sorted({c for _, _, c in annotations if c and c.lower() not in chat_tools.ANTIFUNGALS})
-    more = f", and {len(others) - 10} more" if len(others) > 10 else ""
-    text = f"{lead} {drugs}." if drugs else f"{lead} no antifungal drugs."
-    if others:
-        text += f" Other chemicals: {', '.join(others[:10])}{more}."
-    return text + " The gene's phenotype tab has the conditions and references."
+    if label and label.upper() != gene.upper() and not re.fullmatch(r"[\w.]*\d[\w.]*_[AB]|orf19\.\S+", gene):
+        label = f"{label} ({gene.upper()})"  # CGD's name and the one asked about (GSC1 for FKS1)
+    text = f"{DRUG_BLOCK_START} for {label}:** {_drug_summary(db, name)}"
+    tail = " The gene's phenotype tab has the conditions and references."
+    other = chat_tools.get_gene(db, gene, compare) if compare and compare.lower() not in org.lower() else None
+    if isinstance(other, dict) and not other.get("error") and other.get("found") is not False:
+        org2, entry2 = next(((o, e) for o, e in other.items() if compare.lower() in o.lower()), (None, None))
+        if entry2 and entry2.get("systematic_name"):
+            label2 = entry2.get("gene_name") or entry2["systematic_name"]
+            if label2 != entry2["systematic_name"]:
+                label2 += f" ({entry2['systematic_name']})"
+            text += f" **In *C. {compare.lower()}*, {label2}:** {_drug_summary(db, entry2['systematic_name'])}"
+            tail = " The genes' phenotype tabs have the conditions and references."
+    return text + tail
+
+
+SENTENCE_END_RE = re.compile(r"(?<=[.!?])\s+")
+NOT_SENTENCE_END_RE = re.compile(r"(?:\b[A-Z]|\bal|\be\.g|\bi\.e|\bvs|\bcf)\.$")
+
+
+def _split_sentences(text: str) -> list[str]:
+    """
+    Sentences of a model answer: split after . ! or ?, but not after an initial or "et al." and never inside a link's
+    [label] (cutting at "Russell et al." left half a link behind when one part was dropped).
+    """
+    parts, start = [], 0
+    for m in SENTENCE_END_RE.finditer(text):
+        before = text[start:m.start()]
+        if NOT_SENTENCE_END_RE.search(before) or text[:m.start()].count("[") > text[:m.start()].count("]"):
+            continue
+        parts.append(before)
+        start = m.end()
+    parts.append(text[start:])
+    return parts
+
+
+def _drop_orphan_links(text: str) -> str:
+    """The tail of a link whose [label start was cut off ("... cells. 2022, PMID 361](/reference/X), ...")."""
+    lines = []
+    for line in text.split("\n"):
+        depth, cut = 0, []
+        for m in re.finditer(r"\[|\]\((/[^)\s]*)\)", line):
+            if m.group(0) == "[":
+                depth += 1
+            elif depth:
+                depth -= 1
+            else:  # from the sentence or clause start before it to the link's end
+                begin = max(line.rfind(". ", 0, m.start()) + 2, line.rfind("(", 0, m.start()) + 1, 0)
+                cut.append((begin, m.end()))
+        for begin, end in reversed(cut):
+            line = line[:begin] + line[end:]
+        if cut:
+            line = re.sub(r"\s+([,;.)])", r"\1", line)
+            line = re.sub(r"(?<=[.(]) ?[,;] ?", " ", line).replace("( ", "(")
+        lines.append(line)
+    return "\n".join(lines)
 
 
 # A model sentence saying CGD lacks something ("CGD does not provide a list of other genes ...")
@@ -1546,7 +1606,7 @@ MISSING_CLAIM_RE = re.compile(r"\b(?:does not|doesn't|do not|cannot|can't) (?:\w
                               r"(?:provide|list|include|contain|have|record|"
                               r"show|give|be identified)\b|\bno (?:additional|other|further) genes?\b|"
                               r"\bnot (?:available|provided|listed|recorded)\b|\bcannot be (?:identified|determined)\b|"
-                              r"\b(?:has|have|contains?|holds?) no (?:\w+ )?"
+                              r"\b(?:has|have|contains?|holds?) no (?:[\w-]+ ){0,2}"
                               r"(?:studies|papers|data|records?|information|evidence|annotations?)\b|"
                               r"\bno (?:\w+ )?(?:studies|papers) (?:that )?(?:\w+ )?(?:link|associate|connect|tie)|"
                               r"\bsearch(?:es)?\b[^.]*\b(?:returned|gave|found|yielded) (?:no|nothing|zero)\b|"
@@ -1561,7 +1621,7 @@ def _drop_missing_claims(text: str) -> str:
         if LIST_ITEM_RE.match(line):
             lines.append(line)
             continue
-        parts = re.split(r"(?<!\b[A-Z]\.)(?<=[.!?])\s+", line)
+        parts = _split_sentences(line)
         kept = [x for x in parts if not MISSING_CLAIM_RE.search(x)]
         if line.strip() and not "".join(kept).strip():
             continue
@@ -1712,7 +1772,8 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     response = _with_conservation(db, response, history[-1].content)
     response = _with_qualifier_evidence(db, response, history[-1].content)
     response = _with_gene_phenotypes(db, response, history[-1].content)
-    reply = _drop_repeated_systematic_line(response.reply)
+    reply = _with_paper_species(_drop_orphan_links(_drop_main_go_bullets(_drop_repeated_systematic_line(
+        response.reply))), history[-1].content, response)
     if not any(t.name == "get_gene" for t in response.tools_used):
         # No gene description behind the answer: its "CGD's description cites:" line lists pages, not papers
         reply = DESCRIPTION_CITES_LABEL_RE.sub("See:", reply)
@@ -1954,6 +2015,50 @@ def _comma_numbers(text: str) -> str:
     return SPACED_NUMBER_RE.sub(lambda m: re.sub(r"[ \u00a0\u202f\u2009]", ",", m.group(0)), text)
 
 
+def _drop_main_go_bullets(text: str) -> str:
+    """The model's bullet list right under the Main GO line repeating its terms ("- [hemolysis ...](/go/...)")."""
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        if not line.startswith("**Main GO processes:**"):
+            continue
+        shown = set(re.findall(r"\]\((/go/[^)\s]+)\)", line))
+        j = i + 1
+        while j < len(lines) and re.fullmatch(r"\s*[-*\u2022]\s+\[[^\]]+\]\((/go/[^)\s]+)\)\.?\s*", lines[j]) \
+                and re.search(r"\((/go/[^)\s]+)\)", lines[j]).group(1) in shown:
+            j += 1
+        del lines[i + 1:j]
+        break
+    return "\n".join(lines)
+
+
+LINK_RE = re.compile(r"\[([^\]\n]+)\]\((/[^)\s]*)\)")
+LABEL_SPECIES_RE = re.compile(r"\b(?:Candida|C\.)\s+(albicans|auris|glabrata|parapsilosis|tropicalis|dubliniensis)\b|"
+                              r"\b(Nakaseomyces) glabrat", re.IGNORECASE)
+
+
+def _with_paper_species(text: str, question: str, response: ChatResponse) -> str:
+    """
+    Link labels without markdown emphasis (the page shows "*Candida auris*" literally there), and in a gene answer a
+    paper whose title names another Candida species than the one asked about gets that species ("(C. auris paper)"),
+    so its findings are not read as the asked gene's.
+    """
+    asked = SPECIES_WORD_RE.search(question)
+    target = asked.group(1).lower() if asked else "albicans"
+    gene_answer = any(t.name in ("get_gene", "get_references", "get_phenotypes") for t in response.tools_used)
+
+    def relabel(m: re.Match) -> str:
+        label = m.group(1).replace("*", "")
+        link = f"[{label}]({m.group(2)})"
+        if not gene_answer or not m.group(2).startswith("/reference/"):
+            return link
+        named = {(x or y).lower() for x, y in LABEL_SPECIES_RE.findall(label)}
+        named = {"glabrata" if n == "nakaseomyces" else n for n in named}
+        other = sorted(named - {target})
+        return f"{link} (*C. {other[0]}* paper)" if other and target not in named else link
+
+    return LINK_RE.sub(relabel, text)
+
+
 SYSTEMATIC_LINE_RE = re.compile(r"^\*\*Systematic name:\*\*[ \t]*(\w+(?:\.\d+)?)\.?[ \t]*$", re.MULTILINE)
 
 
@@ -2020,7 +2125,7 @@ def _drop_main_go_restatement(text: str) -> str:
         if MAIN_GO_LINE_RE.match(x) or LIST_ITEM_RE.match(x):
             out.append(x)
             continue
-        sentences = re.split(r"(?<!\b[A-Z]\.)(?<=[.!?])\s+", x)
+        sentences = _split_sentences(x)
         sentences = [y for y in sentences if sum(t in key(y) for t in terms) < 2]
         if x.strip() and not "".join(sentences).strip():
             continue
@@ -2050,7 +2155,7 @@ def _drop_conclusions(text: str) -> str:
         if PAPERLESS_REFERENCES_RE.match(line) and not re.search(r"/reference/|\bPMID\b", line):
             continue  # "**References:** FKS1 | GO:0071466": gene and GO links the answer already shows
         line = CONCLUSION_CLAUSE_RE.sub(".", line)
-        sentences = re.split(r"(?<!\b[A-Z]\.)(?<=[.!?])\s+", line)
+        sentences = _split_sentences(line)
         # A sentence inferring something from what it quotes ("The protein is therefore a key target ...")
         kept = [x for x in sentences if not CONCLUSION_RE.search(x)
                 and (LIST_ITEM_RE.match(x) or not INFERENCE_WORD_RE.search(x))]
@@ -2061,8 +2166,11 @@ def _drop_conclusions(text: str) -> str:
 
 
 # A sentence that is prose leading into paper links only ("Its description in CGD cites: [A](...) and [B](...).")
-CITING_SENTENCE_RE = re.compile(r"(?:(?<=^)|(?<=[.!?] ))[^\[\n.!?]*?"
-                                r"(?:\[[^\]\n]+\]\(/reference/[^)\s]+\)[ ,;]*(?:and )?)+\.?", re.MULTILINE)
+CITING_SENTENCE_RE = re.compile(r"(?:(?<=^)|(?<=[.!?] ))(?P<prose>[^\[\]\n.!?]*?)"
+                                r"(?:\[[^\]\n]+\]\(/reference/[^)\s]+\)[ ,;]*(?:and )?)+\)?\.?", re.MULTILINE)
+# How a sentence leads into its paper links ("... in epithelial cells (CGD's description cites ")
+CITING_LEAD_RE = re.compile(r"[\s(\u2014-]*(?:\(?\s*(?:CGD['\u2019]s description(?: of [\w-]+)? cites|see|cited in|"
+                            r"as described in|described in|according to|from)\s*:?\s*)?\(?\s*$", re.IGNORECASE)
 
 
 def _drop_repeated_cites(text: str) -> str:
@@ -2080,7 +2188,13 @@ def _drop_repeated_cites(text: str) -> str:
     def drop(m):
         links = set(re.findall(r"\]\((/reference/[^)\s]+)\)", m.group(0)))
         repeats = links and links <= cited and not CITES_LINE_RE.match(m.group(0))
-        return "" if repeats else m.group(0)
+        if not repeats:
+            return m.group(0)
+        # Prose that says something ("The toxin forms pores in epithelial cells (see [..])") stays without its links
+        prose = CITING_LEAD_RE.sub("", m.group("prose"))
+        if re.search(r"\bcit(?:es|ed|ing)\b|\bsee\b|\breferences?\b|\bpapers?\b", prose, re.IGNORECASE):
+            return ""  # a lead-in to the links ("Its description in CGD cites")
+        return f"{prose.rstrip(' ,;:')}." if re.search(r"\w{3,}", prose) else ""
 
     head, tail = text[:cites.start()], text[cites.start():]
     head = re.sub(r"[ \t]+\n", "\n", CITING_SENTENCE_RE.sub(drop, head))
@@ -2317,7 +2431,7 @@ def _with_go_block(text: str, blocks: Optional[list[str]]) -> str:
             if LIST_ITEM_RE.match(line):
                 break
             kept.append(line)
-        sentences = re.split(r"(?<!\b[A-Z]\.)(?<=[.!?])\s+", " ".join(kept).strip())
+        sentences = _split_sentences(" ".join(kept).strip())
         # Sentences about the annotations themselves ("ALS3 is annotated to the following GO terms") are the block's
         sentences = [x for x in sentences if not GO_TALK_RE.search(x)]
         # nor one introducing what followed it, nor one the cut left unfinished ("... transcription factor and")
@@ -2363,7 +2477,7 @@ def _with_papers(text: str, papers: Optional[list[str]]) -> str:
         # The block gives the topic's paper counts; the model's own sentences about the topic had wrong ones
         lines = []
         for line in text.split("\n"):
-            parts = re.split(r"(?<!\b[A-Z]\.)(?<=[.!?])\s+", line)
+            parts = _split_sentences(line)
             kept = [x for x in parts if not re.search(r"\btopics?\b", x, re.IGNORECASE)]
             if line.strip() and not "".join(kept).strip():
                 continue
@@ -2659,9 +2773,14 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
             main_go.update(json.loads(f'"{x}"') for x in MAIN_GO_RESULT_RE.findall(result))
             if name == "get_gene":
                 cites_lines.update(_cites_lines(result))
-            if name in ("get_gene", "get_phenotypes") and args.get("gene") and DRUG_QUESTION_RE.search(question):
+            compare = SPECIES_WORD_RE.search(question)
+            compared_species_call = bool(compare) and compare.group(1).lower() in str(args.get("organism", "")).lower()
+            if (name in ("get_gene", "get_phenotypes") and args.get("gene") and DRUG_QUESTION_RE.search(question)
+                    and not compared_species_call and not any(e.startswith(DRUG_BLOCK_START) for e in extras)):
+                # One drug block per answer (two would both be dropped); the compared species is inside it
                 try:
-                    block = _drug_block(db, str(args["gene"]), args.get("organism"))
+                    block = _drug_block(db, str(args["gene"]), args.get("organism"),
+                                        compare.group(1) if compare else None)
                 except Exception as exc:  # the answer stands without it
                     logger.warning("chat: no drug block for %s: %s", args["gene"], exc)
                     block = None

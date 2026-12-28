@@ -869,6 +869,7 @@ def get_phenotypes(db: Session, gene: str, organism: Optional[str] = None) -> di
                 chemical = detail.get("property_value")
                 if detail.get("property_type") in ("chebi_ontology", "Chemical_pending") and chemical:
                     chemicals[key].add(chemical)
+            chemicals[key].update(c["property_value"] for c in ann.get("chemicals") or [] if c.get("property_value"))
         out[org] = {
             "phenotype_page": f"/locus/{gene}?tab=phenotype",
             "annotation_count": sum(counts.values()),
