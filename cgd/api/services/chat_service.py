@@ -1943,7 +1943,7 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
         return synteny
     tool_help = _answer_tool_howto(history[-1].content)
     if tool_help:
-        return tool_help
+        return _with_blast_genomes(tool_help, history[-1].content)
     for server_answer in (_answer_alleles_concept, _answer_genetic_code, _answer_old_name, _answer_orthologs,
                           _answer_gene_family):
         try:
@@ -1972,6 +1972,8 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     response = _with_qualifier_evidence(db, response, history[-1].content)
     response = _with_gene_phenotypes(db, response, history[-1].content)
     response = _with_ortholog_block(db, response, history[-1].content)
+    response = _with_paper_status(db, response, history[-1].content)
+    response = _with_blast_genomes(response, history[-1].content)
     reply = re.sub(r"\s*\(\s*link\s*:\s*(?=\[)", " (", response.reply)  # "resistance(link:[Barker ...](...))"
     # A stub left at a paragraph's end after a cleanup dropped the rest of its sentence ("... responses. Its")
     reply = re.sub(r"(?<=[.!?])[ \t]+[A-Za-z]\S*(?:[ \t]+\S+){0,2}[ \t]*(?=\n\n|$)",
@@ -2243,6 +2245,94 @@ def _drop_main_go_bullets(text: str) -> str:
         del lines[i + 1:j]
         break
     return "\n".join(lines)
+
+
+CURATED_QUESTION_RE = re.compile(r"\bcurated\b", re.IGNORECASE)
+PAPER_LINE_RE = re.compile(r"^[ \t]*[-*\u2022][ \t].*\]\(/reference/([^)\s]+)\)")
+
+
+def _with_paper_status(db: Session, response: ChatResponse, question: str) -> ChatResponse:
+    """
+    Paper links get "(preprint)" (bioRxiv and the like: curators do not use preprints) and "(not yet curated)" (its
+    only literature topic is High Priority, CGD's triage tag). For a question about curated papers, list items for
+    such papers go below the curated ones.
+    """
+    ids = set(re.findall(r"\]\(/reference/([^)\s]+)\)", response.reply))
+    if not ids:
+        return response
+    try:
+        status = chat_tools.reference_status(db, list(ids))
+    except Exception as exc:  # the links stay as they are
+        logger.warning("chat: no paper status: %s", exc)
+        return response
+    if not status:
+        return response
+
+    def tag(m: re.Match) -> str:
+        found = status.get(m.group(2))
+        if not found:
+            return m.group(0)
+        words = [w for w, key in (("preprint", "preprint"), ("not yet curated", "triage")) if key in found]
+        return f"{m.group(0)} ({', '.join(words)})"
+
+    reply = re.sub(r"\[([^\]\n]+)\]\(/reference/([^)\s]+)\)(?! \((?:preprint|not yet curated))", tag,
+                   response.reply)
+    if CURATED_QUESTION_RE.search(question):
+        lines = reply.split("\n")
+        flagged = [i for i, line in enumerate(lines) if (m := PAPER_LINE_RE.match(line)) and m.group(1) in status]
+        if flagged:
+            blocks, i = [], 0  # list items with their continuation lines, so a moved item keeps its text
+            while i < len(lines):
+                j = i + 1
+                if PAPER_LINE_RE.match(lines[i]):
+                    while j < len(lines) and lines[j].strip() and not re.match(r"^[ \t]*[-*\u2022][ \t]", lines[j]) \
+                            and not lines[j].startswith("**"):
+                        j += 1
+                blocks.append((i, lines[i:j]))
+                i = j
+            items = [b for b in blocks if PAPER_LINE_RE.match(b[1][0])]
+            if items:
+                first, last = items[0][0], items[-1][0]
+                within = [b for b in blocks if first <= b[0] <= last]
+                curated = [b for b in within if not (PAPER_LINE_RE.match(b[1][0]) and
+                                                     PAPER_LINE_RE.match(b[1][0]).group(1) in status)]
+                rest = [b for b in within if b not in curated]
+                before = [line for b in blocks if b[0] < first for line in b[1]]
+                after = [line for b in blocks if b[0] > last for line in b[1]]
+                lines = before + [line for b in curated + rest for line in b[1]] + after
+        reply = "\n".join(lines)
+    return response.model_copy(update={"reply": reply})
+
+
+BLAST_GENOMES_RE = re.compile(r"\b(?:strains?|genomes?|organisms?|species|datasets?|databases?)\b[^.?]*\b(?:"
+                              r"available|offered|included|supported|can|which|what)\b|\b(?:which|what)\b[^.?]*\b"
+                              r"(?:strains?|genomes?|organisms?|species|datasets?|databases?)\b", re.IGNORECASE)
+
+
+def _with_blast_genomes(response: ChatResponse, question: str) -> ChatResponse:
+    """A BLAST question asking which strains or genomes there are: the BLAST tool's own list of target genomes."""
+    if not re.search(r"\bblast\b", question, re.IGNORECASE) or not BLAST_GENOMES_RE.search(question):
+        return response
+    try:
+        from cgd.api.services import blast_service
+        organisms = blast_service.get_blast_organisms()
+    except Exception as exc:  # the answer stands without the list
+        logger.warning("chat: no BLAST genome list: %s", exc)
+        return response
+    current, older = [], []
+    for o in organisms:
+        name = o.full_name
+        if name in current or name in older:
+            continue
+        (older if re.search(r"Assembly (?:19|21)\)", name) else current).append(name)
+    if not current:
+        return response
+    block = ("**Genomes the [BLAST](/blast) tool searches** (choose one or more in its target list): "
+             + "; ".join(current) + "." + (f" Earlier assemblies: {'; '.join(older)}." if older else ""))
+    paragraphs = response.reply.split("\n\n")
+    at = next((i for i, p in enumerate(paragraphs) if p.startswith("The [help page]")), len(paragraphs))
+    reply = "\n\n".join(paragraphs[:at] + [block] + paragraphs[at:])
+    return response.model_copy(update={"reply": reply})
 
 
 LINK_RE = re.compile(r"\[([^\]\n]+)\]\((/[^)\s]*)\)")

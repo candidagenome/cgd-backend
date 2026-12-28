@@ -1433,6 +1433,40 @@ def references_by_pmid(db: Session, pmids: list[int]) -> dict[int, tuple[str, st
     return {r.pubmed: (r.dbxref_id, f"{_short_citation(r.citation)}, PMID {r.pubmed}") for r in rows}
 
 
+PREPRINT_RE = re.compile(r"\b(?:bioRxiv|medRxiv|Research Square|preprints?)\b", re.IGNORECASE)
+TRIAGE_TOPIC = "high priority"
+
+
+def reference_status(db: Session, dbxref_ids: list[str]) -> dict[str, set[str]]:
+    """
+    CGD reference ID -> {"preprint"} when its citation is a preprint server's and/or {"triage"} when it has a
+    curation status (High Priority: triaged) and no literature topics yet (not curated).
+    """
+    ids = sorted({i for i in dbxref_ids if i})[:900]
+    if not ids:
+        return {}
+    refs = {r.reference_no: r for r in db.query(Reference.reference_no, Reference.dbxref_id, Reference.citation)
+            .filter(Reference.dbxref_id.in_(ids)).all()}
+    topics, statuses = defaultdict(set), defaultdict(set)
+    if refs:
+        for no, kind, value in (db.query(RefProperty.reference_no, RefProperty.property_type,
+                                         RefProperty.property_value)
+                                .filter(RefProperty.reference_no.in_(list(refs)),
+                                        RefProperty.property_type.in_(("literature_topic", "curation_status")))
+                                .all()):
+            (topics if kind == "literature_topic" else statuses)[no].add((value or "").strip().lower())
+    out = {}
+    for no, r in refs.items():
+        status = set()
+        if PREPRINT_RE.search(r.citation or ""):
+            status.add("preprint")
+        if statuses[no] and not topics[no] - {TRIAGE_TOPIC}:
+            status.add("triage")
+        if status:
+            out[r.dbxref_id] = status
+    return out
+
+
 def reference_labels(db: Session, dbxref_ids: list[str]) -> dict[str, str]:
     """CGD reference ID -> its short citation and PMID ("Morio et al. 2010, PMID 23216650")."""
     ids = sorted({i for i in dbxref_ids if i})

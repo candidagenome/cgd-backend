@@ -3077,3 +3077,32 @@ def test_gene_labelled_paper_links_and_cannot_confirm_claims_go(monkeypatch):
 def test_inline_main_go_goes_with_its_lead_in():
     text = "Cph1 is required for cytokine responses. Its main GO processes include development of symbiont.\n\nNext."
     assert chat_service.INLINE_MAIN_GO_RE.sub("", text) == "Cph1 is required for cytokine responses.\n\nNext."
+
+
+def test_preprints_and_triaged_papers_are_tagged_and_listed_last(monkeypatch):
+    from cgd.schemas.chat_schema import ChatResponse
+    monkeypatch.setattr(chat_tools, "reference_status", lambda db, ids: {"CAL2": {"preprint", "triage"}})
+    reply = ("**Most recent papers:**\n- Preprint title [Sharma et al. 2026](/reference/CAL2) - topics: High Priority."
+             "\n- Curated title [Chen et al. 2026](/reference/CAL1) - topics: Regulatory Role.\n\nCGD's description.")
+    out = chat_service._with_paper_status(None, ChatResponse(reply=reply, model="m"),
+                                          "What are the most recent papers curated for NDT80?").reply
+    assert out == ("**Most recent papers:**\n- Curated title [Chen et al. 2026](/reference/CAL1) - topics: Regulatory "
+                   "Role.\n- Preprint title [Sharma et al. 2026](/reference/CAL2) (preprint, not yet curated) - "
+                   "topics: High Priority.\n\nCGD's description.")
+
+
+def test_blast_genome_question_gets_the_tools_genome_list(monkeypatch):
+    from types import SimpleNamespace
+    from cgd.api.services import blast_service
+    from cgd.schemas.chat_schema import ChatResponse
+    monkeypatch.setattr(blast_service, "get_blast_organisms", lambda: [
+        SimpleNamespace(full_name="Candida albicans SC5314 (Assembly 22)"),
+        SimpleNamespace(full_name="Candida albicans SC5314 (Assembly 21)"),
+        SimpleNamespace(full_name="Candida auris B8441")])
+    reply = "From CGD's BLAST help page: steps.\n\nThe [help page](/help/blast) has the full instructions."
+    out = chat_service._with_blast_genomes(ChatResponse(reply=reply, model="m"),
+                                           "How do I run a BLAST search, and which strains are available?").reply
+    assert ("**Genomes the [BLAST](/blast) tool searches** (choose one or more in its target list): Candida albicans "
+            "SC5314 (Assembly 22); Candida auris B8441. Earlier assemblies: Candida albicans SC5314 (Assembly 21).") \
+        in out
+    assert out.index("**Genomes") < out.index("The [help page]")
