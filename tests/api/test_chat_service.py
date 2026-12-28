@@ -2518,3 +2518,26 @@ def test_a_sentence_repeating_the_cites_line_goes():
     assert chat_service._drop_repeated_cites(text) == (
         "GLR1 is a glutathione reductase.\n\nCGD's description cites: "
         "[Shirtliff et al. 2009, PMID 1](/reference/CAL1), [Alarco et al. 1999, PMID 2](/reference/CAL2).")
+
+
+def test_synteny_questions_get_the_synteny_browser_data(enabled, monkeypatch):
+    from cgd.api.services import synteny_service
+
+    def gene(name, cluster=None, query=False):
+        return {"feature_name": name, "gene_name": name, "ortholog_id": cluster, "is_query": query}
+
+    trio = [gene("RAD54", "c1"), gene("KAR9", "q", True), gene("ACT1", "c2")]
+    monkeypatch.setattr(synteny_service, "get_synteny_data", lambda db, name, flank: {"synteny_regions": {
+        "Saccharomyces cerevisiae": {"is_reference": True, "genes": [gene("KAR9", "q", True), gene("Y", "y")]},
+        "Candida albicans SC5314": {"is_reference": False, "genes": trio},
+        "Candida dubliniensis CD36": {"is_reference": False, "genes": trio},
+        "Candida glabrata CBS138": {"is_reference": False, "genes": [gene("KAR9", "q", True), gene("X", "z")]}}})
+
+    def no_model(*a, **k):
+        raise AssertionError("the model was called")
+
+    monkeypatch.setattr(chat_service, "_call_model", no_model)
+    reply = chat_service.chat(None, ask("Which genes share conserved synteny with KAR9?")).reply
+    assert reply.startswith("Of the 2 genes flanking KAR9 in *Candida albicans*")
+    assert "- *Candida dubliniensis* (KAR9): 2 of 2 - RAD54, ACT1" in reply
+    assert "- *Candida glabrata* (KAR9): 0 of 2" in reply

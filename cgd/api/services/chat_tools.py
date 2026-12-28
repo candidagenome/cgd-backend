@@ -1045,6 +1045,67 @@ def get_coexpressed_genes(db: Session, gene: str, organism: Optional[str] = None
                                        "score": round(p.get("score") or 0, 2)} for p in partners[:15]]}, [table])
 
 
+def get_conserved_synteny(db: Session, gene: str, flanking: int = 10) -> dict:
+    """
+    Conserved synteny around a gene (the Synteny Browser's data): of the genes flanking it in its species, how many
+    have orthologs next to the gene's ortholog in each other species, and which.
+    """
+    from cgd.api.services import synteny_service  # heavy imports, only when asked
+    try:
+        data = _as_dict(synteny_service.get_synteny_data(db, gene, max(3, min(flanking, 15))))
+    except Exception as exc:  # unknown gene or no location
+        detail = getattr(exc, "detail", None) or str(exc) or "no synteny data"
+        return {"gene": gene, "message": f"No synteny result: {detail}."}
+    regions = data.get("synteny_regions") or {}
+    # The asked gene's own CGD species (C. albicans first); the service's "reference" region is the SGD one
+    candida = [o for o, r in regions.items() if o.startswith("Candida")
+               and any(g.get("is_query") and gene.upper() in (str(g.get("gene_name")).upper(),
+                                                              str(g.get("feature_name")).upper())
+                       for g in r.get("genes") or [])]
+    ref_org = (next((o for o in candida if o.startswith("Candida albicans")), None) or (candida[0] if candida else None)
+               or next((o for o in regions if o.startswith("Candida albicans")), None)
+               or next((o for o, r in regions.items() if r.get("is_reference")), None) or next(iter(regions), None))
+    if not ref_org:
+        return {"gene": gene, "message": "No synteny result."}
+    ref = regions[ref_org]
+    query = next((g for g in ref.get("genes") or [] if g.get("is_query")), {})
+    label = query.get("gene_name") or query.get("feature_name") or gene.upper()
+    neighbors = {g["ortholog_id"]: g.get("gene_name") or g["feature_name"] for g in ref.get("genes") or []
+                 if g.get("ortholog_id") and not g.get("is_query")}
+    species = []
+    for org, region in regions.items():
+        if org == ref_org:
+            continue
+        genes = region.get("genes") or []
+        ortholog = next((g.get("gene_name") or g.get("feature_name") for g in genes if g.get("is_query")), None)
+        shared = [g.get("gene_name") or g["feature_name"] for g in genes
+                  if g.get("ortholog_id") in neighbors and not g.get("is_query")]
+        species.append({"organism": org, "ortholog": ortholog, "conserved": len(shared), "neighbors": shared})
+    species.sort(key=lambda x: -x["conserved"])
+    return {"gene": label, "organism": ref_org, "flanking_genes": len(neighbors), "species": species,
+            "synteny_browser": f"/synteny-browser?gene={quote(label)}"}
+
+
+def synteny_block(found: dict) -> Optional[str]:
+    """The conserved-synteny answer for one gene, written from get_conserved_synteny."""
+    if not found.get("species") or not found.get("flanking_genes"):
+        return None
+    ref = " ".join(found["organism"].split()[:2])
+    lines = [f"Of the {found['flanking_genes']} genes flanking {found['gene']} in *{ref}* (with orthologs in CGD's "
+             f"ortholog data), this many lie next to {found['gene']}'s ortholog in each species "
+             f"([Synteny Browser]({found['synteny_browser']})):"]
+    for sp in found["species"]:
+        name = " ".join(sp["organism"].split()[:2]) if sp["organism"].startswith(("Candida", "Saccharomyces")) \
+            else sp["organism"]
+        if not sp.get("ortholog"):
+            lines.append(f"- *{name}*: no ortholog of {found['gene']} placed")
+            continue
+        shown = ", ".join(sp["neighbors"][:8]) + (" ..." if len(sp["neighbors"]) > 8 else "")
+        lines.append(f"- *{name}* ({sp['ortholog']}): {sp['conserved']} of {found['flanking_genes']}"
+                     + (f" - {shown}" if shown else ""))
+    return "\n".join(lines)
+
+
 def get_interactions(db: Session, gene: str, organism: Optional[str] = None) -> dict:
     """Curated physical and genetic interactions (BioGRID and CGD)."""
     results, gene = _per_gene(db, locus_service.get_locus_interaction_details, gene, organism)
@@ -1571,6 +1632,11 @@ TOOLS: dict[str, tuple[Callable, dict]] = {
         "parameters": {"type": "object", "properties": {"gene": GENE_ARG, "organism": ORGANISM_ARG},
                        "required": ["gene"]},
     }),
+    "get_conserved_synteny": (get_conserved_synteny, {
+        "description": "Conserved synteny around a gene: which of its neighboring genes have orthologs next to its "
+                       "ortholog in each other CGD species (the Synteny Browser's data).",
+        "parameters": {"type": "object", "properties": {"gene": GENE_ARG}, "required": ["gene"]},
+    }),
     "literature_topics_for_term": (literature_topics_for_term, {
         "description": "CGD literature topics tagged most often on papers whose title mentions a term (a chemical, "
                        "process or condition, e.g. fluconazole).",
@@ -1710,6 +1776,7 @@ def sources(name: str, arguments: dict, result: str) -> list[dict]:
         "get_go_term": (f"GO term {goid}", data.get("link")),
         "genes_with_go_term": (f"genes annotated to {goid}", data.get("link")),
         "get_coexpressed_genes": (f"co-expressed genes: {data.get('gene') or ''}", None),
+        "get_conserved_synteny": (f"{data.get('gene') or ''} synteny", data.get("synteny_browser")),
         "genes_with_phenotype": (" ".join(["genes whose mutants show", data.get("qualifier") or "",
                                            data.get("observable") or ""]).replace("  ", " "), None),
         "get_pangenome_studies": ("pangenome studies", data.get("pangenome_page")),

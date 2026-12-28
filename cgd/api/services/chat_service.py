@@ -209,6 +209,7 @@ TOOL_WORDS = {
     "genes_with_go_term": "the genes annotated to a GO term", "search_help": "the CGD help pages",
     "genes_with_phenotype": "the genes with a mutant phenotype",
     "get_coexpressed_genes": "the co-expressed genes",
+    "get_conserved_synteny": "the conserved synteny",
     "literature_topics_for_term": "the literature topics of papers on a term",
     "get_pangenome_studies": "the pangenome studies", "get_genome_versions": "the genome version history",
     "get_gene": "the gene summary", "get_go_annotations": "the GO annotations", "get_phenotypes": "the phenotypes",
@@ -985,6 +986,27 @@ TERM_IN_QUESTION_RE = re.compile(r"such as ([\w-]+(?: [\w-]+)?)\)?|[\"\u201c]([^
                                  r"\(([\w-]{3,30})\)", re.IGNORECASE)
 
 
+SYNTENY_QUESTION_RE = re.compile(r"\bsynten\w*|\bgene order\b|\bneighbou?ring genes\b|\bflanking genes\b",
+                                 re.IGNORECASE)
+
+
+def _answer_synteny(db: Session, question: str) -> Optional[ChatResponse]:
+    """
+    "Which genes share conserved synteny with KAR9?": the Synteny Browser's data for the named gene, written by the
+    server (the model said CGD had no synteny data).
+    """
+    if not SYNTENY_QUESTION_RE.search(question):
+        return None
+    for gene in dict.fromkeys(GENE_NAME_RE.findall(question)):
+        found = chat_tools.get_conserved_synteny(db, gene)
+        block = chat_tools.synteny_block(found)
+        if block:
+            return ChatResponse(reply=block, model=settings.llm_model,
+                                tools_used=[ToolUse(name="get_conserved_synteny", arguments={"gene": gene})],
+                                sources=[Source(label=f"{found['gene']} synteny", link=found["synteny_browser"])])
+    return None
+
+
 def _answer_topics_for_term(db: Session, question: str) -> Optional[ChatResponse]:
     """
     A question about the literature topics of a term (a chemical, process or condition) and no gene: the topics
@@ -1202,6 +1224,9 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     topics = _answer_topics_for_term(db, history[-1].content)
     if topics:
         return topics
+    synteny = _answer_synteny(db, history[-1].content)
+    if synteny:
+        return synteny
     try:
         followup = _answer_about_previous_list(db, history)
     except Exception as exc:  # the model answers instead
