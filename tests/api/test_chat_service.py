@@ -744,7 +744,7 @@ def test_description_cites_before_help_pages_becomes_see():
              "[Gene List Workbench Help](/help/gene-list-workbench).")
     assert chat_service._clean_reply(reply, links) == (
         "Files are on the download page.\n\nSee: [Download Data](/download) and [Gene List Workbench Help]"
-        "(/help/gene-list-workbench).")
+        "(/help/gene-list-workbench).\n\nOpen the tool: [Gene List Workbench](/gene-list-workbench).")
     prose = "Use the files. CGD's description of these resources cites the Orthologs download page."
     assert chat_service._clean_reply(prose, links) == "Use the files."
     papers = "ALS3 is an adhesin.\n\nCGD's description cites: [Hoyer et al. 1998, PMID 9](/reference/CAL1)."
@@ -2581,3 +2581,22 @@ class TestHelpAnswers:
         out = chat_service._clean_reply(reply, set())
         assert "[CGD Help: Batch Download](/help/batch-download)" in out and "[Download Data](/download)" in out
         assert out.endswith("Open the tool: [Batch Download](/batch-download).")
+
+
+class TestRealIdsAndToolPages:
+    def test_real_cgd_ids_are_kept_and_invented_ones_go(self, monkeypatch):
+        monkeypatch.setattr(chat_tools, "existing_systematic_names", lambda db, names: {"cr_07070c_a"})
+        text = "Use names (e.g., ALS3 or CR_07070C_A); not CDC28 (orf19.1234)."
+        known = chat_service._real_ids(object(), text, set())
+        assert known == {"cr_07070c_a"}
+        assert chat_service._drop_unknown_ids(text, known) == "Use names (e.g., ALS3 or CR_07070C_A); not CDC28."
+
+    def test_leftovers_of_a_removed_example_are_tidied(self):
+        assert chat_service._drop_unknown_ids("Enter a name (e.g., ALS3 or `orf19.9999`).", set()) == (
+            "Enter a name (e.g., ALS3).")
+
+    def test_tool_pages_outside_the_help_index_are_known(self, monkeypatch):
+        monkeypatch.setattr(chat_tools, "_help_sections", lambda: ([{"path": "/help/go-term-finder",
+                                                                     "title": "CGD Help: GO Term Finder"}], {}))
+        pages = chat_tools.site_pages()
+        assert pages["/go-term-finder"] == "GO Term Finder" and pages["/help/go-term-finder"] == "GO Term Finder"

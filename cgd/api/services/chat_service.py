@@ -541,6 +541,21 @@ def _page_cites(text: str) -> str:
     return re.sub(r"(?m)^ (?=See: )", "", text)
 
 
+def _real_ids(db: Session, text: Optional[str], known: set[str]) -> set[str]:
+    """
+    Systematic names in an answer that no lookup returned but that are real CGD genes (an example the model gives,
+    such as ALS3's CR_07070C_A): kept, so only invented names (orf19.1234 for CDC28) are removed.
+    """
+    candidates = [i for i in SYSTEMATIC_ID_RE.findall(text or "") if i.lower() not in known]
+    if not candidates or db is None:
+        return set()
+    try:
+        return chat_tools.existing_systematic_names(db, candidates)
+    except Exception as exc:  # unknown names are removed as before
+        logger.warning("chat: checking systematic names failed: %s", exc)
+        return set()
+
+
 def _drop_unknown_ids(text: str, known: set[str]) -> str:
     """
     Remove systematic gene names that no lookup returned (and nothing in the conversation gave), like the links
@@ -553,6 +568,8 @@ def _drop_unknown_ids(text: str, known: set[str]) -> str:
     for i in range(0, len(parts), 2):
         part = re.sub(rf"(?:,[ \t]*)?({SYSTEMATIC_ID_RE.pattern})", drop, parts[i], flags=re.IGNORECASE)
         part = re.sub(r"\([ \t]*,[ \t]*", "(", part)
+        part = re.sub(r"(?:``|\*\*\*\*)", "", part)  # an emptied code or bold span
+        part = re.sub(r"[ \t]+(?:or|and)[ \t]*(?=\))", "", part)  # "(e.g., ALS3 or )" after a removal
         parts[i] = EMPTY_PAREN_RE.sub("", part)
     return "".join(parts)
 
@@ -1932,6 +1949,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
                 # Some models end with only their hidden reasoning after the lookups: ask once for the answer
                 messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
                 content = _final_answer(messages, tools)
+            known_ids |= _real_ids(db, content, known_ids)
             return _response(content, NO_ANSWER, used, links, gene_links, tables, sources, references, main_go,
                              openings, intros, known_ids, papers, extras, go_blocks, question, cites_lines)
         calls = _with_go_lookups(calls, used, question)
@@ -1997,5 +2015,7 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
     # Out of lookup rounds: ask for an answer from what has been gathered. Lookups are forbidden rather than left
     # out: without the tool list, Bedrock's gpt-oss still answers with a lookup call and no text
     messages.append({"role": "user", "content": FINAL_ANSWER_REQUEST})
-    return _response(_final_answer(messages, tools), UNFINISHED, used, links, gene_links, tables, sources, references,
+    final = _final_answer(messages, tools)
+    known_ids |= _real_ids(db, final, known_ids)
+    return _response(final, UNFINISHED, used, links, gene_links, tables, sources, references,
                      main_go, openings, intros, known_ids, papers, extras, go_blocks, question, cites_lines)

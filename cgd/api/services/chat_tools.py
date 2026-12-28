@@ -26,7 +26,7 @@ from cgd.api.services import (
     genome_version_service, go_service, locus_service, pangenome_service, regulation_service, search_service,
 )
 from cgd.core.settings import settings
-from cgd.models.models import (ExptExptprop, ExptProperty, Feature, Go, GoAnnotation, GoPath, GoQualifier, GoRef,
+from cgd.models.models import (Alias, ExptExptprop, ExptProperty, Feature, Go, GoAnnotation, GoPath, GoQualifier, GoRef,
                                Organism, PhenoAnnotation, Phenotype, RefProperty, Reference, RefpropFeat)
 
 logger = logging.getLogger(__name__)
@@ -1465,13 +1465,33 @@ def _help_sections() -> tuple[list[dict], dict]:
     return _help_cache["sections"], _help_cache["idf"]
 
 
+# CGD tool pages the help index does not cover (it indexes their help pages)
+TOOL_PAGES = {"/go-term-finder": "GO Term Finder", "/go-slim-mapper": "GO Slim Mapper", "/blast": "BLAST",
+              "/patmatch": "PatMatch", "/gene-list-workbench": "Gene List Workbench", "/webprimer": "WebPrimer",
+              "/restriction-mapper": "Restriction Mapper", "/seq-tools": "Gene/Sequence Resources",
+              "/batch-download": "Batch Download", "/crispr": "CRISPR Guide RNA Designer",
+              "/synteny-browser": "Synteny Browser", "/ortholog-converter": "Ortholog Converter",
+              "/download": "Download Data"}
+
+
+def existing_systematic_names(db: Session, names: list[str]) -> set[str]:
+    """The given systematic names (lowercase) that are real CGD features or their aliases (orf19 names)."""
+    wanted = sorted({n.upper() for n in names if n})[:200]
+    if not wanted:
+        return set()
+    found = {n.lower() for (n,) in db.query(Feature.feature_name).filter(func.upper(Feature.feature_name).in_(wanted))}
+    found |= {n.lower() for (n,) in db.query(Alias.alias_name).filter(func.upper(Alias.alias_name).in_(wanted))}
+    return found
+
+
 def site_pages() -> dict[str, str]:
     """Path -> title of every CGD page in the help index (help pages and tool pages such as /ortholog-converter)."""
     sections, _ = _help_sections()
-    pages: dict[str, str] = {}
+    pages: dict[str, str] = dict(TOOL_PAGES)
     for sec in sections:
         if sec.get("path") and sec.get("title"):
-            pages.setdefault(sec["path"], re.sub(r"^CGD Help:\s*", "", sec["title"]))
+            if sec["path"] not in TOOL_PAGES:
+                pages.setdefault(sec["path"], re.sub(r"^CGD Help:\s*", "", sec["title"]))
     return pages
 
 
