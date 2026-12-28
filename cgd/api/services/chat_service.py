@@ -1481,7 +1481,7 @@ def _answer_unknown_gene(db: Session, question: str) -> Optional[ChatResponse]:
     if not isinstance(data, dict) or data.get("found") is not False:
         return None
     reply = (f"CGD has no gene named **{name}**: it is not a standard name, alias or systematic name of any gene in "
-             f"CGD's species. Check the spelling, or search for it with CGD's [Quick Search](/search?query={name}); "
+             f"CGD's species. Check the spelling, or search for it with CGD's [Quick Search](/search/results?query={name}); "
              "if it is a name from a paper, the paper's gene list or the organism's systematic name will find the "
              "gene.")
     return ChatResponse(reply=reply, model=settings.llm_model,
