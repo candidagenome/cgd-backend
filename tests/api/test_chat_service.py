@@ -2427,3 +2427,9 @@ def test_a_leaked_tool_call_goes():
     reply = ('GRP2 has 5 papers tagged Biofilms【functions.the literature to=assistant<|channel|>commentary '
              '<|message|>{"gene": "GRP2"}\n\nCGD links 38 papers.')
     assert chat_service._clean_reply(reply, set()) == "GRP2 has 5 papers tagged Biofilms\n\nCGD links 38 papers."
+
+
+def test_a_leaked_calls_json_lines_go():
+    reply = ('GRP2 has the topic tag Biofilms【functions.x <|channel|>commentary <|message|>{\n"gene": "GRP2",\n'
+             '"organism": "Candida albicans"\n}\n\nCGD links 38 papers.')
+    assert chat_service._clean_reply(reply, set()) == "GRP2 has the topic tag Biofilms\n\nCGD links 38 papers."

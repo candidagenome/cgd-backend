@@ -216,6 +216,8 @@ TOOL_NAME_RE = re.compile(r"(?:the\s+)?`?\b(" + "|".join(sorted(TOOL_WORDS, key=
 BARE_CITATION_RE = re.compile(r"\s*(?:【\s*(/[^】\s]+)\s*】|\[(/[^\]\s]+)\](?!\())")
 # Any other 【...】 marker is a model's internal citation code (e.g. 【functions.get_gene†0】): drop it
 CITATION_CODE_RE = re.compile(r"\s*【[^】]*】")
+# A line that is only a JSON key/value pair or a brace (an answer's prose never is)
+JSON_LINE_RE = re.compile(r"^[ \t]*(?:\"[\w .-]+\"\s*:\s*[^\n]*?,?|[{}\[\]],?)[ \t]*(?:\n|$)", re.MULTILINE)
 # A leaked tool call of the model's ("【functions.x to=assistant<|channel|>commentary <|message|>{...}"): to the line end
 TOOL_CALL_LEAK_RE = re.compile(r"[ \t]*(?:【[^】\n]*|<\|(?:channel|message|start|end|call|constrain)\|>)[^\n]*")
 # A gene name in bold (**EFG1**), not already inside a link
@@ -429,6 +431,7 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
     text = BARE_CITATION_RE.sub(cite, text)
     text = CITATION_CODE_RE.sub("", text)
     text = TOOL_CALL_LEAK_RE.sub("", text)
+    text = JSON_LINE_RE.sub("", text)  # the rest of a leaked call's arguments, one key per line
     text = PAREN_PATH_RE.sub(lambda m: f" ([{page_label(m.group(1), m.group(1))}]({m.group(1)}))"
                              if known(m.group(1)) else "", text)
     if main_go and len(main_go) == 1:
