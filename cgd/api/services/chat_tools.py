@@ -832,6 +832,7 @@ def get_references(db: Session, gene: str, organism: Optional[str] = None, limit
             "literature_page": f"/locus/{gene}?tab=literature",
             "reference_count": len(refs),
             "top_topics": dict(topics.most_common(10)),
+            "topic_names": sorted(topics),
             **({"topic": topic, "topic_paper_count": len(tagged)} if topic else {}),
             "recent_papers": [
                 {"citation": r.get("citation"), "pmid": r.get("pubmed"),
@@ -856,7 +857,27 @@ GO_ASPECTS = (("biological_process", "Process", "process"), ("molecular_function
               ("cellular_component", "Component", "component"))
 
 
-def go_block(db: Session, gene: str, organism: Optional[str] = None) -> Optional[str]:
+def gene_go_papers(db: Session, systematic_name: str) -> dict[str, list[tuple]]:
+    """A gene's GO terms (GO:nnnnnnn) -> the papers behind each annotation: (PubMed ID, reference ID, evidence)."""
+    rows = (db.query(Go.goid, GoAnnotation.go_evidence, Reference.pubmed, Reference.dbxref_id, GoQualifier.qualifier)
+            .join(GoAnnotation, GoAnnotation.go_no == Go.go_no)
+            .join(Feature, Feature.feature_no == GoAnnotation.feature_no)
+            .join(GoRef, GoRef.go_annotation_no == GoAnnotation.go_annotation_no)
+            .join(Reference, Reference.reference_no == GoRef.reference_no)
+            .outerjoin(GoQualifier, GoQualifier.go_ref_no == GoRef.go_ref_no)
+            .filter(func.upper(Feature.feature_name) == systematic_name.upper()).all())
+    papers: dict[str, list[tuple]] = defaultdict(list)
+    for goid, evidence, pmid, dbxref_id, qualifier in rows:
+        if (qualifier or "").upper() == "NOT":
+            continue
+        entry = (pmid, dbxref_id, evidence)
+        key = f"GO:{goid:07d}"
+        if entry not in papers[key]:
+            papers[key].append(entry)
+    return papers
+
+
+def go_block(db: Session, gene: str, organism: Optional[str] = None, with_papers: bool = False) -> Optional[str]:
     """
     A gene's GO term counts per aspect, its GO tab, and each aspect's best-supported terms (linked, with evidence
     codes): C. albicans (or the species asked about) when the gene is in several species.
@@ -876,15 +897,52 @@ def go_block(db: Session, gene: str, organism: Optional[str] = None) -> Optional
     lines = [f"**GO annotations of {gene.upper()}:** "
              + ", ".join(f"{count} {word} term{'' if count == 1 else 's'}" for count, word in counts)
              + f"; all are on its [GO tab]({d.get('go_page') or f'/locus/{gene}?tab=go'})."]
+    papers = {}
+    if with_papers:
+        name = (get_gene(db, gene, organism).get(org) or {}).get("systematic_name")
+        papers = gene_go_papers(db, name) if name else {}
     for key, label, _ in GO_ASPECTS:
         terms = d.get(key) or []
         if not terms:
             continue
-        shown = [f"[{t['term']}]({t['link']})" + (f" ({', '.join(t['evidence'])})" if t.get("evidence") else "")
-                 for t in terms[:GO_BLOCK_TERMS]]
         more = len(terms) - GO_BLOCK_TERMS
-        lines.append(f"- **{label}:** " + ", ".join(shown) + (f", and {more} more" if more > 0 else ""))
+        if not with_papers:
+            shown = [f"[{t['term']}]({t['link']})" + (f" ({', '.join(t['evidence'])})" if t.get("evidence") else "")
+                     for t in terms[:GO_BLOCK_TERMS]]
+            lines.append(f"- **{label}:** " + ", ".join(shown) + (f", and {more} more" if more > 0 else ""))
+            continue
+        # One line per term: its evidence codes and the papers behind it (as on the GO tab)
+        lines.append(f"- **{label}:**")
+        for t in terms[:GO_BLOCK_TERMS]:
+            refs = papers.get(t.get("goid") or "", [])
+            cited = ", ".join(f"[PMID {pmid}](/reference/{ref})" if ref else f"PMID {pmid}"
+                              for pmid, ref, _ in refs[:4] if pmid)
+            extra = f" and {len(refs) - 4} more" if len(refs) > 4 else ""
+            codes = f" ({', '.join(t['evidence'])})" if t.get("evidence") else ""
+            lines.append(f"  - [{t['term']}]({t['link']}){codes}" + (f": {cited}{extra}" if cited else ""))
+        if more > 0:
+            lines.append(f"  - and {more} more terms on the GO tab")
     return "\n".join(lines)
+
+
+DRUG_TOPIC = "Sensitivity/response to drugs/other treatments"
+DRUG_WORDS = (r"\b(?:drugs?|antifungals?|azoles?|echinocandins?|fluconazole|voriconazole|itraconazole|caspofungin|"
+              r"micafungin|amphotericin|flucytosine|resistan\w*|susceptib\w*)\b")
+
+
+def literature_topics_for_term(db: Session, term: str, top: int = 12) -> dict:
+    """The CGD literature topics tagged most often on papers whose title mentions a term (e.g. fluconazole)."""
+    term = (term or "").strip().lower()
+    if len(term) < 3:
+        return {"error": "Give a term of three or more letters."}
+    titled = func.lower(Reference.title).like(f"%{term}%")
+    total = db.query(func.count(Reference.reference_no)).filter(titled).scalar() or 0
+    rows = (db.query(RefProperty.property_value, func.count(func.distinct(Reference.reference_no)))
+            .join(Reference, Reference.reference_no == RefProperty.reference_no)
+            .filter(titled, RefProperty.property_type == "literature_topic")
+            .group_by(RefProperty.property_value)
+            .order_by(func.count(func.distinct(Reference.reference_no)).desc()).limit(top).all())
+    return {"term": term, "papers": total, "topics": [{"topic": t, "papers": n} for t, n in rows]}
 
 
 def papers_block(db: Session, gene: str, organism: Optional[str] = None, count: int = 5,
@@ -904,7 +962,10 @@ def papers_block(db: Session, gene: str, organism: Optional[str] = None, count: 
     name = gene.upper()
     papers = d["recent_papers"]
     lead = "The most recent:"
-    tag = literature_topic_in(" ".join(topic), list(d.get("top_topics") or {})) if topic else None
+    names = d.get("topic_names") or list(d.get("top_topics") or {})
+    tag = literature_topic_in(" ".join(topic), names) if topic else None
+    if topic and not tag and DRUG_TOPIC in names and re.search(DRUG_WORDS, " ".join(topic), re.IGNORECASE):
+        tag = DRUG_TOPIC  # "drug resistance", "antifungal": CGD's drug literature topic
     if tag:
         # A CGD literature topic named in the question: the papers curators tagged with it, with their other genes
         tagged = get_references(db, gene, organism, limit=25, topic=tag)[org]
@@ -1509,6 +1570,11 @@ TOOLS: dict[str, tuple[Callable, dict]] = {
                        "For 'which genes are co-expressed with X' questions.",
         "parameters": {"type": "object", "properties": {"gene": GENE_ARG, "organism": ORGANISM_ARG},
                        "required": ["gene"]},
+    }),
+    "literature_topics_for_term": (literature_topics_for_term, {
+        "description": "CGD literature topics tagged most often on papers whose title mentions a term (a chemical, "
+                       "process or condition, e.g. fluconazole).",
+        "parameters": {"type": "object", "properties": {"term": {"type": "string"}}, "required": ["term"]},
     }),
     "genes_with_phenotype": (genes_with_phenotype, {
         "description": "Genes whose mutants show a phenotype in CGD's curated phenotype data, e.g. observable "

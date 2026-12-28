@@ -2440,3 +2440,52 @@ def test_claims_that_cgd_lacks_data_go_when_the_server_adds_it():
             "so no additional genes can be identified from the current data.\n\nCGD's description cites: A.")
     expected = "GRP2 has 5 papers tagged Biofilms.\n\nCGD's description cites: A."
     assert chat_service._drop_missing_claims(text) == expected
+
+
+class TestEvidenceDrugTopicsAndTermTopics:
+    def test_topic_questions_about_a_term_get_the_server_answer(self, enabled, monkeypatch):
+        monkeypatch.setattr(chat_tools, "literature_topics_for_term", lambda db, term: {
+            "term": term, "papers": 1698,
+            "topics": [{"topic": "Sensitivity/response to drugs/other treatments", "papers": 451},
+                       {"topic": "Mutants/Phenotypes", "papers": 173}]})
+        monkeypatch.setattr(chat_tools, "site_pages", lambda: {"/help/literature-topics": "Literature Guide"})
+
+        def no_model(*a, **k):
+            raise AssertionError("the model was called")
+
+        monkeypatch.setattr(chat_service, "_call_model", no_model)
+        reply = chat_service.chat(None, ask("Which literature topic tags are associated with a particular chemical "
+                                            "treatment (such as fluconazole)?")).reply
+        assert reply.startswith('Of the 1,698 CGD papers with "fluconazole" in the title, the literature topics '
+                                "curators tagged most often (papers per topic): Sensitivity/response to drugs/other "
+                                "treatments (451); Mutants/Phenotypes (173).")
+
+    def test_evidence_questions_are_recognized(self):
+        q = "Which papers support the annotation of GLR1? What evidence codes are used (such as IMP, IDA)?"
+        assert chat_service.EVIDENCE_QUESTION_RE.search(q)
+
+    def test_drug_questions_use_the_drug_literature_topic(self, monkeypatch):
+        refs = [{"citation": "Luther CH et al. (2023) Sky1 and Sky2 kinases. Front Cell", "pubmed": 1,
+                 "dbxref_id": "CAL1", "year": 2023, "topics": [chat_tools.DRUG_TOPIC], "other_genes": []},
+                {"citation": "Hidalgo-Vico S et al. (2024) Resistant to bile salts. Fungal Genet", "pubmed": 2,
+                 "dbxref_id": "CAL2", "year": 2024, "topics": ["Mutants/Phenotypes"], "other_genes": []}]
+        monkeypatch.setattr(chat_tools.locus_service, "get_locus_references", lambda db, gene: {"results": {
+            "Candida albicans SC5314": {"references": refs, "topic_groups": [{"topics": [
+                {"topic_name": chat_tools.DRUG_TOPIC, "count": 1},
+                {"topic_name": "Mutants/Phenotypes", "count": 1}]}]}}})
+        block = chat_tools.papers_block(None, "WOR1", topic=["drug", "resistance"])
+        assert f'tagged with the literature topic "{chat_tools.DRUG_TOPIC}"' in block and "bile" not in block
+
+    def test_currently_lacks_claims_go(self):
+        assert chat_service._drop_missing_claims("WOR1 is a regulator. CGD does not currently have any curated "
+                                                 "studies on it.") == "WOR1 is a regulator."
+
+
+def test_model_topic_counts_give_way_to_the_topic_paper_block():
+    block = 'CGD links 118 papers to WOR1; 4 are tagged with the literature topic "Drugs":\n- [A](/reference/CAL1)'
+    text = ("CGD's literature-topic analysis for WOR1 shows the topic Drugs (15 papers total, 5 of which are in this "
+            "topic). WOR1 is a regulator.\n\nCGD's description cites: X.")
+    out = chat_service._with_papers(text, [block])
+    assert "15 papers" not in out and out.startswith("WOR1 is a regulator.") and out.endswith(block)
+    assert chat_service._drop_conclusions("WOR1 is a regulator. This indicates links to drugs.") == (
+        "WOR1 is a regulator.")

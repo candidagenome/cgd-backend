@@ -169,6 +169,9 @@ MD_LINK_PART_RE = re.compile(r"\[[^\]\n]*\]\([^)\s]+\)")
 # A line holding only a link to a gene page, which the model adds after a gene answer ("[ERG11](/locus/C5_00660C_A)")
 LOCUS_LINK_LINE_RE = re.compile(r"^[ \t]*\[[^\]\n]+\]\(/locus/[^)\s]+\)[ \t]*(?:\([^)\n]{0,30}\)|-[^\n]{0,30})?"
                                 r"[ \t]*\.?[ \t]*(?:\n|$)", re.MULTILINE)
+# A question about the evidence or papers behind a gene's annotations ("What evidence codes are used (IMP, IDA)?")
+EVIDENCE_QUESTION_RE = re.compile(r"\bevidence codes?\b|\b(?:IMP|IDA|IGI|IPI|IEA|ISS|IEP)\b|"
+                                  r"\bsupport(?:s|ing)? (?:the |its )?annotations?\b", re.IGNORECASE)
 # A question about a gene's GO annotations ("GO" in capitals, or spelled out)
 GO_QUESTION_RE = re.compile(r"(?:\bGO\b|(?i:\bgene ontology\b))")
 # The model's own closing summary of a gene's GO terms
@@ -206,6 +209,7 @@ TOOL_WORDS = {
     "genes_with_go_term": "the genes annotated to a GO term", "search_help": "the CGD help pages",
     "genes_with_phenotype": "the genes with a mutant phenotype",
     "get_coexpressed_genes": "the co-expressed genes",
+    "literature_topics_for_term": "the literature topics of papers on a term",
     "get_pangenome_studies": "the pangenome studies", "get_genome_versions": "the genome version history",
     "get_gene": "the gene summary", "get_go_annotations": "the GO annotations", "get_phenotypes": "the phenotypes",
     "get_references": "the literature", "get_interactions": "the interactions", "get_regulation": "the regulation data",
@@ -975,6 +979,40 @@ def _with_reference_labels(db: Session, response: ChatResponse) -> ChatResponse:
     return response.model_copy(update={"reply": reply})
 
 
+# "Which literature topic tags are associated with ... (such as fluconazole)?"
+TOPIC_TAG_QUESTION_RE = re.compile(r"\b(?:literature )?topics?(?: tags?)?\b", re.IGNORECASE)
+TERM_IN_QUESTION_RE = re.compile(r"such as ([\w-]+(?: [\w-]+)?)\)?|[\"\u201c]([^\"\u201d]{3,40})[\"\u201d]|"
+                                 r"\(([\w-]{3,30})\)", re.IGNORECASE)
+
+
+def _answer_topics_for_term(db: Session, question: str) -> Optional[ChatResponse]:
+    """
+    A question about the literature topics of a term (a chemical, process or condition) and no gene: the topics
+    curators tagged most often on papers whose title mentions it, written by the server (the model described CGD
+    search features that do not exist).
+    """
+    if not TOPIC_TAG_QUESTION_RE.search(question) or GENE_NAME_RE.search(question):
+        return None
+    found = TERM_IN_QUESTION_RE.search(question)
+    term = next((g for g in found.groups() if g), None) if found else None
+    if not term:
+        return None
+    data = chat_tools.literature_topics_for_term(db, term)
+    if data.get("error") or not data.get("topics"):
+        return None
+    listed = "; ".join(f"{t['topic']} ({t['papers']:,})" for t in data["topics"])
+    pages = chat_tools.site_pages()
+    guide = ("/help/literature-topics" if "/help/literature-topics" in pages else None)
+    reply = (f"Of the {data['papers']:,} CGD papers with \"{data['term']}\" in the title, the literature topics "
+             f"curators tagged most often (papers per topic): {listed}."
+             + (f" The [Literature Guide help]({guide}) describes each topic." if guide else ""))
+    sources = [Source(label=f"literature topics of papers on {data['term']}")]
+    if guide:
+        sources.append(Source(label="Literature Guide help", link=guide))
+    return ChatResponse(reply=reply, model=settings.llm_model, sources=sources,
+                        tools_used=[ToolUse(name="literature_topics_for_term", arguments={"term": data["term"]})])
+
+
 # A follow-up about the previous answer's genes ("Do any studies identify members of this set ...")
 FOLLOWUP_SET_RE = re.compile(r"\b(?:this|these|those|that|the above) (?:set|list|genes?|group)\b|\b(?:of|among|any of|"
                              r"which of|none of|all of) (?:them|these|those)\b|\bmembers of (?:this|that|the)\b",
@@ -1034,7 +1072,8 @@ def _drug_block(db: Session, gene: str, organism: Optional[str] = None) -> Optio
 
 
 # A model sentence saying CGD lacks something ("CGD does not provide a list of other genes ...")
-MISSING_CLAIM_RE = re.compile(r"\b(?:does not|doesn't|do not|cannot|can't) (?:provide|list|include|contain|have|record|"
+MISSING_CLAIM_RE = re.compile(r"\b(?:does not|doesn't|do not|cannot|can't) (?:\w+ly )?"
+                              r"(?:provide|list|include|contain|have|record|"
                               r"show|give|be identified)\b|\bno (?:additional|other|further) genes?\b|"
                               r"\bnot (?:available|provided|listed|recorded)\b|\bcannot be (?:identified|determined)\b",
                               re.IGNORECASE)
@@ -1155,6 +1194,9 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     if PLEASANTRY_RE.match(history[-1].content):
         # "thank you", "ok", "hi": nothing to look up (a required lookup made the model repeat its last answer)
         return ChatResponse(reply=PLEASANTRY_REPLY, model=settings.llm_model)
+    topics = _answer_topics_for_term(db, history[-1].content)
+    if topics:
+        return topics
     try:
         followup = _answer_about_previous_list(db, history)
     except Exception as exc:  # the model answers instead
@@ -1525,7 +1567,7 @@ PAPER_QUESTION_FILLER = {"what", "which", "are", "the", "five", "ten", "three", 
                          "identify", "identified", "identifies", "members", "member", "important", "set", "any",
                          "these", "those", "them", "they", "show", "shown", "shows", "were", "there", "which",
                          "studies", "study", "role", "roles", "topic", "topics", "tag", "tags", "tagged",
-                         "associated", "literature", "related", "linked", "connected", "curated"}
+                         "associated", "literature", "related", "linked", "connected", "curated", "link", "links"}
 
 
 def _paper_topic(question: str, gene: str) -> Optional[list[str]]:
@@ -1544,6 +1586,16 @@ def _with_papers(text: str, papers: Optional[list[str]]) -> str:
         return text
     if len(set(re.findall(r"\]\((/reference/[^)\s]+)\)", text))) >= 3:
         return text  # the model listed papers of its own (e.g. those on the topic asked about)
+    if "tagged with the literature topic" in papers[0]:
+        # The block gives the topic's paper counts; the model's own sentences about the topic had wrong ones
+        lines = []
+        for line in text.split("\n"):
+            parts = re.split(r"(?<!\b[A-Z]\.)(?<=[.!?])\s+", line)
+            kept = [x for x in parts if not re.search(r"\btopics?\b", x, re.IGNORECASE)]
+            if line.strip() and not "".join(kept).strip():
+                continue
+            lines.append(" ".join(kept))
+        text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
     paths = re.findall(r"\]\((/reference/[^)\s]+)\)", papers[0])
     if paths and sum(p in text for p in paths) * 2 > len(paths):
         return text
@@ -1650,6 +1702,7 @@ CITES_LINE_RE = re.compile(r"^[ \t]*\**CGD['\u2019]s description[^\n]*\bcites\b[
 CONCLUSION_RE = re.compile(r"^\W*(?:Thus|Hence|Therefore|Overall|In summary|In short|In sum|In conclusion|"
                            r"Taken together|Collectively|Together)\b|^\W*These\b[^.]*\b(?:are|is) the (?:ones|only)\b"
                            r"|^\W*(?:These|All(?: of)? the above|The above)\b[^.]*\bCGD\b"
+                           r"|^\W*This (?:indicates|suggests|shows|means|implies)\b"
                            r"|^\W*(?:CGD )?sources?\**:", re.IGNORECASE)
 # Lookups that return no gene list: site and help searches, and a GO term's name, definition and gene count
 SITE_SEARCH_TOOLS = {"search_cgd", "search_help", "get_go_term"}
@@ -1800,8 +1853,11 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
                     args["transcription_factors"] = True  # the filter runs in the search, so counts are exact
             used.append(ToolUse(name=name, arguments=args))
             result, new_tables = chat_tools.run_tool_with_tables(db, name, args)
-            if name == "get_go_annotations" and args.get("gene") and GO_QUESTION_RE.search(question):
-                block = chat_tools.go_block(db, str(args["gene"]), args.get("organism"))
+            if (name == "get_go_annotations" and args.get("gene")
+                    and (GO_QUESTION_RE.search(question) or EVIDENCE_QUESTION_RE.search(question))):
+                block = chat_tools.go_block(db, str(args["gene"]), args.get("organism"),
+                                            with_papers=bool(PAPERS_QUESTION_RE.search(question)
+                                                             or EVIDENCE_QUESTION_RE.search(question)))
                 if block and block not in go_blocks:
                     go_blocks.append(block)
             if name == "get_references" and args.get("gene") and PAPERS_QUESTION_RE.search(question):
