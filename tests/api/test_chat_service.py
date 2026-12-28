@@ -3031,3 +3031,13 @@ def test_title_and_pmid_citations_get_links(monkeypatch):
     out = chat_service._with_pmid_links(None, ChatResponse(reply=reply, model="m")).reply
     assert out == ("Papers: [ACPR, a STE12 homologue from C. albicans, is a strong inducer, PMID 7802635]"
                    "(/reference/CAL1).")
+
+
+def test_citations_with_a_bare_pmid_get_links(monkeypatch):
+    from cgd.schemas.chat_schema import ChatResponse
+    monkeypatch.setattr(chat_tools, "references_by_pmid", lambda db, p: {
+        36723430: ("CAL1", "Sun et al. 2023, PMID 36723430"), 7992058: ("CAL2", "Liu et al. 1994, PMID 7992058")})
+    reply = "CGD's description cites: Sun et al. 2023 PMID 36723430, Liu et al. 1994 PMID 7992058."
+    assert chat_service._with_pmid_links(None, ChatResponse(reply=reply, model="m")).reply == (
+        "CGD's description cites: [Sun et al. 2023, PMID 36723430](/reference/CAL1), "
+        "[Liu et al. 1994, PMID 7992058](/reference/CAL2).")

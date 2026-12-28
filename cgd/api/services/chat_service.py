@@ -1008,7 +1008,8 @@ def _cites_lines(result: str) -> dict[str, str]:
     return {gene: f"CGD's description cites: {', '.join(refs)}."}
 
 
-UNLINKED_PMID_CITATION_RE = re.compile(r"(?<!\[)\b([A-Z][\w'-]+ et al\.?,? \d{4}) \(PMID:? ?(\d+)\)")
+# ... with or without brackets around the PMID ("Nobile et al. 2012 (PMID 22265407)", "Sun et al. 2023 PMID 36723430")
+UNLINKED_PMID_CITATION_RE = re.compile(r"(?<!\[)\b([A-Z][\w'-]+ et al\.?,? \d{4}),? \(?PMID:? ?(\d+)\)?")
 
 
 # A paper given by its title and PMID, unlinked ("cites: ACPR, a STE12 homologue ... (PMID 7802635) and ...")
@@ -1419,7 +1420,7 @@ def _answer_gene_family(db: Session, question: str) -> Optional[ChatResponse]:
                         if with_sc else "none has an *S. cerevisiae* ortholog in CGD's data."))
     organism = chat_tools.organism_label(db, organism_no)
     table = chat_tools._gene_table(db, f"C. albicans genes named {' or '.join(p for p, f in rows if f)} + a number",
-                                   organism, table_rows, [("sc_ortholog", "S. cerevisiae ortholog")])
+                                   organism, table_rows, [("sc_ortholog", "S. cerevisiae")])
     reply = ("CGD does not record gene-family expansion. What it has: the *C. albicans* genes named with each family "
              "prefix (current assembly) and, from its ortholog data, which of them have an *S. cerevisiae* "
              "ortholog. Some genes share a prefix by name only; their descriptions are in the table.\n\n"
