@@ -2661,3 +2661,37 @@ def test_howto_lead_starts_where_the_intro_names_the_tool():
         "do this. It is described in Boyle et al (2004).")
     opening = "This resource allows retrieval of sequences and GO annotations. CGD's Batch Download tool and others."
     assert chat_service._howto_lead(opening, "Batch Download") == opening
+
+
+def test_old_name_question_is_answered_by_the_server(monkeypatch):
+    gene = {"Candida albicans SC5314": {
+        "gene_name": "EFG1", "systematic_name": "CR_07890W_A", "cgdid": "CAL0000201973", "link": "/locus/EFG1",
+        "aliases": ["CR_07890W_B", "CR_07890W"], "description": "bHLH transcription factor; hyphal growth",
+        "description_references": [{"label": "Lin et al. 2013, PMID 23637598", "link": "/reference/CAL1"}]}}
+    monkeypatch.setattr(chat_tools, "get_gene", lambda db, g, o=None: gene)
+    monkeypatch.setattr(chat_tools, "get_go_annotations",
+                        lambda *a, **k: {"Candida albicans SC5314": {"main_go_processes": "**Main GO processes:** x."}})
+    q = "Which gene corresponds to orf19.610, and what is its current Assembly 22 identifier?"
+    reply = chat_service._answer_old_name(None, q).reply
+    assert reply.startswith("**orf19.610** is the Assembly 19 name of **[EFG1](/locus/EFG1)**. Its current Assembly "
+                            "22 systematic name is CR_07890W_A (allele B: CR_07890W_B); its CGDID is CAL0000201973.")
+    assert "CGD's description: bHLH" in reply and "**Main GO processes:** x." in reply
+    assert reply.endswith("CGD's description cites: [Lin et al. 2013, PMID 23637598](/reference/CAL1).")
+    assert chat_service._answer_old_name(None, "What does orf19.610 do?") is None
+
+
+def test_allele_concept_question_quotes_the_help_pages(monkeypatch):
+    sections = [{"path": "/nomenclature", "section": "", "text": "Contents: haplotype names"},
+                {"path": "/nomenclature", "section": "Format", "text": "Names are positional. The name ends with "
+                 "the haplotype (A or B). For example, C4_03570W_A is haplotype A. Numbers increase by 10."},
+                {"path": "/help/crispr", "section": "Diploid Genome Handling", "text": "C. albicans SC5314 is diploid "
+                 "with A and B allele chromosomes. The tool identifies allelic pairs."}]
+    monkeypatch.setattr(chat_tools, "_help_sections", lambda: (sections, {}))
+    monkeypatch.setattr(chat_tools, "site_pages", lambda: {"/nomenclature": "Gene Nomenclature"})
+    reply = chat_service._answer_alleles_concept(
+        None, "What is the difference between the A and B alleles of a C. albicans gene?").reply
+    assert "- **Gene names** ([Gene Nomenclature](/nomenclature)): The name ends with the haplotype (A or B). For " \
+        "example, C4_03570W_A is haplotype A." in reply
+    assert "- **CRISPR Guide RNA Designer** ([CRISPR Guide RNA Designer](/help/crispr)): C. albicans SC5314 is " \
+        "diploid with A and B allele chromosomes. The tool identifies allelic pairs." in reply
+    assert chat_service._answer_alleles_concept(None, "How do the ALS3 A and B alleles differ?") is None

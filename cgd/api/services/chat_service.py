@@ -1171,6 +1171,93 @@ def _answer_tool_howto(question: str) -> Optional[ChatResponse]:
                                  Source(label=tool_title, link=tool_path)])
 
 
+# "Which gene corresponds to orf19.610, and what is its current Assembly 22 identifier?": written by the server (the
+# model gave the CGDID as the Assembly 22 identifier)
+OLD_NAME_RE = re.compile(r"\b(orf19\.\d+(?:\.\d+)?)\b", re.IGNORECASE)
+NEW_NAME_QUESTION_RE = re.compile(r"assembly\s*22|\bA22\b|\bcurrent\b|\bnew (?:name|identifier|id)\b|systematic name|"
+                                  r"\bidentifier\b|\bcorrespond|\b(?:which|what) gene\b|\brenamed\b|\bmaps? to\b",
+                                  re.IGNORECASE)
+
+
+def _answer_old_name(db: Session, question: str) -> Optional[ChatResponse]:
+    """An Assembly 19 name (orf19.610) and what it is now: the gene, its Assembly 22 names (A and B alleles), CGDID,
+    description, Main GO and the description's papers."""
+    found = OLD_NAME_RE.search(question)
+    if not found or not NEW_NAME_QUESTION_RE.search(question):
+        return None
+    old = found.group(1).lower()
+    data = chat_tools.get_gene(db, old, "albicans")
+    gene = next((v for k, v in data.items() if k.startswith("Candida albicans")), None) if not data.get("error") \
+        else None
+    if not gene or not gene.get("systematic_name"):
+        return None
+    name, systematic = gene.get("gene_name"), gene["systematic_name"]
+    link = gene.get("link") or f"/locus/{systematic}"
+    shown = f"**[{name}]({link})**" if name else f"**[{systematic}]({link})**"
+    b_allele = (systematic[:-2] + "_B") if systematic.endswith("_A") else None
+    b_allele = b_allele if b_allele and b_allele in (gene.get("aliases") or []) else None
+    lines = [f"**{old}** is the Assembly 19 name of {shown}. Its current Assembly 22 systematic name is {systematic}"
+             + (f" (allele B: {b_allele})" if b_allele else "")
+             + (f"; its CGDID is {gene['cgdid']}." if gene.get("cgdid") else ".")]
+    if gene.get("description"):
+        lines.append(f"CGD's description: {gene['description']}")
+    go = chat_tools.get_go_annotations(db, systematic, "albicans")
+    main = next((v.get("main_go_processes") for v in go.values() if isinstance(v, dict)
+                 and v.get("main_go_processes")), None) if isinstance(go, dict) and not go.get("error") else None
+    if main:
+        lines.append(main)
+    refs = gene.get("description_references") or []
+    if refs:
+        lines.append("CGD's description cites: " + ", ".join(f"[{r['label']}]({r['link']})" for r in refs[:2]) + ".")
+    label = name or systematic
+    return ChatResponse(reply="\n\n".join(lines), model=settings.llm_model,
+                        tools_used=[ToolUse(name="get_gene", arguments={"gene": old, "organism": "albicans"})],
+                        sources=[Source(label=f"{label} gene summary", link=link)])
+
+
+# "What is the difference between the A and B alleles of a C. albicans gene?" (no gene named): CGD's help pages on
+# the diploid genome's two haplotypes (the model picked a gene whose description mentions alleles)
+ALLELE_CONCEPT_RE = re.compile(r"\bA and B alleles?\b|\balleles? A and B\b|\bA\s*/\s*B alleles?\b|\bhaplotypes?\b|"
+                               r"\b_A and _B\b|\bdiploid\b|\btwo alleles\b", re.IGNORECASE)
+ALLELE_HELP = (  # (help page, sentences to quote, what the passage is about)
+    ("/nomenclature", r"haplotype", "Gene names"),
+    ("/help/jbrowse", r"haplotype", "Genome browser"),
+    ("/help/crispr", r"diploid|allel", "CRISPR Guide RNA Designer"),
+    ("/help/enrichment-methodology", r"A and B alleles", "Enrichment analysis"),
+)
+
+
+def _answer_alleles_concept(db: Session, question: str) -> Optional[ChatResponse]:
+    """A and B alleles / haplotypes in general: the help pages' own sentences, linked."""
+    if not ALLELE_CONCEPT_RE.search(question) or GENE_NAME_RE.search(question) or OLD_NAME_RE.search(question):
+        return None
+    sections = chat_tools._help_sections()[0]
+    pages = chat_tools.site_pages()
+    items, sources = [], []
+    for path, pattern, topic in ALLELE_HELP:
+        quoted, anchor = [], None
+        for sec in sections:
+            if sec.get("path") != path or not sec.get("text") or not sec.get("section"):
+                continue  # (a page's unnamed first section is its table of contents)
+            # Split before a capital only: "haplotype A. Feature numbers ..." is two sentences, "C. albicans" one
+            for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z])(?<!\b[A-Z]\. )|(?<=[a-z0-9)][.!?])\s+(?=[A-Z])",
+                                     sec["text"].strip()):
+                if re.search(pattern, sentence, re.IGNORECASE) and sentence not in quoted and len(quoted) < 3:
+                    quoted.append(sentence)
+                    anchor = anchor or sec.get("anchor")
+        if quoted:
+            title = pages.get(path, topic)
+            link = f"{path}#{anchor}" if anchor else path
+            items.append(f"- **{topic}** ([{title}]({link})): {' '.join(quoted)}")
+            sources.append(Source(label=f"CGD help: {title}", link=path))
+    if not items:
+        return None
+    reply = ("From CGD's help pages on the two haplotypes of *C. albicans* SC5314:\n\n" + "\n".join(items)
+             + "\n\nTo see how a particular gene's alleles differ, ask about that gene by name.")
+    return ChatResponse(reply=reply, model=settings.llm_model, sources=sources,
+                        tools_used=[ToolUse(name="search_help", arguments={"query": "A and B alleles haplotypes"})])
+
+
 SYNTENY_QUESTION_RE = re.compile(r"\bsynten\w*|\bgene order\b|\bneighbou?ring genes\b|\bflanking genes\b",
                                  re.IGNORECASE)
 
@@ -1415,6 +1502,14 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     tool_help = _answer_tool_howto(history[-1].content)
     if tool_help:
         return tool_help
+    for server_answer in (_answer_alleles_concept, _answer_old_name):
+        try:
+            answered = server_answer(db, history[-1].content)
+        except Exception as exc:  # the model answers instead
+            logger.warning("chat: %s failed: %s", server_answer.__name__, exc)
+            answered = None
+        if answered:
+            return answered
     try:
         followup = _answer_about_previous_list(db, history)
     except Exception as exc:  # the model answers instead
