@@ -633,7 +633,8 @@ MAX_NEARBY_BP = 50000
 
 
 def _bp_label(bp: int) -> str:
-    return f"{bp:,} bp" if bp < 1000 else f"{bp / 1000:.1f} kb"
+    """650 bp, 1.1 kb, 10 kb."""
+    return f"{bp:,} bp" if bp < 1000 else f"{bp / 1000:.1f}".removesuffix(".0") + " kb"
 
 
 def genes_near(db: Session, gene: str, distance_bp: int = 10000, organism: Optional[str] = None) -> dict:
@@ -685,7 +686,11 @@ def genes_near(db: Session, gene: str, distance_bp: int = 10000, organism: Optio
         browser = re.sub(r"(loc=[^&%]+%3A)\d+\.\.\d+", rf"\g<1>{low}..{high}", browser)
     label = entry.get("gene_name") or name
     table = _gene_table(db, f"Genes within {_bp_label(distance_bp)} of {label}", org, genes,
-                        columns=[("coordinates", "Coordinates"), ("strand", "Strand"), ("distance", "Distance")])
+                        columns=[("distance", "Distance"), ("coordinates", "Coordinates"), ("strand", "Strand")])
+    if table:  # the distance, which the question asks about, next to the gene rather than past the descriptions
+        distance = next(c for c in table["columns"] if c["field"] == "distance")
+        table["columns"].remove(distance)
+        table["columns"].insert(1, distance)
     return {"gene": label, "systematic_name": name, "organism": org, "link": entry.get("link"),
             "location": where, "distance": _bp_label(distance_bp), "window": {"start": low, "stop": high},
             "genome_browser": browser, "total": len(genes), "genes": genes, "table": table}

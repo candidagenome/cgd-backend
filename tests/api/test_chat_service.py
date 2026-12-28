@@ -2812,3 +2812,7 @@ def test_location_question_opening_is_the_servers(monkeypatch):
     assert out == ("**HWP1** (C4_03570W_A) is a **Verified** ORF in *Candida albicans* SC5314.\n\n"
                    "**Location of HWP1 (C4_03570W_A):** chromosome 4.\n\n**Main GO processes:** x.")
     assert chat_service._with_location_opening(None, reply, "What does HWP1 do?") == reply
+
+
+def test_bp_label():
+    assert [chat_tools._bp_label(n) for n in (650, 1100, 10000, 2345)] == ["650 bp", "1.1 kb", "10 kb", "2.3 kb"]
