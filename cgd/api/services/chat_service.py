@@ -1075,7 +1075,10 @@ def _drug_block(db: Session, gene: str, organism: Optional[str] = None) -> Optio
 MISSING_CLAIM_RE = re.compile(r"\b(?:does not|doesn't|do not|cannot|can't) (?:\w+ly )?"
                               r"(?:provide|list|include|contain|have|record|"
                               r"show|give|be identified)\b|\bno (?:additional|other|further) genes?\b|"
-                              r"\bnot (?:available|provided|listed|recorded)\b|\bcannot be (?:identified|determined)\b",
+                              r"\bnot (?:available|provided|listed|recorded)\b|\bcannot be (?:identified|determined)\b|"
+                              r"\b(?:has|have|contains?|holds?) no (?:\w+ )?"
+                              r"(?:studies|papers|data|records?|information|evidence|annotations?)\b|"
+                              r"\bno (?:\w+ )?(?:studies|papers) (?:that )?(?:\w+ )?(?:link|associate|connect|tie)",
                               re.IGNORECASE)
 
 
@@ -1599,7 +1602,13 @@ def _with_papers(text: str, papers: Optional[list[str]]) -> str:
     paths = re.findall(r"\]\((/reference/[^)\s]+)\)", papers[0])
     if paths and sum(p in text for p in paths) * 2 > len(paths):
         return text
-    return f"{text}\n\n{papers[0]}" if text else papers[0]
+    # The papers asked for come right after the model's opening, before the chemical, Main GO and cites lines; first
+    # when the model wrote no opening of its own (the block's "CGD links N papers to GENE" names the gene)
+    first, _, rest = text.partition("\n\n")
+    if not first.strip() or first.startswith(("**Chemicals", "**Main GO", "CGD's description", "CGD\u2019s description",
+                                              "**Location", "**Sequences")):
+        first, rest = "", text
+    return "\n\n".join(part for part in (first, papers[0], rest) if part and part.strip())
 
 
 def _drop_gene_link_lines(text: str) -> str:
@@ -1702,7 +1711,7 @@ CITES_LINE_RE = re.compile(r"^[ \t]*\**CGD['\u2019]s description[^\n]*\bcites\b[
 CONCLUSION_RE = re.compile(r"^\W*(?:Thus|Hence|Therefore|Overall|In summary|In short|In sum|In conclusion|"
                            r"Taken together|Collectively|Together)\b|^\W*These\b[^.]*\b(?:are|is) the (?:ones|only)\b"
                            r"|^\W*(?:These|All(?: of)? the above|The above)\b[^.]*\bCGD\b"
-                           r"|^\W*This (?:indicates|suggests|shows|means|implies)\b"
+                           r"|^\W*This (?:indicates|suggests|shows|means|implies)\b|^\W*In other words\b"
                            r"|^\W*(?:CGD )?sources?\**:", re.IGNORECASE)
 # Lookups that return no gene list: site and help searches, and a GO term's name, definition and gene count
 SITE_SEARCH_TOOLS = {"search_cgd", "search_help", "get_go_term"}

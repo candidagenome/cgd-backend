@@ -912,16 +912,16 @@ def go_block(db: Session, gene: str, organism: Optional[str] = None, with_papers
             lines.append(f"- **{label}:** " + ", ".join(shown) + (f", and {more} more" if more > 0 else ""))
             continue
         # One line per term: its evidence codes and the papers behind it (as on the GO tab)
-        lines.append(f"- **{label}:**")
+        lines.append(f"\n**{label}:**")  # a heading line: the chat page shows no nested lists
         for t in terms[:GO_BLOCK_TERMS]:
             refs = papers.get(t.get("goid") or "", [])
             cited = ", ".join(f"[PMID {pmid}](/reference/{ref})" if ref else f"PMID {pmid}"
                               for pmid, ref, _ in refs[:4] if pmid)
             extra = f" and {len(refs) - 4} more" if len(refs) > 4 else ""
             codes = f" ({', '.join(t['evidence'])})" if t.get("evidence") else ""
-            lines.append(f"  - [{t['term']}]({t['link']}){codes}" + (f": {cited}{extra}" if cited else ""))
+            lines.append(f"- [{t['term']}]({t['link']}){codes}" + (f": {cited}{extra}" if cited else ""))
         if more > 0:
-            lines.append(f"  - and {more} more terms on the GO tab")
+            lines.append(f"- and {more} more terms on the GO tab")
     return "\n".join(lines)
 
 

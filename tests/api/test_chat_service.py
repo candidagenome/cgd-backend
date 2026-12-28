@@ -2486,6 +2486,18 @@ def test_model_topic_counts_give_way_to_the_topic_paper_block():
     text = ("CGD's literature-topic analysis for WOR1 shows the topic Drugs (15 papers total, 5 of which are in this "
             "topic). WOR1 is a regulator.\n\nCGD's description cites: X.")
     out = chat_service._with_papers(text, [block])
-    assert "15 papers" not in out and out.startswith("WOR1 is a regulator.") and out.endswith(block)
+    assert "15 papers" not in out and out == f"WOR1 is a regulator.\n\n{block}\n\nCGD's description cites: X."
     assert chat_service._drop_conclusions("WOR1 is a regulator. This indicates links to drugs.") == (
         "WOR1 is a regulator.")
+
+
+def test_papers_lead_when_the_model_wrote_no_opening():
+    block = "CGD links 118 papers to WOR1; 4 are tagged:\n- [A](/reference/CAL1)"
+    text = "**Chemicals in CGD's phenotype annotations for WOR1:** none.\n\n**Main GO processes:** x."
+    assert chat_service._with_papers(text, [block]) == f"{block}\n\n{text}"
+
+
+def test_has_no_studies_claims_go_when_papers_are_added():
+    text = "In other words, CGD currently has no studies that directly associate WOR1 with drug resistance."
+    assert chat_service._drop_missing_claims(text) == ""
+    assert chat_service._drop_missing_claims("CGD has no papers that link X to Y. X is a factor.") == "X is a factor."
