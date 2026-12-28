@@ -1976,8 +1976,7 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     response = _with_blast_genomes(response, history[-1].content)
     reply = re.sub(r"\s*\(\s*link\s*:\s*(?=\[)", " (", response.reply)  # "resistance(link:[Barker ...](...))"
     # A stub left at a paragraph's end after a cleanup dropped the rest of its sentence ("... responses. Its")
-    reply = re.sub(r"(?<=[.!?])[ \t]+[A-Za-z]\S*(?:[ \t]+\S+){0,2}[ \t]*(?=\n\n|$)",
-                   lambda m: m.group(0) if re.search(r"[.!?:)\]]\s*$", m.group(0)) else "", reply)
+    reply = _drop_trailing_stubs(reply)
     # A paper link labelled with a gene name ("STE12 (YHR084W) /[STE12](/reference/CAL0081944)") points to a paper,
     # not the gene: it goes
     reply = re.sub(r"[ \t]*/?[ \t]*\[([A-Za-z][A-Za-z0-9]{1,5}\d[A-Za-z]?)\]\(/reference/[^)\s]+\)", "", reply)
@@ -1994,7 +1993,12 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     if "**Location of " in reply:
         located = _with_location_opening(db, reply, history[-1].content)
         reply = located if located != reply else _drop_model_location(reply)
-    response = response.model_copy(update={"reply": _comma_numbers(reply)})
+    seen_sources, sources = set(), []
+    for src in response.sources:  # one line per source (the model looked the gene up several times)
+        if (src.label, src.link) not in seen_sources:
+            seen_sources.add((src.label, src.link))
+            sources.append(src)
+    response = response.model_copy(update={"reply": _comma_numbers(reply), "sources": sources})
     if cache_key and response.reply not in (NO_ANSWER, UNFINISHED):
         answer_cache.set(cache_key, response, settings.chat_cache_seconds)
     return response
@@ -2229,6 +2233,15 @@ def _comma_numbers(text: str) -> str:
     return SPACED_NUMBER_RE.sub(lambda m: re.sub(r"[ \u00a0\u202f\u2009]", ",", m.group(0)), text)
 
 
+def _drop_trailing_stubs(text: str) -> str:
+    """
+    A stub left at a paragraph's end after a cleanup dropped the rest of its sentence ("... responses. Its"); a
+    sentence ends only after a lower-case word, not an initial, so "(C. albicans)**" stays.
+    """
+    return re.sub(r"(?<=[a-z0-9)\"'\u201d][.!?])[ \t]+[A-Za-z]\S*(?:[ \t]+\S+){0,2}[ \t]*(?=\n\n|$)",
+                  lambda m: m.group(0) if re.search(r"[.!?:)\]*]\s*$", m.group(0)) else "", text)
+
+
 def _drop_main_go_bullets(text: str) -> str:
     """The model's bullet list right under the Main GO line repeating its terms ("- [hemolysis ...](/go/...)")."""
     lines = text.split("\n")
@@ -2277,6 +2290,9 @@ def _with_paper_status(db: Session, response: ChatResponse, question: str) -> Ch
 
     reply = re.sub(r"\[([^\]\n]+)\]\(/reference/([^)\s]+)\)(?! \((?:preprint|not yet curated))", tag,
                    response.reply)
+    # On such a paper's line, "High Priority" is CGD's curation status, not a literature topic
+    reply = "\n".join(re.sub(r"\bHigh Priority\b", "none yet (awaiting curation)", line)
+                      if "not yet curated)" in line else line for line in reply.split("\n"))
     if CURATED_QUESTION_RE.search(question):
         lines = reply.split("\n")
         flagged = [i for i, line in enumerate(lines) if (m := PAPER_LINE_RE.match(line)) and m.group(1) in status]

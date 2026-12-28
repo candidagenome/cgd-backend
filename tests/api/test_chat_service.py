@@ -3088,7 +3088,7 @@ def test_preprints_and_triaged_papers_are_tagged_and_listed_last(monkeypatch):
                                           "What are the most recent papers curated for NDT80?").reply
     assert out == ("**Most recent papers:**\n- Curated title [Chen et al. 2026](/reference/CAL1) - topics: Regulatory "
                    "Role.\n- Preprint title [Sharma et al. 2026](/reference/CAL2) (preprint, not yet curated) - "
-                   "topics: High Priority.\n\nCGD's description.")
+                   "topics: none yet (awaiting curation).\n\nCGD's description.")
 
 
 def test_blast_genome_question_gets_the_tools_genome_list(monkeypatch):
@@ -3106,3 +3106,9 @@ def test_blast_genome_question_gets_the_tools_genome_list(monkeypatch):
             "SC5314 (Assembly 22); Candida auris B8441. Earlier assemblies: Candida albicans SC5314 (Assembly 21).") \
         in out
     assert out.index("**Genomes") < out.index("The [help page]")
+
+
+def test_stub_net_keeps_a_heading_ending_in_a_species_name():
+    heading = "**Recent papers for NDT80 (C. albicans)**\n\n| Year |"
+    assert chat_service._drop_trailing_stubs(heading) == heading
+    assert chat_service._drop_trailing_stubs("Cph1 is required. Its\n\nNext.") == "Cph1 is required.\n\nNext."
