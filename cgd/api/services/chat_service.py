@@ -17,7 +17,7 @@ import math
 import os
 import re
 import time
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -1694,6 +1694,7 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     response = _with_second_list(db, response, history[-1].content)
     response = _with_conservation(db, response, history[-1].content)
     response = _with_qualifier_evidence(db, response, history[-1].content)
+    response = _with_gene_phenotypes(db, response, history[-1].content)
     reply = _drop_repeated_systematic_line(response.reply)
     if not any(t.name == "get_gene" for t in response.tools_used):
         # No gene description behind the answer: its "CGD's description cites:" line lists pages, not papers
@@ -1705,6 +1706,85 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     if cache_key and response.reply not in (NO_ANSWER, UNFINISHED):
         answer_cache.set(cache_key, response, settings.chat_cache_seconds)
     return response
+
+
+# "What phenotypes have been reported for efg1 null mutants, and in which strain backgrounds?": the annotations
+# themselves, written by the server (the model said all were in SC5314 and mixed other mutant types into the list)
+GENE_PHENOTYPES_RE = re.compile(r"\bphenotypes?\b", re.IGNORECASE)
+LOOSE_GENE_RE = re.compile(r"\b([A-Za-z]{2,5}\d{1,3}[A-Za-z]?|[A-Za-z]\d_\d{5}[CW]_[AB])\b")
+NULL_WORDS_RE = re.compile(r"\b(?:null|delet\w*|knock[- ]?outs?|homozygous)\b", re.IGNORECASE)
+MAX_PHENOTYPE_LINES = 25
+
+
+def _with_gene_phenotypes(db: Session, response: ChatResponse, question: str) -> ChatResponse:
+    """
+    A question about one gene's mutant phenotypes: each phenotype (observable and direction) of the mutant type
+    asked for, with its annotation count, strain backgrounds and conditions or chemicals as CGD records them, a line
+    of strain backgrounds, and the Phenotype tab. The model's opening, Main GO line and description papers stay.
+    """
+    if not GENE_PHENOTYPES_RE.search(question) or not any(t.name == "get_phenotypes" for t in response.tools_used):
+        return response
+    names = [n.upper() for n in LOOSE_GENE_RE.findall(question) if not STRAIN_NAME_RE.fullmatch(n)]
+    if not names:
+        return response
+    try:
+        results, gene = chat_tools._per_gene(db, chat_tools.locus_service.get_locus_phenotype_details, names[0], None)
+    except Exception as exc:  # the model's answer stands
+        logger.warning("chat: no phenotype list for %s: %s", names[0], exc)
+        return response
+    if not results:
+        return response
+    org = next((o for o in results if o.startswith("Candida albicans")), next(iter(results)))
+    asked = "null" if NULL_WORDS_RE.search(question) else next(
+        (m for m in chat_tools.MUTANT_TYPES[1:] if m in question.lower()), None)
+    annotations = [a for a in results[org].get("annotations") or []
+                   if asked is None or (a.get("mutant_type") or "").lower() == asked]
+    if not annotations:
+        return response
+    groups: dict = {}
+    strains: Counter = Counter()
+    for ann in annotations:
+        key = (ann["phenotype"]["display_name"], ann.get("qualifier"), ann.get("mutant_type"))
+        group = groups.setdefault(key, {"n": 0, "strains": Counter(), "conditions": set(), "chemicals": set()})
+        group["n"] += 1
+        strain = ann.get("strain") or "Not recorded"
+        group["strains"][strain] += 1
+        strains[strain] += 1
+        for detail in ann.get("details") or []:
+            if detail.get("property_type") in ("Condition", "virulence_model") and detail.get("property_value"):
+                group["conditions"].add(detail["property_value"])
+        group["chemicals"].update(c["property_value"] for c in ann.get("chemicals") or [] if c.get("property_value"))
+
+    def strain_list(counter: Counter) -> str:
+        known = [f"{s} ({n})" for s, n in counter.most_common() if s != "Not recorded"]
+        missing = counter.get("Not recorded")
+        return ", ".join(known + ([f"not recorded ({missing})"] if missing else []))
+
+    lines = []
+    for (observable, qualifier, mutant), g in sorted(groups.items(), key=lambda kv: -kv[1]["n"])[:MAX_PHENOTYPE_LINES]:
+        label = f"{observable}: {qualifier}" if qualifier else observable
+        extra = [f"strains: {strain_list(g['strains'])}"]
+        if g["chemicals"]:
+            extra.append("chemicals: " + ", ".join(sorted(g["chemicals"])[:6]))
+        if g["conditions"]:
+            shown = sorted(g["conditions"])
+            more_conditions = f" (and {len(shown) - 3} more)" if len(shown) > 3 else ""
+            extra.append("conditions: " + "; ".join(shown[:3]) + more_conditions)
+        count = f"{g['n']} annotation{'s' if g['n'] != 1 else ''}"
+        lines.append(f"- **{label}** ({'' if asked else mutant + '; '}{count}); " + "; ".join(extra))
+    more = len(groups) - MAX_PHENOTYPE_LINES
+    tab = f"/locus/{gene}?tab=phenotype"
+    mutants = f"{asked} mutants" if asked else "mutants"
+    head = (f"CGD has {len(annotations):,} curated phenotype annotations for **{gene}** {mutants} "
+            f"({len(groups)} phenotype{'s' if len(groups) != 1 else ''}). Strain backgrounds: {strain_list(strains)}.")
+    tail = (f"{more} more phenotypes are on the [Phenotype tab]({tab})." if more > 0
+            else f"All annotations, with their papers, are on the [Phenotype tab]({tab}).")
+    body = "\n".join(lines) + "\n\n" + tail
+    paragraphs = response.reply.split("\n\n")
+    opening = paragraphs[0] if not re.search(r"phenotyp|strain", paragraphs[0], re.IGNORECASE) else ""
+    kept = [p for p in paragraphs[1:] if p.lstrip("*").startswith(("Main GO", "CGD"))]
+    reply = "\n\n".join([p for p in (opening, head, body) if p] + kept)
+    return response.model_copy(update={"reply": reply})
 
 
 # "Is EFG1 a verified or uncharacterized ORF, and what evidence supports that?": CGD's rule and the gene's own
@@ -2521,6 +2601,12 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
         for i, call in enumerate(calls):
             name = call.get("function", {}).get("name", "")
             args = _parse_arguments(call.get("function", {}).get("arguments"))
+            if name == "genes_with_phenotype" and not args.get("chemical"):
+                asked = chat_tools.phenotype_terms(db, question, args.get("organism"))
+                if asked and asked.get("chemical"):
+                    # "decrease resistance to fluconazole": CGD's observable plus the drug as its chemical
+                    args.update({"observable": "resistance to chemicals", "chemical": asked["chemical"],
+                                 "qualifier": args.get("qualifier") or asked["qualifier"]})
             if (isinstance(args.get("gene"), str) and args.get("organism")
                     and ALBICANS_NAME_RE.fullmatch(args["gene"].strip())):
                 args["organism"] = "albicans"  # C1_00010W_A or orf19.610 is C. albicans (the model asked C. auris)

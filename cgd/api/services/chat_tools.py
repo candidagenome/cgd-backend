@@ -1591,6 +1591,15 @@ def phenotype_terms(db: Session, question: str, organism: Optional[str] = None) 
                    .join(Feature, Feature.feature_no == PhenoAnnotation.feature_no)
                    .filter(Feature.organism_no == organism_no).all() if o]
     asked = question.lower()
+    chemical = chemical_in(db, question) if re.search(r"resist|sensitiv|susceptib|toleran", asked) else None
+    if chemical:
+        # "decrease resistance to fluconazole", "sensitive to caspofungin": resistance to chemicals + the chemical
+        sensitive = re.search(r"\b(?:hyper)?sensitiv\w*|\bsusceptib\w*", asked)
+        qualifier = "decreased" if sensitive else next(
+            (q for q, pattern in PHENOTYPE_QUALIFIERS if re.search(pattern, asked)), None)
+        mutant = next((m for m in MUTANT_TYPES[1:] if m in asked), "null")
+        return {"observable": "resistance to chemicals", "chemical": chemical, "qualifier": qualifier,
+                "mutant_type": mutant, **({"organism": organism} if organism else {})}
     named = [o for o in observables
              if all(_stem(w) in asked for w in re.findall(r"[a-z0-9]+", o) if len(w) > 2)
              and re.findall(r"[a-z0-9]{3,}", o)]
@@ -1603,11 +1612,33 @@ def phenotype_terms(db: Session, question: str, organism: Optional[str] = None) 
             **({"organism": organism} if organism else {})}
 
 
+CHEMICAL_PROPERTY_TYPES = ("chebi_ontology", "Chemical_pending")
+_chemical_names: dict = {}
+
+
+def chemical_names(db: Session) -> set[str]:
+    """The chemicals CGD's phenotype annotations name (fluconazole, caspofungin, ...), lower case; cached."""
+    if not _chemical_names or time.time() - _chemical_names["at"] > 3600:
+        names = {v.lower() for (v,) in db.query(ExptProperty.property_value).distinct()
+                 .filter(ExptProperty.property_type.in_(CHEMICAL_PROPERTY_TYPES)).all() if v and len(v) > 2}
+        _chemical_names.update({"names": names, "at": time.time()})
+    return _chemical_names["names"]
+
+
+def chemical_in(db: Session, text: str) -> Optional[str]:
+    """The longest chemical from CGD's phenotype annotations named in ``text`` (as whole words)."""
+    lowered = text.lower()
+    found = [c for c in chemical_names(db) if re.search(rf"(?<![\w-]){re.escape(c)}(?![\w-])", lowered)]
+    return max(found, key=len) if found else None
+
+
 def genes_with_phenotype(db: Session, observable: str, qualifier: Optional[str] = None,
-                         mutant_type: str = "null", organism: Optional[str] = None, limit: int = 15) -> dict:
+                         mutant_type: str = "null", organism: Optional[str] = None, limit: int = 15,
+                         chemical: Optional[str] = None) -> dict:
     """
     Genes of one species with a curated mutant phenotype (default C. albicans null mutants): e.g. observable
-    'virulence', qualifier 'decreased'. Most annotations first, then the most-studied.
+    'virulence', qualifier 'decreased'; for drugs, observable 'resistance to chemicals' and the ``chemical``
+    (fluconazole). Most annotations first, then the most-studied.
     """
     organism_no = _organism_no(organism)
     if organism_no is None:
@@ -1616,11 +1647,21 @@ def genes_with_phenotype(db: Session, observable: str, qualifier: Optional[str] 
     mutant_type = (mutant_type or "null").strip().lower()
     if not observable:
         return {"error": "Give an observable, e.g. virulence, hyphal growth or resistance to chemicals."}
-    query = (db.query(PhenoAnnotation.feature_no, func.count(PhenoAnnotation.pheno_annotation_no))
+    # "resistance to fluconazole": CGD records the drug as the chemical of "resistance to chemicals"
+    named = re.fullmatch(r"(?:resistance|sensitivity|susceptibility) to (.+)", observable)
+    if named and named.group(1) != "chemicals" and named.group(1) in chemical_names(db):
+        observable, chemical = "resistance to chemicals", chemical or named.group(1)
+    chemical = (chemical or "").strip().lower() or None
+    query = (db.query(PhenoAnnotation.feature_no, func.count(func.distinct(PhenoAnnotation.pheno_annotation_no)))
              .join(Phenotype, Phenotype.phenotype_no == PhenoAnnotation.phenotype_no)
              .join(Feature, Feature.feature_no == PhenoAnnotation.feature_no)
              .filter(Feature.organism_no == organism_no, func.lower(Phenotype.observable) == observable,
                      func.lower(Phenotype.mutant_type) == mutant_type))
+    if chemical:
+        query = (query.join(ExptExptprop, ExptExptprop.experiment_no == PhenoAnnotation.experiment_no)
+                 .join(ExptProperty, ExptProperty.expt_property_no == ExptExptprop.expt_property_no)
+                 .filter(ExptProperty.property_type.in_(CHEMICAL_PROPERTY_TYPES),
+                         func.lower(ExptProperty.property_value) == chemical))
     if qualifier:
         query = query.filter(func.lower(Phenotype.qualifier) == qualifier.strip().lower())
     else:
@@ -1629,8 +1670,9 @@ def genes_with_phenotype(db: Session, observable: str, qualifier: Optional[str] 
     counts = dict(query.group_by(PhenoAnnotation.feature_no).all())
     organism_name = db.query(Organism.organism_name).filter(Organism.organism_no == organism_no).scalar()
     species = " ".join((organism_name or "").split()[:2])
-    change = (f"{qualifier.lower()} {observable}" if qualifier
-              else f"altered {observable} (decreased, increased, absent or abnormal)")
+    shown_observable = f"resistance to {chemical}" if chemical else observable
+    change = (f"{qualifier.lower()} {shown_observable}" if qualifier
+              else f"altered {shown_observable} (decreased, increased, absent or abnormal)")
     if not counts:
         return {"organism": organism_name, "gene_count": 0,
                 "message": f"No {species} {mutant_type} mutants with {change} in CGD's phenotype annotations."}
@@ -1661,7 +1703,8 @@ def genes_with_phenotype(db: Session, observable: str, qualifier: Optional[str] 
             for f in ranked[:EXAMPLE_GENES]]})
     return _with_tables(_fit_genes({
         "organism": organism_name, "observable": observable, "qualifier": qualifier, "mutant_type": mutant_type,
-        "gene_count": total, "opening": opening, "examples_intro": intro,
+        **({"chemical": chemical} if chemical else {}), "gene_count": total, "opening": opening,
+        "examples_intro": intro,
         "search": "Curated mutant phenotype annotations; a gene may have other phenotypes for the same observable "
                   "under other conditions.",
         "genes": [{"gene": f.gene_name or f.feature_name, "systematic_name": f.feature_name,
@@ -1752,6 +1795,8 @@ TOOLS: dict[str, tuple[Callable, dict]] = {
             "observable": {"type": "string", "description": "e.g. virulence, hyphal growth, biofilm formation"},
             "qualifier": {"type": "string", "description": "decreased, increased, absent or abnormal"},
             "mutant_type": {"type": "string", "description": "null (default), overexpression, conditional..."},
+            "chemical": {"type": "string", "description": "for observable 'resistance to chemicals': the drug or "
+                                                          "chemical tested, e.g. fluconazole"},
             "organism": SPECIES_ARG},
             "required": ["observable"]},
     }),

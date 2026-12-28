@@ -2836,3 +2836,51 @@ def test_genetic_code_question_quotes_the_help_pages(monkeypatch):
         "al., 1989; Santos and Tuite, 1995.\n"
         "- **[Genetic Code Tables](/help/code-tables)**: C. albicans uses translation table 12.")
     assert chat_service._answer_genetic_code(None, "How many CUG codons does ALS3 have?") is None
+
+
+def test_resistance_to_a_drug_maps_to_resistance_to_chemicals(monkeypatch):
+    monkeypatch.setattr(chat_tools, "chemical_names", lambda db: {"fluconazole", "caspofungin", "amphotericin b"})
+
+    class Q:
+        def query(self, *a):
+            return self
+
+        def __getattr__(self, name):
+            return lambda *a, **k: self
+
+        def all(self):
+            return [("resistance to chemicals",), ("virulence",)]
+
+    monkeypatch.setattr(chat_tools, "_organism_no", lambda o: 1)
+    terms = chat_tools.phenotype_terms(Q(), "Which gene deletions decrease resistance to fluconazole?")
+    assert terms == {"observable": "resistance to chemicals", "chemical": "fluconazole", "qualifier": "decreased",
+                     "mutant_type": "null"}
+    sensitive = chat_tools.phenotype_terms(Q(), "Which mutants are hypersensitive to amphotericin B?")
+    assert sensitive["chemical"] == "amphotericin b" and sensitive["qualifier"] == "decreased"
+
+
+def test_gene_phenotypes_are_listed_from_the_annotations(monkeypatch):
+    from cgd.schemas.chat_schema import ChatResponse, ToolUse as TU
+    anns = [{"phenotype": {"display_name": "virulence"}, "qualifier": "decreased", "mutant_type": "null",
+             "strain": "SC5314", "chemicals": [], "details": [{"property_type": "virulence_model",
+                                                               "property_value": "Galleria"}]},
+            {"phenotype": {"display_name": "virulence"}, "qualifier": "decreased", "mutant_type": "null",
+             "strain": None, "chemicals": [], "details": []},
+            {"phenotype": {"display_name": "resistance to chemicals"}, "qualifier": "decreased", "mutant_type": "null",
+             "strain": "SN152", "chemicals": [{"property_value": "fluconazole"}], "details": []},
+            {"phenotype": {"display_name": "viable"}, "qualifier": None, "mutant_type": "overexpression",
+             "strain": "SC5314", "chemicals": [], "details": []}]
+    monkeypatch.setattr(chat_tools, "_per_gene", lambda db, f, g, o: ({"Candida albicans SC5314": {
+        "annotations": anns}}, "EFG1"))
+    reply = ("EFG1 (CR_07890W_A) is a **Verified** ORF.\n\n**Phenotypes (strain SC5314)**\n- viable\n\nAll from "
+             "SC5314.\n\n**Main GO processes:** x.\n\nCGD's description cites: [Lin](/reference/CAL1).")
+    response = ChatResponse(reply=reply, model="m", tools_used=[TU(name="get_phenotypes", arguments={"gene": "EFG1"})])
+    question = "What phenotypes are reported for efg1 null mutants?"
+    out = chat_service._with_gene_phenotypes(None, response, question).reply
+    assert out == (
+        "EFG1 (CR_07890W_A) is a **Verified** ORF.\n\nCGD has 3 curated phenotype annotations for **EFG1** null "
+        "mutants (2 phenotypes). Strain backgrounds: SC5314 (1), SN152 (1), not recorded (1).\n\n"
+        "- **virulence: decreased** (2 annotations); strains: SC5314 (1), not recorded (1); conditions: Galleria\n"
+        "- **resistance to chemicals: decreased** (1 annotation); strains: SN152 (1); chemicals: fluconazole\n\n"
+        "All annotations, with their papers, are on the [Phenotype tab](/locus/EFG1?tab=phenotype).\n\n"
+        "**Main GO processes:** x.\n\nCGD's description cites: [Lin](/reference/CAL1).")
