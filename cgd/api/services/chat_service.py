@@ -1975,6 +1975,9 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     response = _with_paper_status(db, response, history[-1].content)
     response = _with_blast_genomes(response, history[-1].content)
     reply = re.sub(r"\s*\(\s*link\s*:\s*(?=\[)", " (", response.reply)  # "resistance(link:[Barker ...](...))"
+    # "the NDT80 literature page ([NDT80](/locus/NDT80))": the link goes to the gene's Literature tab
+    reply = re.sub(r"(literature (?:page|tab)[^\n\[]{0,20}\[[^\]\n]+\]\(/locus/[^)?\s]+)\)", r"\1?tab=literature)",
+                   reply, flags=re.IGNORECASE)
     # A stub left at a paragraph's end after a cleanup dropped the rest of its sentence ("... responses. Its")
     reply = _drop_trailing_stubs(reply)
     # A paper link labelled with a gene name ("STE12 (YHR084W) /[STE12](/reference/CAL0081944)") points to a paper,
@@ -2290,6 +2293,9 @@ def _with_paper_status(db: Session, response: ChatResponse, question: str) -> Ch
 
     reply = re.sub(r"\[([^\]\n]+)\]\(/reference/([^)\s]+)\)(?! \((?:preprint|not yet curated))", tag,
                    response.reply)
+    # Inside the model's own brackets the tag joins them: "(Do et al. 2026 (not yet curated))" -> "(...; not yet ...)"
+    reply = re.sub(r"(\(\[[^\]\n]+\]\(/reference/[^)\s]+\)) \(((?:preprint, )?(?:preprint|not yet curated))\)\)",
+                   r"\1; \2)", reply)
     # On such a paper's line, "High Priority" is CGD's curation status, not a literature topic
     reply = "\n".join(re.sub(r"\bHigh Priority\b", "none yet (awaiting curation)", line)
                       if "not yet curated)" in line else line for line in reply.split("\n"))

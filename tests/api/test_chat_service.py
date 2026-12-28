@@ -3112,3 +3112,15 @@ def test_stub_net_keeps_a_heading_ending_in_a_species_name():
     heading = "**Recent papers for NDT80 (C. albicans)**\n\n| Year |"
     assert chat_service._drop_trailing_stubs(heading) == heading
     assert chat_service._drop_trailing_stubs("Cph1 is required. Its\n\nNext.") == "Cph1 is required.\n\nNext."
+
+
+def test_tag_inside_model_brackets_and_literature_page_link(monkeypatch):
+    from cgd.schemas.chat_schema import ChatResponse
+    monkeypatch.setattr(chat_tools, "reference_status", lambda db, ids: {"CAL2": {"triage"}})
+    reply = "- Do et al. title. ([Do et al. 2026, PMID 4](/reference/CAL2))"
+    out = chat_service._with_paper_status(None, ChatResponse(reply=reply, model="m"), "Recent NDT80 papers?").reply
+    assert out == "- Do et al. title. ([Do et al. 2026, PMID 4](/reference/CAL2); not yet curated)"
+    text = "These papers are listed on the NDT80 literature page ([NDT80](/locus/NDT80))."
+    fixed = re.sub(r"(literature (?:page|tab)[^\n\[]{0,20}\[[^\]\n]+\]\(/locus/[^)?\s]+)\)", r"\1?tab=literature)",
+                   text, flags=re.IGNORECASE)
+    assert fixed == "These papers are listed on the NDT80 literature page ([NDT80](/locus/NDT80?tab=literature))."
