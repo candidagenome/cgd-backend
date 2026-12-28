@@ -1600,20 +1600,23 @@ def _with_qualifier_evidence(db: Session, response: ChatResponse, question: str)
                     f"evidence code; see its [GO tab]({go_tab}).")
     block = f"**How CGD assigns {qualifier}:** {rule[0]} ([CGD help]({rule[1]}))"
     block += f"\n\n{evidence}" if evidence else ""
-    paragraphs = response.reply.split("\n\n")
-    kept = [p for p in paragraphs[1:]
-            if not QUALIFIER_CLAIM_RE.search(p) or p.lstrip("*").startswith(("Main GO", "CGD"))]
-    opening = paragraphs[0]
-    if QUALIFIER_CLAIM_RE.search(opening) or not opening.strip():
-        # The model's own qualifier sentence ("Dubious ..., meaning it is ... considered uncharacterized"): CGD's
-        species = org.split()
-        label = f"*{' '.join(species[:2])}* {' '.join(species[2:])}".strip()
-        shown = name if name == gene.get("systematic_name") or not gene.get("systematic_name") \
-            else f"{name} ({gene['systematic_name']})"
-        article = "an" if qualifier[:1] in "AEIOU" else "a"
-        opening = f"**{shown}** is {article} **{qualifier}** ORF in {label}."
-    kept = [opening] + kept
-    reply = "\n\n".join([kept[0], block] + kept[1:])
+    # The whole answer is the server's: the model listed the description's papers with summaries of its own, as
+    # if they were the evidence. CGD's Main GO line comes from the lookup; the description and its papers from
+    # the gene record.
+    species = org.split()
+    label = f"*{' '.join(species[:2])}* {' '.join(species[2:])}".strip()
+    shown = name if name == gene.get("systematic_name") or not gene.get("systematic_name") \
+        else f"{name} ({gene['systematic_name']})"
+    article = "an" if qualifier[:1] in "AEIOU" else "a"
+    parts = [f"**{shown}** is {article} **{qualifier}** ORF in {label}.", block]
+    if gene.get("description"):
+        parts.append(f"CGD's description: {gene['description']}")
+    if go.get("main_go_processes"):
+        parts.append(go["main_go_processes"])
+    refs = gene.get("description_references") or []
+    if refs:
+        parts.append("CGD's description cites: " + ", ".join(f"[{r['label']}]({r['link']})" for r in refs[:2]) + ".")
+    reply = "\n\n".join(parts)
     sources = list(response.sources)
     if not any(src.link == rule[1].split("#")[0] for src in sources):
         sources.append(Source(label="CGD help: ORF classification", link=rule[1].split("#")[0]))

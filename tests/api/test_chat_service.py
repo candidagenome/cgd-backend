@@ -2700,9 +2700,11 @@ def test_allele_concept_question_quotes_the_help_pages(monkeypatch):
 def test_qualifier_question_gets_cgds_rule_and_experimental_go(monkeypatch):
     from cgd.schemas.chat_schema import ChatResponse
     monkeypatch.setattr(chat_tools, "get_gene", lambda db, g, o=None: {"Candida albicans SC5314": {
-        "gene_name": "EFG1", "systematic_name": "CR_07890W_A", "qualifier": "Verified", "link": "/locus/EFG1"}})
+        "gene_name": "EFG1", "systematic_name": "CR_07890W_A", "qualifier": "Verified", "link": "/locus/EFG1",
+        "description": "bHLH transcription factor",
+        "description_references": [{"label": "Lin et al. 2013, PMID 23637598", "link": "/reference/CAL1"}]}})
     monkeypatch.setattr(chat_tools, "get_go_annotations", lambda db, g, o=None: {"Candida albicans SC5314": {
-        "go_page": "/locus/EFG1?tab=go",
+        "go_page": "/locus/EFG1?tab=go", "main_go_processes": "**Main GO processes:** x.",
         "biological_process": [{"term": "phenotypic switching", "link": "/go/GO:1", "evidence": ["IGI", "IMP"]},
                                {"term": "growth", "link": "/go/GO:2", "evidence": ["IEA"]}],
         "molecular_function": [{"term": "DNA binding", "link": "/go/GO:3", "evidence": ["IDA", "ISS"]}]}})
@@ -2710,8 +2712,8 @@ def test_qualifier_question_gets_cgds_rule_and_experimental_go(monkeypatch):
         "path": "/help/feature-search", "section": "Properties", "anchor": "props",
         "text": "ORFs are labeled as Verified if there is experimental characterization (curated GO terms with "
                 "experimental evidence codes)."}], {}))
-    reply = ("EFG1 (CR_07890W_A) is a **Verified** ORF.\n\nIts verification is based on the studies Lin et al.\n\n"
-             "**Main GO processes:** x.\n\nCGD's description cites: [Lin](/reference/CAL1).")
+    reply = ("EFG1 (CR_07890W_A) is a **Verified** ORF.\n\n- [Lin et al. 2013](/reference/CAL1) - functional "
+             "analysis of EFG1.\n\n**References:** [Lin](/reference/CAL1).")
     out = chat_service._with_qualifier_evidence(None, ChatResponse(reply=reply, model="m"),
                                                 "Is EFG1 a verified or uncharacterized ORF, and what evidence?").reply
     assert out == (
@@ -2720,8 +2722,8 @@ def test_qualifier_question_gets_cgds_rule_and_experimental_go(monkeypatch):
         "there is experimental characterization (curated GO terms with experimental evidence codes). ([CGD help]"
         "(/help/feature-search#props))\n\n**EFG1's experimental GO evidence:** 2 of its 3 GO terms have experimental "
         "evidence codes, such as [phenotypic switching](/go/GO:1) (IGI, IMP), [DNA binding](/go/GO:3) (IDA); all are "
-        "on its [GO tab](/locus/EFG1?tab=go).\n\n**Main GO processes:** x.\n\nCGD's description cites: "
-        "[Lin](/reference/CAL1).")
+        "on its [GO tab](/locus/EFG1?tab=go).\n\nCGD's description: bHLH transcription factor\n\n**Main GO "
+        "processes:** x.\n\nCGD's description cites: [Lin et al. 2013, PMID 23637598](/reference/CAL1).")
 
 
 def test_repeated_systematic_name_line_is_dropped():
@@ -2743,5 +2745,4 @@ def test_dubious_gene_gets_cgds_rule_without_go_evidence(monkeypatch):
     out = chat_service._with_qualifier_evidence(None, ChatResponse(reply=reply, model="m"),
                                                 "Is C1_00010W_A verified or uncharacterized?").reply
     assert out == ("**C1_00010W_A** is a **Dubious** ORF in *Candida albicans* SC5314.\n\n**How CGD assigns "
-                   "Dubious:** Dubious genes are unlikely to encode a product. ([CGD help](/help/locus))\n\n"
-                   "See: [C1_00010W_A](/locus/x).")
+                   "Dubious:** Dubious genes are unlikely to encode a product. ([CGD help](/help/locus))")
