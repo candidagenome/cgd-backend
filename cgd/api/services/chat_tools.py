@@ -407,6 +407,24 @@ TF_DESCRIPTION_RE = re.compile(r"transcription(?:al)? (?:factor|activator|repres
 TF_WHICH = "genes whose CGD description calls them transcription factors or names a transcription factor family"
 
 
+SHORT_WORD = 3  # keywords this short ("als", "sap") match whole words only, not inside "antifungals"
+
+
+def _headline_mentions(word: str):
+    """SQL condition: a gene description contains the keyword (a short one as a whole word)."""
+    if len(word) > SHORT_WORD:
+        return func.lower(Feature.headline).like(f"%{word}%")
+    return func.regexp_like(func.lower(Feature.headline), f"(^|[^a-z0-9]){re.escape(word)}([^a-z0-9]|$)")
+
+
+def _mentions(word: str, text: Optional[str]) -> bool:
+    """The same test in Python."""
+    text = (text or "").lower()
+    if len(word) > SHORT_WORD:
+        return word in text
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(word)}(?![a-z0-9])", text))
+
+
 def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit: int = 15,
                transcription_factors: bool = False) -> dict:
     """
@@ -436,14 +454,14 @@ def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit
                 .filter(Feature.organism_no == organism_no, Feature.feature_type == "ORF",
                         ~func.upper(Feature.feature_name).like("ORF19.%"),
                         ~func.upper(Feature.feature_name).like("ORF21.%"),
-                        or_(*[func.lower(Feature.headline).like(f"%{w}%") for w in stems])))
+                        or_(*[_headline_mentions(w) for w in stems])))
     if transcription_factors:
         all_matches = matching.count()
         matching = matching.filter(or_(*[func.lower(Feature.headline).like(p) for p in TF_LIKE_PATTERNS]))
     rows = matching.limit(FIND_GENES_MAX).all()
     total = matching.count() if len(rows) == FIND_GENES_MAX else len(rows)
     papers = _paper_counts(db, [r.feature_no for r in rows])
-    ranked = sorted(rows, key=lambda r: (-sum(w in (r.headline or "").lower() for w in stems),
+    ranked = sorted(rows, key=lambda r: (-sum(_mentions(w, r.headline) for w in stems),
                                          -papers.get(r.feature_no, 0), r.gene_name is None, r.gene_name or "",
                                          r.feature_name))
     organism_name = db.query(Organism.organism_name).filter(Organism.organism_no == organism_no).scalar()
@@ -461,8 +479,8 @@ def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit
                    f"{all_matches:,} genes whose CGD descriptions mention {' or '.join(words)}: {TF_WHICH}.")
     elif len(stems) > 1:
         # Any one word matches broadly ("resistance" alone: oxidative stress resistance): say how many have them all
-        every = (sum(all(w in (r.headline or "").lower() for w in stems) for r in rows) if total == len(rows)
-                 else matching.filter(and_(*[func.lower(Feature.headline).like(f"%{w}%") for w in stems])).count())
+        every = (sum(all(_mentions(w, r.headline) for w in stems) for r in rows) if total == len(rows)
+                 else matching.filter(and_(*[_headline_mentions(w) for w in stems])).count())
         them = "both" if len(stems) == 2 else "all of them"
         opening += (f"; {every:,} {'mentions' if every == 1 else 'mention'} {them}." if every
                     else f"; none mentions {them}.")
@@ -1332,7 +1350,11 @@ def get_go_term(db: Session, goid: str) -> dict:
 def _short_citation(citation: Optional[str]) -> str:
     """'Wang Q et al. (2025) Genome analysis...' -> 'Wang et al. 2025'."""
     m = re.match(r"\s*([A-Z][\w'-]+).*?\((\d{4})\)", citation or "")
-    return f"{m.group(1)} et al. {m.group(2)}" if m else (citation or "")
+    if not m:
+        return citation or ""
+    if re.fullmatch(r"[A-Z]{2,}", m.group(1)):  # an organisation, not an author: "CGD (2010)" -> "CGD 2010"
+        return f"{m.group(1)} {m.group(2)}"
+    return f"{m.group(1)} et al. {m.group(2)}"
 
 
 def orthologs_in(db: Session, feature_names: list[str], species: str) -> tuple[Optional[str], dict[str, str]]:

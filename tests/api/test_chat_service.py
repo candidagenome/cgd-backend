@@ -2997,3 +2997,37 @@ def test_model_answer_after_main_go_moves_up():
 def test_amino_acid_substitutions_are_not_a_sequence_question():
     assert not chat_service.SEQUENCE_QUESTION_RE.search("Which ERG11 amino acid substitutions cause resistance?")
     assert chat_service.SEQUENCE_QUESTION_RE.search("How many amino acids is ERG11?")
+
+
+def test_ortholog_question_is_answered_from_cgds_ortholog_data(monkeypatch):
+    monkeypatch.setattr(chat_tools, "get_orthologs", lambda db, g, o=None: {"Candida albicans SC5314": {
+        "homology_page": "/locus/TAC1?tab=homology", "orthologs": [
+            {"organism": "Candida glabrata CBS138", "id": "ZCF15/CAGL0F07909g", "source": "CGD", "status": "VERIFIED"},
+            {"organism": "Saccharomyces cerevisiae S288C", "id": "YOL089C", "source": "SGD", "status": None}]}})
+    monkeypatch.setattr(chat_tools, "get_gene", lambda db, g, o=None: {
+        "Candida glabrata CBS138": {"description": "Putative zinc finger transcription factor"}})
+    reply = chat_service._answer_orthologs(None, "What are the orthologs of TAC1 in C. glabrata and C. auris?").reply
+    assert "- *C. glabrata* CBS138: [ZCF15](/locus/CAGL0F07909g) (CAGL0F07909g), Verified - Putative zinc finger " \
+        "transcription factor" in reply
+    assert "- *C. auris*: no ortholog in CGD's ortholog data." in reply
+    assert chat_service._answer_orthologs(None, "Is TAC1's function conserved in its S. cerevisiae ortholog?") is None
+
+
+def test_short_family_words_match_whole_words():
+    assert not chat_tools._mentions("als", "target of azole antifungals")
+    assert chat_tools._mentions("als", "ALS family adhesin")
+    assert chat_tools._mentions("resist", "fluconazole resistance")
+
+
+def test_organisation_citations_have_no_et_al():
+    assert chat_tools._short_citation("CGD (2010) Ortholog-based annotation") == "CGD 2010"
+    assert chat_tools._short_citation("Wang Q, et al. (2025) Genome analysis") == "Wang et al. 2025"
+
+
+def test_title_and_pmid_citations_get_links(monkeypatch):
+    from cgd.schemas.chat_schema import ChatResponse
+    monkeypatch.setattr(chat_tools, "references_by_pmid", lambda db, p: {7802635: ("CAL1", "Malathi et al. 1994")})
+    reply = "Papers: ACPR, a STE12 homologue from C. albicans, is a strong inducer (PMID 7802635)."
+    out = chat_service._with_pmid_links(None, ChatResponse(reply=reply, model="m")).reply
+    assert out == ("Papers: [ACPR, a STE12 homologue from C. albicans, is a strong inducer, PMID 7802635]"
+                   "(/reference/CAL1).")
