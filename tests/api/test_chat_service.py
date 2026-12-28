@@ -2822,7 +2822,8 @@ def test_genetic_code_question_quotes_the_help_pages(monkeypatch):
     sections = [{"path": "/pathogenic-yeast-comparison/species-comparisons", "section": "CUG codon usage",
                  "text": "Notes: Candida clade yeasts reassigned CUG from leucine to serine. References: Kawaguchi "
                          "et al., 1989 Santos and Tuite, 1995"},
-                {"path": "/help/code-tables", "section": "", "text": "C. albicans uses translation table 12."}]
+                {"path": "/help/code-tables", "section": "", "text": "C. albicans uses translation table 12. For a "
+                 "complete description of all the translation tables, see NCBI. The table below shows the codes."}]
     monkeypatch.setattr(chat_tools, "_help_sections", lambda: (sections, {}))
     monkeypatch.setattr(chat_tools, "site_pages", lambda: {
         "/pathogenic-yeast-comparison/species-comparisons": "Species Comparisons by Topic",

@@ -1254,6 +1254,8 @@ def _answer_genetic_code(db: Session, question: str) -> Optional[ChatResponse]:
                        and (sec.get("section") or "") == name and sec.get("anchor")), anchor)
         text = re.sub(r"^Notes:\s*", "", text.strip())
         body, _, refs = text.partition("References:")
+        # Stop before the page's pointers to its own table ("For a complete description ... The table below shows")
+        body = re.split(r"\s(?=For a complete description\b|The table below\b)", body.strip())[0]
         quoted = _sentences_upto(body.strip(), 1300)
         if refs.strip():
             # "Kawaguchi et al., 1989 Santos and Tuite, 1995" -> "Kawaguchi et al., 1989; Santos and Tuite, 1995"
