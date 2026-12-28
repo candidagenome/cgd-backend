@@ -1554,7 +1554,8 @@ def _drug_block(db: Session, gene: str, organism: Optional[str] = None,
             label2 = entry2.get("gene_name") or entry2["systematic_name"]
             if label2 != entry2["systematic_name"]:
                 label2 += f" ({entry2['systematic_name']})"
-            text += f" **In *C. {compare.lower()}*, {label2}:** {_drug_summary(db, entry2['systematic_name'])}"
+            # Plain bold: the page cannot show italics inside bold
+            text += f" **In C. {compare.lower()}, {label2}:** {_drug_summary(db, entry2['systematic_name'])}"
             tail = " The genes' phenotype tabs have the conditions and references."
     return text + tail
 
@@ -2023,8 +2024,9 @@ def _drop_main_go_bullets(text: str) -> str:
             continue
         shown = set(re.findall(r"\]\((/go/[^)\s]+)\)", line))
         j = i + 1
-        while j < len(lines) and re.fullmatch(r"\s*[-*\u2022]\s+\[[^\]]+\]\((/go/[^)\s]+)\)\.?\s*", lines[j]) \
-                and re.search(r"\((/go/[^)\s]+)\)", lines[j]).group(1) in shown:
+        # Each bullet names one of the line's terms ("- [hemolysis ...](/go/X)" or "- hemolysis ... [GO:X](/go/X)")
+        while j < len(lines) and re.match(r"\s*[-*\u2022]\s", lines[j]) \
+                and set(re.findall(r"\]\((/go/[^)\s]+)\)", lines[j])) & shown:
             j += 1
         del lines[i + 1:j]
         break

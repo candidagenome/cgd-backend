@@ -2950,7 +2950,7 @@ def test_drug_block_names_the_asked_gene_and_a_compared_species(monkeypatch):
     monkeypatch.setattr(chat_tools, "get_gene", gene)
     monkeypatch.setattr(chat_service, "_drug_summary", lambda db, n: f"{n} drugs.")
     assert chat_service._drug_block(None, "FKS1", None, "glabrata") == (
-        "**Chemicals in CGD's phenotype annotations for GSC1 (FKS1):** C1_02420C_A drugs. **In *C. glabrata*, FKS1 "
+        "**Chemicals in CGD's phenotype annotations for GSC1 (FKS1):** C1_02420C_A drugs. **In C. glabrata, FKS1 "
         "(CAGL0G01034g):** CAGL0G01034g drugs. The genes' phenotype tabs have the conditions and references.")
 
 
@@ -2959,3 +2959,6 @@ def test_main_go_bullets_repeating_the_line_go():
             "CGD's description cites: [R](/reference/A).")
     assert chat_service._drop_main_go_bullets(text) == (
         "**Main GO processes:** [a](/go/GO:1), [b](/go/GO:2).\n\nCGD's description cites: [R](/reference/A).")
+
+    worded = ("**Main GO processes:** [a](/go/GO:1).\n- symbiont-mediated cytolysis [GO:1](/go/GO:1)\n\nNext.")
+    assert chat_service._drop_main_go_bullets(worded) == "**Main GO processes:** [a](/go/GO:1).\n\nNext."
