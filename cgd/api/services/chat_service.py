@@ -1379,6 +1379,7 @@ RECENT_PAPERS_RE = re.compile(r"\b(?:recent|latest|newest|new)\b[^.?]*\b(?:paper
                               r"publications?|articles?)\b|\b(?:papers?|literature|references?|publications?)\b"
                               r"[^.?]*\b(?:recent|latest|newest)\b", re.IGNORECASE)
 RECENT_PAPERS_SHOWN = 8
+CURATED_PAPERS_SHOWN = 5
 
 
 def _answer_recent_papers(db: Session, question: str) -> Optional[ChatResponse]:
@@ -1391,7 +1392,9 @@ def _answer_recent_papers(db: Session, question: str) -> Optional[ChatResponse]:
         return None
     species = SPECIES_WORD_RE.search(question)
     organism = species.group(1).lower() if species else "albicans"
-    data = chat_tools.get_references(db, names[0], organism, limit=RECENT_PAPERS_SHOWN)
+    curated_question = bool(CURATED_QUESTION_RE.search(question))
+    # A question about curated papers looks further back, so the newest curated ones are found past uncurated ones
+    data = chat_tools.get_references(db, names[0], organism, limit=25 if curated_question else RECENT_PAPERS_SHOWN)
     org, entry = next(((k, v) for k, v in data.items() if isinstance(v, dict)), (None, None)) \
         if isinstance(data, dict) and not data.get("error") else (None, None)
     if not entry or not entry.get("recent_papers"):
@@ -1414,19 +1417,27 @@ def _answer_recent_papers(db: Session, question: str) -> Optional[ChatResponse]:
                 + (f" - {title}" if title else "") + f"\n  - {about}")
 
     curated = [p for p in papers if "triage" not in status.get(p["link"].rsplit("/", 1)[-1], set())]
-    pending = [p for p in papers if p not in curated]
     gene = names[0].upper()
     count = entry.get("reference_count") or len(papers)
     words = org.split() if org else []
-    label = f"*{words[0][0]}. {words[1]}*" if len(words) > 1 else ""
-    parts = [f"The {len(papers)} most recent of the {count:,} papers CGD links to **[{gene}](/locus/{gene})** "
-             f"{label}, newest first, with the literature topics curators assigned:".replace("  ", " ")]
-    if CURATED_QUESTION_RE.search(question) and pending:
-        parts.append("\n".join(item(p) for p in curated) if curated else "None of them is curated yet.")
-        parts.append("**Not yet curated** (triaged for curation; preprints are not used as references):\n"
-                     + "\n".join(item(p) for p in pending))
+    label = f" (*{words[0][0]}. {words[1]}*)" if len(words) > 1 else ""
+    gene_label = f"**[{gene}](/locus/{gene})**{label}"
+    if curated_question and curated:
+        shown = curated[:CURATED_PAPERS_SHOWN]
+        newest = int(shown[0].get("pmid") or 0)
+        newer = [p for p in papers if p not in curated and int(p.get("pmid") or 0) > newest]
+        parts = [f"The {len(shown)} most recent curated papers of the {count:,} CGD links to {gene_label}, newest "
+                 f"first, with the literature topics curators assigned:", "\n".join(item(p) for p in shown)]
+        if newer:
+            parts.append(f"**Newer, not yet curated** ({len(newer)}; triaged for curation; preprints are not used as "
+                         "references): " + "; ".join(
+                             f"[{chat_tools._short_citation(p.get('citation'))}, PMID {p['pmid']}]({p['link']})"
+                             + (" (preprint)" if "preprint" in status.get(p["link"].rsplit("/", 1)[-1], set())
+                                else "") for p in newer) + ".")
     else:
-        parts.append("\n".join(item(p) for p in papers))
+        papers = papers[:RECENT_PAPERS_SHOWN]
+        parts = [f"The {len(papers)} most recent of the {count:,} papers CGD links to {gene_label}, newest first, "
+                 f"with the literature topics curators assigned:", "\n".join(item(p) for p in papers)]
     parts.append(f"All {count:,} papers, with their topics, are on {gene}'s "
                  f"[Literature tab]({entry.get('literature_page') or f'/locus/{gene}?tab=literature'}).")
     go = chat_tools.get_go_annotations(db, gene, organism)

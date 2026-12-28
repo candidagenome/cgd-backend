@@ -3142,12 +3142,14 @@ def test_recent_papers_are_written_by_the_server(monkeypatch):
         {"label": "Lin et al. 2013, PMID 1", "link": "/reference/L"}]}})
     reply = chat_service._answer_recent_papers(None, "What are the most recent papers curated for NDT80?").reply
     assert reply == (
-        "The 2 most recent of the 72 papers CGD links to **[NDT80](/locus/NDT80)** *C. albicans*, newest first, with "
-        "the literature topics curators assigned:\n\n"
+        "The 1 most recent curated papers of the 72 CGD links to **[NDT80](/locus/NDT80)** (*C. albicans*), newest "
+        "first, with the literature topics curators assigned:\n\n"
         "- [Chen et al. 2026, PMID 2](/reference/C2) - Ndt80 copper stress. J Fungi\n  - Topics: Function/Process; "
-        "Regulatory Role\n\n**Not yet curated** (triaged for curation; preprints are not used as references):\n"
-        "- [Do et al. 2026, PMID 3](/reference/C3) (preprint) - Two Ume6 target gene classes. bioRxiv\n"
-        "  - not yet curated\n\nAll 72 papers, with their topics, are on NDT80's [Literature tab]"
-        "(/locus/NDT80?tab=literature).\n\n**Main GO** x.\n\nCGD's description cites: [Lin et al. 2013, PMID 1]"
-        "(/reference/L).")
+        "Regulatory Role\n\n**Newer, not yet curated** (1; triaged for curation; preprints are not used as "
+        "references): [Do et al. 2026, PMID 3](/reference/C3) (preprint).\n\nAll 72 papers, with their topics, are on "
+        "NDT80's [Literature tab](/locus/NDT80?tab=literature).\n\n**Main GO** x.\n\nCGD's description cites: "
+        "[Lin et al. 2013, PMID 1](/reference/L).")
+    recent = chat_service._answer_recent_papers(None, "What are the most recent papers on NDT80?").reply
+    assert recent.startswith("The 2 most recent of the 72 papers CGD links to **[NDT80](/locus/NDT80)** "
+                             "(*C. albicans*)")
     assert chat_service._answer_recent_papers(None, "Which papers describe NDT80 in biofilms?") is None
