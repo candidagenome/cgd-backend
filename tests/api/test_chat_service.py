@@ -3124,3 +3124,30 @@ def test_tag_inside_model_brackets_and_literature_page_link(monkeypatch):
     fixed = re.sub(r"(literature (?:page|tab)[^\n\[]{0,20}\[[^\]\n]+\]\(/locus/[^)?\s]+)\)", r"\1?tab=literature)",
                    text, flags=re.IGNORECASE)
     assert fixed == "These papers are listed on the NDT80 literature page ([NDT80](/locus/NDT80?tab=literature))."
+
+
+def test_recent_papers_are_written_by_the_server(monkeypatch):
+    monkeypatch.setattr(chat_tools, "get_references", lambda db, g, o=None, limit=10: {"Candida albicans SC5314": {
+        "literature_page": "/locus/NDT80?tab=literature", "reference_count": 72, "recent_papers": [
+            {"citation": "Do E, et al. (2026) Two Ume6 target gene classes. bioRxiv", "pmid": 3,
+             "link": "/reference/C3", "topics": ["High Priority"]},
+            {"citation": "Chen HY, et al. (2026) Ndt80 copper stress. J Fungi", "pmid": 2, "link": "/reference/C2",
+             "topics": ["Regulatory Role", "Function/Process"]}]}})
+    monkeypatch.setattr(chat_tools, "reference_status", lambda db, ids: {"C3": {"preprint", "triage"}})
+    monkeypatch.setattr(chat_tools, "reference_topics",
+                        lambda db, ids: {"C2": ["Function/Process", "Regulatory Role"]})
+    monkeypatch.setattr(chat_tools, "get_go_annotations",
+                        lambda *a, **k: {"x": {"main_go_processes": "**Main GO** x."}})
+    monkeypatch.setattr(chat_tools, "get_gene", lambda *a, **k: {"x": {"description_references": [
+        {"label": "Lin et al. 2013, PMID 1", "link": "/reference/L"}]}})
+    reply = chat_service._answer_recent_papers(None, "What are the most recent papers curated for NDT80?").reply
+    assert reply == (
+        "The 2 most recent of the 72 papers CGD links to **[NDT80](/locus/NDT80)** *C. albicans*, newest first, with "
+        "the literature topics curators assigned:\n\n"
+        "- [Chen et al. 2026, PMID 2](/reference/C2) - Ndt80 copper stress. J Fungi\n  - Topics: Function/Process; "
+        "Regulatory Role\n\n**Not yet curated** (triaged for curation; preprints are not used as references):\n"
+        "- [Do et al. 2026, PMID 3](/reference/C3) (preprint) - Two Ume6 target gene classes. bioRxiv\n"
+        "  - not yet curated\n\nAll 72 papers, with their topics, are on NDT80's [Literature tab]"
+        "(/locus/NDT80?tab=literature).\n\n**Main GO** x.\n\nCGD's description cites: [Lin et al. 2013, PMID 1]"
+        "(/reference/L).")
+    assert chat_service._answer_recent_papers(None, "Which papers describe NDT80 in biofilms?") is None

@@ -1373,6 +1373,78 @@ def _with_ortholog_block(db: Session, response: ChatResponse, question: str) -> 
     return response.model_copy(update={"reply": reply})
 
 
+# "What are the most recent papers curated for NDT80, and what topics do they cover?": CGD's references, written by the
+# server (the model laid the list out differently each time and showed the High Priority curation status as a topic)
+RECENT_PAPERS_RE = re.compile(r"\b(?:recent|latest|newest|new)\b[^.?]*\b(?:papers?|literature|references?|"
+                              r"publications?|articles?)\b|\b(?:papers?|literature|references?|publications?)\b"
+                              r"[^.?]*\b(?:recent|latest|newest)\b", re.IGNORECASE)
+RECENT_PAPERS_SHOWN = 8
+
+
+def _answer_recent_papers(db: Session, question: str) -> Optional[ChatResponse]:
+    """A gene's most recent papers in CGD, each with its literature topics (or "not yet curated") and preprints
+    marked; for a question about curated papers the curated ones first."""
+    if not RECENT_PAPERS_RE.search(question):
+        return None
+    names = [n for n in GENE_NAME_RE.findall(question) if not STRAIN_NAME_RE.fullmatch(n)]
+    if len(set(names)) != 1:
+        return None
+    species = SPECIES_WORD_RE.search(question)
+    organism = species.group(1).lower() if species else "albicans"
+    data = chat_tools.get_references(db, names[0], organism, limit=RECENT_PAPERS_SHOWN)
+    org, entry = next(((k, v) for k, v in data.items() if isinstance(v, dict)), (None, None)) \
+        if isinstance(data, dict) and not data.get("error") else (None, None)
+    if not entry or not entry.get("recent_papers"):
+        return None
+    papers = [p for p in entry["recent_papers"] if p.get("link")]
+    papers.sort(key=lambda p: int(p.get("pmid") or 0), reverse=True)  # newest first within a year
+    ids = [p["link"].rsplit("/", 1)[-1] for p in papers]
+    status = chat_tools.reference_status(db, ids)
+    topics_of = chat_tools.reference_topics(db, ids)
+
+    def item(p: dict) -> str:
+        ref_id = p["link"].rsplit("/", 1)[-1]
+        found = status.get(ref_id, set())
+        label = chat_tools._short_citation(p.get("citation")) + (f", PMID {p['pmid']}" if p.get("pmid") else "")
+        title = re.sub(r"^.*?\(\d{4}\)\s*", "", p.get("citation") or "").strip()
+        topics = topics_of.get(ref_id, [])
+        tags = [w for w, key in (("preprint", "preprint"),) if key in found]
+        about = "not yet curated" if "triage" in found or not topics else "Topics: " + "; ".join(topics)
+        return (f"- [{label}]({p['link']})" + (f" ({', '.join(tags)})" if tags else "")
+                + (f" - {title}" if title else "") + f"\n  - {about}")
+
+    curated = [p for p in papers if "triage" not in status.get(p["link"].rsplit("/", 1)[-1], set())]
+    pending = [p for p in papers if p not in curated]
+    gene = names[0].upper()
+    count = entry.get("reference_count") or len(papers)
+    words = org.split() if org else []
+    label = f"*{words[0][0]}. {words[1]}*" if len(words) > 1 else ""
+    parts = [f"The {len(papers)} most recent of the {count:,} papers CGD links to **[{gene}](/locus/{gene})** "
+             f"{label}, newest first, with the literature topics curators assigned:".replace("  ", " ")]
+    if CURATED_QUESTION_RE.search(question) and pending:
+        parts.append("\n".join(item(p) for p in curated) if curated else "None of them is curated yet.")
+        parts.append("**Not yet curated** (triaged for curation; preprints are not used as references):\n"
+                     + "\n".join(item(p) for p in pending))
+    else:
+        parts.append("\n".join(item(p) for p in papers))
+    parts.append(f"All {count:,} papers, with their topics, are on {gene}'s "
+                 f"[Literature tab]({entry.get('literature_page') or f'/locus/{gene}?tab=literature'}).")
+    go = chat_tools.get_go_annotations(db, gene, organism)
+    main = next((v.get("main_go_processes") for v in go.values() if isinstance(v, dict)
+                 and v.get("main_go_processes")), None) if isinstance(go, dict) and not go.get("error") else None
+    if main:
+        parts.append(main)
+    info = chat_tools.get_gene(db, gene, organism)
+    refs = next((v.get("description_references") for v in info.values() if isinstance(v, dict)), None) \
+        if isinstance(info, dict) and not info.get("error") else None
+    if refs:
+        parts.append("CGD's description cites: " + ", ".join(f"[{r['label']}]({r['link']})" for r in refs[:2]) + ".")
+    return ChatResponse(reply="\n\n".join(parts), model=settings.llm_model,
+                        tools_used=[ToolUse(name="get_references", arguments={"gene": gene})],
+                        sources=[Source(label=f"{gene} references ({count:,} papers)",
+                                        link=entry.get("literature_page"))])
+
+
 # "Which C. albicans gene families, such as ALS or SAP, are expanded relative to S. cerevisiae?": the genes CGD names
 # with each prefix and their S. cerevisiae orthologs (the description search matched "als" inside "antifungals")
 FAMILY_QUESTION_RE = re.compile(r"\bfamil(?:y|ies)\b", re.IGNORECASE)
@@ -1945,7 +2017,7 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     if tool_help:
         return _with_blast_genomes(tool_help, history[-1].content)
     for server_answer in (_answer_alleles_concept, _answer_genetic_code, _answer_old_name, _answer_orthologs,
-                          _answer_gene_family):
+                          _answer_gene_family, _answer_recent_papers):
         try:
             answered = server_answer(db, history[-1].content)
         except Exception as exc:  # the model answers instead

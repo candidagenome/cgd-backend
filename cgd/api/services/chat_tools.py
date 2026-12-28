@@ -1433,7 +1433,7 @@ def references_by_pmid(db: Session, pmids: list[int]) -> dict[int, tuple[str, st
     return {r.pubmed: (r.dbxref_id, f"{_short_citation(r.citation)}, PMID {r.pubmed}") for r in rows}
 
 
-PREPRINT_RE = re.compile(r"\b(?:bioRxiv|medRxiv|Research Square|preprints?)\b", re.IGNORECASE)
+PREPRINT_RE = re.compile(r"\b(?:bioRxiv|medRxiv|Research Square|Res Sq|preprints?)\b", re.IGNORECASE)
 TRIAGE_TOPIC = "high priority"
 
 
@@ -1465,6 +1465,22 @@ def reference_status(db: Session, dbxref_ids: list[str]) -> dict[str, set[str]]:
         if status:
             out[r.dbxref_id] = status
     return out
+
+
+def reference_topics(db: Session, dbxref_ids: list[str]) -> dict[str, list[str]]:
+    """CGD reference ID -> its literature topics only (a locus page's paper topics also list curation statuses such
+    as 'Basic, lit guide, GO, Pheno curation done')."""
+    ids = sorted({i for i in dbxref_ids if i})[:900]
+    if not ids:
+        return {}
+    rows = (db.query(Reference.dbxref_id, RefProperty.property_value)
+            .join(RefProperty, RefProperty.reference_no == Reference.reference_no)
+            .filter(Reference.dbxref_id.in_(ids), RefProperty.property_type == "literature_topic").all())
+    out = defaultdict(set)
+    for ref_id, value in rows:
+        if value and value.strip().lower() != TRIAGE_TOPIC:
+            out[ref_id].add(value.strip())
+    return {k: sorted(v) for k, v in out.items()}
 
 
 def reference_labels(db: Session, dbxref_ids: list[str]) -> dict[str, str]:
