@@ -3248,3 +3248,60 @@ def test_ortholog_block_drops_heading_fragment_and_repeated_homology_line(monkey
     out = chat_service._with_ortholog_block(None, ChatResponse(reply=reply, model="m"), question).reply
     assert out.startswith("**Orthologs of TUP1 in CGD's data:**")
     assert out.count("Homology tab") == 1 and "- **Assignment method:** CGOB groups." in out
+
+
+def test_go_evidence_split_opens_the_answer(monkeypatch):
+    from cgd.schemas.chat_schema import ChatResponse
+    monkeypatch.setattr(chat_tools, "get_go_annotations", lambda db, g, o=None: {"Candida albicans SC5314": {
+        "biological_process": [{"term": "fluconazole transport", "link": "/go/GO:1", "evidence": ["IDA", "IMP"]},
+                               {"term": "biofilm formation", "link": "/go/GO:2", "evidence": ["IEA"]}],
+        "cellular_component": [{"term": "membrane", "link": "/go/GO:3", "evidence": ["ISS", "NAS"]}]}})
+    reply = ("Computational inference is indicated by codes such as IEA, ISS.\n\n**GO annotations of CDR1:** x.")
+    out = chat_service._with_go_evidence_split(None, ChatResponse(reply=reply, model="m"), "Which GO terms of CDR1 "
+                                               "are experimentally supported vs computationally inferred?").reply
+    assert out.startswith("**Experimental vs. computational evidence for CDR1:** 1 of its 3 GO terms have "
+                          "experimental evidence")
+    assert "[biofilm formation](/go/GO:2) (IEA), [membrane](/go/GO:3) (ISS, NAS)." in out
+    assert "Computational inference is indicated" not in out and out.endswith("**GO annotations of CDR1:** x.")
+
+
+def test_asked_phenotypes_come_first(monkeypatch):
+    from cgd.schemas.chat_schema import ChatResponse, ToolUse as TU
+    anns = [{"phenotype": {"display_name": "viable"}, "qualifier": None, "mutant_type": "null", "strain": None,
+             "chemicals": [], "details": []},
+            {"phenotype": {"display_name": "virulence"}, "qualifier": "decreased", "mutant_type": "null",
+             "strain": None, "chemicals": [], "details": []}]
+    monkeypatch.setattr(chat_tools, "_per_gene", lambda db, f, g, o: ({"Candida albicans SC5314": {
+        "annotations": anns}}, "UME6"))
+    response = ChatResponse(reply="UME6 is a TF.", model="m",
+                            tools_used=[TU(name="get_phenotypes", arguments={"gene": "UME6"})])
+    out = chat_service._with_gene_phenotypes(None, response, "What phenotypes are associated with deletion of UME6, "
+                                             "specifically for filamentation and virulence?").reply
+    assert "**Filamentation and virulence:**\n- **virulence: decreased**" in out
+    assert "**Other phenotypes:**\n- **viable**" in out
+
+
+def test_regulation_targets_line_and_doubled_brackets():
+    from cgd.schemas.chat_schema import ChatResponse, GeneTable as GT
+    tables = [GT(title="Transcription factors that regulate BCR1", total=56, columns=[], rows=[]),
+              GT(title="Genes regulated by BCR1", total=3418, columns=[], rows=[],
+                 workbench="/gene-list-workbench?r=B")]
+    response = ChatResponse(reply="In C. albicans, CGD documents 56 regulators.\n\nExamples.", model="m", tables=tables)
+    out = chat_service._with_regulation_targets_line(response, "What genes does BCR1 regulate, and what regulates "
+                                                     "BCR1?").reply
+    assert ("**Targets:** CGD documents 3,418 genes regulated by BCR1; they are in the \"Genes regulated by BCR1\" "
+            "table below and can be opened in the [Gene List Workbench](/gene-list-workbench?r=B).") in out
+    text = "Bcr1 regulates biofilms [Srikantha et al. 2013](/reference/A)), [Nobile et al. 2005](/reference/B))."
+    fixed = re.sub(r"(\]\([^)\s]+\))\)+", lambda m: m.group(1) if not chat_service._opened_before(text, m.start())
+                   else m.group(0), text)
+    assert fixed == ("Bcr1 regulates biofilms [Srikantha et al. 2013](/reference/A), [Nobile et al. 2005]"
+                     "(/reference/B).")
+
+
+def test_duplicate_cites_and_unlinked_inline_main_go_go():
+    text = ("UME6 is a TF.\n\nCGD’s description cites: [Lu](/reference/A) and [Bensen](/reference/B).\n\n"
+            "CGD's description cites: [Lu](/reference/A), [Bensen](/reference/B).")
+    assert chat_service._drop_duplicate_lines(text) == (
+        "UME6 is a TF.\n\nCGD’s description cites: [Lu](/reference/A) and [Bensen](/reference/B).")
+    inline = "Bcr1 regulates biofilms. **Main GO processes:** biofilm formation, filamentous growth.\n\nX"
+    assert chat_service._drop_duplicate_lines(inline) == "Bcr1 regulates biofilms.\n\nX"

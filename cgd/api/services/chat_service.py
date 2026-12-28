@@ -2161,14 +2161,23 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     response = _with_ortholog_block(db, response, history[-1].content)
     response = _with_paper_status(db, response, history[-1].content)
     response = _with_domain_block(db, response, history[-1].content)
+    response = _with_go_evidence_split(db, response, history[-1].content)
+    response = _with_named_gene_block(db, response, history[-1].content)
+    response = _with_regulation_targets_line(response, history[-1].content)
     response = _with_gene_source_labels(response)
     response = _with_blast_genomes(response, history[-1].content)
     reply = re.sub(r"\s*\(\s*link\s*:\s*(?=\[)", " (", response.reply)  # "resistance(link:[Barker ...](...))"
+    # "[Srikantha et al. 2013](/reference/X)))": closing brackets with no opening one before the link
+    reply = re.sub(r"(\]\([^)\s]+\))\)+", lambda m: m.group(1) if not _opened_before(reply, m.start()) else m.group(0),
+                   reply)
     # "the NDT80 literature page ([NDT80](/locus/NDT80))": the link goes to the gene's Literature tab
     reply = re.sub(r"(literature (?:page|tab)[^\n\[]{0,20}\[[^\]\n]+\]\(/locus/[^)?\s]+)\)", r"\1?tab=literature)",
                    reply, flags=re.IGNORECASE)
     # A stub left at a paragraph's end after a cleanup dropped the rest of its sentence ("... responses. Its")
     reply = _drop_trailing_stubs(reply)
+    reply = _drop_duplicate_lines(reply)
+    # "BCR1 (systematic name not shown) is ...": a note about the model's own lookup
+    reply = re.sub(r"\s*\((?:systematic name|CGDID|CGD ID) (?:not shown|not given|not available|unknown)\)", "", reply)
     # A paper link labelled with a gene name ("STE12 (YHR084W) /[STE12](/reference/CAL0081944)") points to a paper,
     # not the gene: it goes
     reply = re.sub(r"[ \t]*/?[ \t]*\[([A-Za-z][A-Za-z0-9]{1,5}\d[A-Za-z]?)\]\(/reference/[^)\s]+\)", "", reply)
@@ -2198,6 +2207,16 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
 
 # "What phenotypes have been reported for efg1 null mutants, and in which strain backgrounds?": the annotations
 # themselves, written by the server (the model said all were in SC5314 and mixed other mutant types into the list)
+# Phenotypes a question can single out ("specifically for filamentation and virulence"): (label, observable pattern)
+PHENOTYPE_FOCUS = (
+    ("filamentation", r"filament|hyph|pseudohyph|germ tube|invasive growth"),
+    ("virulence", r"virulen|host"),
+    ("biofilm formation", r"biofilm"),
+    ("adhesion", r"adhesi|adherence"),
+    ("drug resistance", r"resistance to chemicals|antifungal|drug"),
+    ("cell wall", r"cell wall"),
+    ("white-opaque switching", r"switching|opaque"),
+)
 ESSENTIAL_QUESTION_RE = re.compile(r"\bessential\b|\bviab\w*|\binviab\w*|\blethal\b", re.IGNORECASE)
 GENE_PHENOTYPES_RE = re.compile(r"\bphenotypes?\b", re.IGNORECASE)
 LOOSE_GENE_RE = re.compile(r"\b([A-Za-z]{2,5}\d{1,3}[A-Za-z]?|[A-Za-z]\d_\d{5}[CW]_[AB])\b")
@@ -2249,7 +2268,9 @@ def _with_gene_phenotypes(db: Session, response: ChatResponse, question: str) ->
         missing = counter.get("Not recorded")
         return ", ".join(known + ([f"not recorded ({missing})"] if missing else []))
 
-    lines = []
+    lines, focus_lines = [], []
+    focus = [(label, re.compile(pattern, re.IGNORECASE)) for label, pattern in PHENOTYPE_FOCUS
+             if re.search(pattern, question, re.IGNORECASE)]
     for (observable, qualifier, mutant), g in sorted(groups.items(), key=lambda kv: -kv[1]["n"])[:MAX_PHENOTYPE_LINES]:
         label = f"{observable}: {qualifier}" if qualifier else observable
         extra = [f"strains: {strain_list(g['strains'])}"]
@@ -2260,7 +2281,8 @@ def _with_gene_phenotypes(db: Session, response: ChatResponse, question: str) ->
             more_conditions = f" (and {len(shown) - 3} more)" if len(shown) > 3 else ""
             extra.append("conditions: " + "; ".join(shown[:3]) + more_conditions)
         count = f"{g['n']} annotation{'s' if g['n'] != 1 else ''}"
-        lines.append(f"- **{label}** ({'' if asked else mutant + '; '}{count}); " + "; ".join(extra))
+        line = f"- **{label}** ({'' if asked else mutant + '; '}{count}); " + "; ".join(extra)
+        (focus_lines if any(rx.search(observable) for _, rx in focus) else lines).append(line)
     more = len(groups) - MAX_PHENOTYPE_LINES
     tab = f"/locus/{gene}?tab=phenotype"
     mutants = f"{asked} mutants" if asked else "mutants"
@@ -2285,7 +2307,13 @@ def _with_gene_phenotypes(db: Session, response: ChatResponse, question: str) ->
         head = f"{verdict}\n\n{head}"
     tail = (f"{more} more phenotypes are on the [Phenotype tab]({tab})." if more > 0
             else f"All annotations, with their papers, are on the [Phenotype tab]({tab}).")
-    body = "\n".join(lines) + "\n\n" + tail
+    if focus:
+        named = " and ".join(dict.fromkeys(label for label, _ in focus))
+        body = (f"**{named[:1].upper() + named[1:]}:**\n" + ("\n".join(focus_lines) if focus_lines else
+                                                             "- none among these annotations")
+                + ("\n\n**Other phenotypes:**\n" + "\n".join(lines) if lines else "") + "\n\n" + tail)
+    else:
+        body = "\n".join(lines) + "\n\n" + tail
     paragraphs = response.reply.split("\n\n")
     opening = paragraphs[0] if not re.search(r"phenotyp|strain", paragraphs[0], re.IGNORECASE) else ""
     kept = [p for p in paragraphs[1:] if p.lstrip("*").startswith(("Main GO", "CGD"))]
@@ -2443,6 +2471,31 @@ def _comma_numbers(text: str) -> str:
     return SPACED_NUMBER_RE.sub(lambda m: re.sub(r"[ \u00a0\u202f\u2009]", ",", m.group(0)), text)
 
 
+def _opened_before(text: str, at: int) -> bool:
+    """Whether a "(" opened on the same line before ``at`` (outside link targets) is still open."""
+    line = text[text.rfind("\n", 0, at) + 1:at]
+    line = re.sub(r"\]\([^)\s]*\)", "]", line)
+    return line.count("(") > line.count(")")
+
+
+def _drop_duplicate_lines(text: str) -> str:
+    """
+    A cites or Main GO line given twice (the model's and the server's, differing only in an apostrophe or "and"), and
+    the model's unlinked Main GO wording inside a paragraph when the answer has no linked Main GO line of its own.
+    """
+    seen, out = set(), []
+    for paragraph in text.split("\n\n"):
+        key = re.sub(r"[\u2019']", "'", re.sub(r",? and ", ", ", paragraph.strip()))
+        if re.match(r"\**(?:CGD's description cites|Main GO processes)", key) and key in seen:
+            continue
+        seen.add(key)
+        out.append(paragraph)
+    text = "\n\n".join(out)
+    if "**Main GO processes:** [" not in text:
+        text = re.sub(r"\s*\*\*Main GO processes:\*\*\s*(?!\[)[^\n]*?\.(?=\s|$)", "", text)
+    return text
+
+
 def _drop_trailing_stubs(text: str) -> str:
     """
     A stub left at a paragraph's end after a cleanup dropped the rest of its sentence ("... responses. Its"); a
@@ -2507,6 +2560,103 @@ def _with_domain_block(db: Session, response: ChatResponse, question: str) -> Ch
     reply = "\n\n".join(kept[:1] + [block] + kept[1:])
     sources = list(response.sources) + [Source(label=f"{data['gene']} protein domains", link=data["protein_tab"])]
     return response.model_copy(update={"reply": reply, "sources": sources})
+
+
+EVIDENCE_SPLIT_RE = re.compile(r"experiment\w*[^?]*\b(?:computation\w*|inferred|predicted|electronic|IEA)|"
+                               r"(?:computation\w*|inferred|predicted|electronic|IEA)[^?]*\bexperiment\w*",
+                               re.IGNORECASE)
+
+
+def _with_go_evidence_split(db: Session, response: ChatResponse, question: str) -> ChatResponse:
+    """
+    "Which GO terms are experimentally supported vs computationally inferred?": the split by CGD's rule (codes other
+    than IEA, ISS, RCA, ISA, ISM, ISO, NAS, ND are experimental) as the answer's opening, with the terms supported by
+    computational codes only; the model's sentences about what the codes mean go.
+    """
+    names = [n for n in GENE_NAME_RE.findall(question) if not STRAIN_NAME_RE.fullmatch(n)]
+    if not EVIDENCE_SPLIT_RE.search(question) or len(set(names)) != 1:
+        return response
+    try:
+        go = chat_tools.get_go_annotations(db, names[0])
+    except Exception as exc:  # the answer stands
+        logger.warning("chat: no GO evidence split for %s: %s", names[0], exc)
+        return response
+    if not isinstance(go, dict) or go.get("error"):
+        return response
+    org = next((o for o in go if o.startswith("Candida albicans")), next(iter(go), None))
+    data = go.get(org) or {}
+    terms = [t for aspect in ("biological_process", "molecular_function", "cellular_component")
+             for t in data.get(aspect) or []]
+    if not terms:
+        return response
+    experimental = [t for t in terms if set(t.get("evidence") or []) - NON_EXPERIMENTAL_CODES]
+    computed = [t for t in terms if t not in experimental]
+    gene = names[0].upper()
+    line = (f"**Experimental vs. computational evidence for {gene}:** {len(experimental)} of its {len(terms)} GO terms "
+            f"have experimental evidence (codes such as IDA, IMP, IGI, IPI, IEP); {len(computed)} "
+            f"{'is' if len(computed) == 1 else 'are'} supported only by computational or author-statement codes "
+            f"(IEA, ISS, ISO, ISA, ISM, RCA, NAS)" + (": " + ", ".join(
+                f"[{t['term']}]({t['link']}) ({', '.join(t.get('evidence') or [])})" for t in computed[:10])
+                + (f", and {len(computed) - 10} more" if len(computed) > 10 else "") if computed else "") + ".")
+    paragraphs = [p for p in response.reply.split("\n\n")
+                  if not (re.search(r"\b(?:IEA|ISS|code)", p) and len(p) < 300
+                          and not p.lstrip().startswith(("**", "-")))
+                  and not re.fullmatch(r"\s*Gene page:\s*\[[^\]]+\]\([^)]+\)\.?\s*", p)]
+    reply = "\n\n".join([line] + paragraphs)
+    return response.model_copy(update={"reply": reply})
+
+
+MECHANISM_QUESTION_RE = re.compile(r"\bmechanism|\bhow (?:do|does)\b|\brole of\b|\bwhat (?:do|does) .{1,40} do\b",
+                                   re.IGNORECASE)
+
+
+def _with_named_gene_block(db: Session, response: ChatResponse, question: str) -> ChatResponse:
+    """
+    A gene-list answer to a question that also asks about named genes ("... and what is the mechanism for ERG11,
+    CDR1/CDR2, and MDR1?"): each named gene's CGD description after the list (the list answer had dropped them).
+    """
+    if not response.tables or not MECHANISM_QUESTION_RE.search(question):
+        return response
+    names = [n.upper() for n in dict.fromkeys(re.findall(r"\b([A-Z][A-Z0-9]{1,5}\d[A-Z]?)\b", question))
+             if not STRAIN_NAME_RE.fullmatch(n)]
+    if not names or len(names) > 8:
+        return response
+    lines = []
+    for name in names:
+        try:
+            data = chat_tools.get_gene(db, name, "albicans")
+        except Exception as exc:  # the gene is left out
+            logger.warning("chat: no named-gene line for %s: %s", name, exc)
+            continue
+        entry = next((v for k, v in data.items() if k.startswith("Candida albicans") and isinstance(v, dict)), None) \
+            if isinstance(data, dict) and not data.get("error") else None
+        if entry and entry.get("description"):
+            systematic = entry.get("systematic_name") or name
+            label = entry.get("gene_name") or name
+            lines.append(f"- [{label}](/locus/{systematic}) ({systematic}) - {entry['description']}")
+    if not lines:
+        return response
+    block = "**The genes you named, in CGD's descriptions:**\n" + "\n".join(lines)
+    return response.model_copy(update={"reply": f"{response.reply}\n\n{block}"})
+
+
+TARGETS_QUESTION_RE = re.compile(r"\bwhat (?:genes )?does .{1,20} regulate|\btargets?\b|\bgenes (?:it|that it) "
+                                 r"regulates|\bregulated by\b", re.IGNORECASE)
+
+
+def _with_regulation_targets_line(response: ChatResponse, question: str) -> ChatResponse:
+    """A regulation answer to a question that also asks what the factor regulates: a line pointing to the targets
+    table (the answer was about its regulators only)."""
+    table = next((t for t in response.tables if t.title.startswith("Genes regulated by ")), None)
+    if not table or not TARGETS_QUESTION_RE.search(question) or "Genes regulated by" in response.reply:
+        return response
+    gene = table.title[len("Genes regulated by "):]
+    line = (f"**Targets:** CGD documents {table.total:,} genes regulated by {gene}; they are in the \"Genes regulated "
+            f"by {gene}\" table below" + (" and can be opened in the [Gene List Workbench]"
+                                          f"({table.workbench})" if table.workbench else "") + ".")
+    paragraphs = response.reply.split("\n\n")
+    reply = "\n\n".join(paragraphs[:1] + [line] + paragraphs[1:])
+    return response.model_copy(update={"reply": reply})
 
 
 def _with_gene_source_labels(response: ChatResponse) -> ChatResponse:
