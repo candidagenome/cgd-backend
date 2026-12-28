@@ -1483,6 +1483,31 @@ def reference_topics(db: Session, dbxref_ids: list[str]) -> dict[str, list[str]]
     return {k: sorted(v) for k, v in out.items()}
 
 
+def protein_domains(db: Session, gene: str, organism: Optional[str] = None) -> dict:
+    """A gene's protein length and InterPro domains (accession and name), from the same protein data as its Protein
+    tab and the Gene List Workbench's domain enrichment (C. albicans unless another species is asked)."""
+    from cgd.api.services import gene_list_service  # heavy imports, only for a domain question
+    data = get_gene(db, gene, organism)
+    if not isinstance(data, dict) or data.get("error") or not data:
+        return _not_found(gene, organism)
+    org = next((o for o in data if o.startswith("Candida albicans")), next(iter(data)))
+    entry = data[org]
+    name = entry.get("systematic_name")
+    feature_no = db.query(Feature.feature_no).filter(Feature.feature_name == name).scalar() if name else None
+    organism_no = db.query(Feature.organism_no).filter(Feature.feature_no == feature_no).scalar() if feature_no \
+        else None
+    if not feature_no or not organism_no:
+        return _not_found(gene, organism)
+    annotations, descriptions = gene_list_service._domain_rows(db, organism_no)
+    accessions = sorted(annotations.get(feature_no) or [])
+    label = entry.get("gene_name") or name
+    return {"gene": label, "systematic_name": name, "organism": org,
+            "protein_length": (entry.get("lengths") or {}).get("protein_aa"),
+            "protein_tab": f"/locus/{name}?tab=protein",
+            "domains": [{"accession": a, "name": descriptions.get(a, a),
+                         "link": f"https://www.ebi.ac.uk/interpro/entry/InterPro/{a}/"} for a in accessions]}
+
+
 def reference_labels(db: Session, dbxref_ids: list[str]) -> dict[str, str]:
     """CGD reference ID -> its short citation and PMID ("Morio et al. 2010, PMID 23216650")."""
     ids = sorted({i for i in dbxref_ids if i})

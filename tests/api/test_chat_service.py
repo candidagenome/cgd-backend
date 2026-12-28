@@ -3153,3 +3153,40 @@ def test_recent_papers_are_written_by_the_server(monkeypatch):
     assert recent.startswith("The 2 most recent of the 72 papers CGD links to **[NDT80](/locus/NDT80)** "
                              "(*C. albicans*)")
     assert chat_service._answer_recent_papers(None, "Which papers describe NDT80 in biofilms?") is None
+
+
+def test_domain_question_gets_cgds_interpro_domains(monkeypatch):
+    from cgd.schemas.chat_schema import ChatResponse
+    monkeypatch.setattr(chat_tools, "protein_domains", lambda db, g: {
+        "gene": "ALS3", "protein_length": 1155, "protein_tab": "/locus/CR_07070C_A?tab=protein", "domains": [
+            {"accession": "IPR008440", "name": "Agglutinin-like protein repeat", "link": "https://ebi/IPR008440/"}]})
+    reply = ("ALS3 is a Verified ORF.\n\n- Protein length: 1,155 amino acids.\n- Protein domains: CGD does not list "
+             "specific InterPro or Pfam domains for Als3.\n\n**Main GO processes:** x.")
+    out = chat_service._with_domain_block(None, ChatResponse(reply=reply, model="m"),
+                                          "What protein domains are present in Als3?").reply
+    assert out == ("ALS3 is a Verified ORF.\n\n**Protein domains of ALS3 (InterPro, 1):** [IPR008440](https://ebi/"
+                   "IPR008440/) Agglutinin-like protein repeat. Protein: 1,155 aa; coordinates of each domain are "
+                   "on its [Protein tab](/locus/CR_07070C_A?tab=protein).\n\n- Protein length: 1,155 amino acids.\n\n"
+                   "**Main GO processes:** x.")
+
+
+def test_essential_question_opens_with_the_viability_verdict(monkeypatch):
+    from cgd.schemas.chat_schema import ChatResponse, ToolUse as TU
+    anns = [{"phenotype": {"display_name": "viable"}, "qualifier": None, "mutant_type": "null", "strain": "SN152",
+             "chemicals": [], "details": []}]
+    monkeypatch.setattr(chat_tools, "_per_gene", lambda db, f, g, o: ({"Candida albicans SC5314": {
+        "annotations": anns}}, "ECE1"))
+    response = ChatResponse(reply="ECE1 is a Verified ORF.", model="m",
+                            tools_used=[TU(name="get_phenotypes", arguments={"gene": "ECE1"})])
+    out = chat_service._with_gene_phenotypes(None, response, "Is ECE1 essential? What phenotype has its deletion "
+                                             "mutant?").reply
+    assert ("**ECE1 null mutants are viable** in CGD's phenotype annotations (1 annotation), so it is not essential."
+            in out)
+
+
+def test_old_name_source_labels_use_the_gene_name():
+    from cgd.schemas.chat_schema import ChatResponse, Source as Src
+    response = ChatResponse(reply="x", model="m", sources=[Src(label="ICL1 gene summary", link="/locus/ICL1"),
+                                                           Src(label="ORF19.6844 GO annotations", link="/x")])
+    assert [s.label for s in chat_service._with_gene_source_labels(response).sources] == [
+        "ICL1 gene summary", "ICL1 GO annotations"]

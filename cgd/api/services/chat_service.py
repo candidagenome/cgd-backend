@@ -2056,6 +2056,8 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     response = _with_gene_phenotypes(db, response, history[-1].content)
     response = _with_ortholog_block(db, response, history[-1].content)
     response = _with_paper_status(db, response, history[-1].content)
+    response = _with_domain_block(db, response, history[-1].content)
+    response = _with_gene_source_labels(response)
     response = _with_blast_genomes(response, history[-1].content)
     reply = re.sub(r"\s*\(\s*link\s*:\s*(?=\[)", " (", response.reply)  # "resistance(link:[Barker ...](...))"
     # "the NDT80 literature page ([NDT80](/locus/NDT80))": the link goes to the gene's Literature tab
@@ -2092,6 +2094,7 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
 
 # "What phenotypes have been reported for efg1 null mutants, and in which strain backgrounds?": the annotations
 # themselves, written by the server (the model said all were in SC5314 and mixed other mutant types into the list)
+ESSENTIAL_QUESTION_RE = re.compile(r"\bessential\b|\bviab\w*|\binviab\w*|\blethal\b", re.IGNORECASE)
 GENE_PHENOTYPES_RE = re.compile(r"\bphenotypes?\b", re.IGNORECASE)
 LOOSE_GENE_RE = re.compile(r"\b([A-Za-z]{2,5}\d{1,3}[A-Za-z]?|[A-Za-z]\d_\d{5}[CW]_[AB])\b")
 NULL_WORDS_RE = re.compile(r"\b(?:null|delet\w*|knock[- ]?outs?|homozygous)\b", re.IGNORECASE)
@@ -2159,6 +2162,23 @@ def _with_gene_phenotypes(db: Session, response: ChatResponse, question: str) ->
     mutants = f"{asked} mutants" if asked else "mutants"
     head = (f"CGD has {len(annotations):,} curated phenotype annotations for **{gene}** {mutants} "
             f"({len(groups)} phenotype{'s' if len(groups) != 1 else ''}). Strain backgrounds: {strain_list(strains)}.")
+    if ESSENTIAL_QUESTION_RE.search(question):
+        nulls = [a for a in results[org].get("annotations") or [] if (a.get("mutant_type") or "").lower() == "null"]
+        viable = sum(1 for a in nulls if a["phenotype"]["display_name"].lower() == "viable")
+        inviable = sum(1 for a in nulls if a["phenotype"]["display_name"].lower() == "inviable")
+        n = lambda k: f"{k} annotation{'s' if k != 1 else ''}"  # noqa: E731
+        if viable and not inviable:
+            verdict = f"**{gene} null mutants are viable** in CGD's phenotype annotations ({n(viable)}), so it is " \
+                      "not essential."
+        elif inviable and not viable:
+            verdict = f"**{gene} null mutants are inviable** in CGD's phenotype annotations ({n(inviable)}), so it " \
+                      "is essential."
+        elif viable and inviable:
+            verdict = (f"CGD's phenotype annotations differ for **{gene}** null mutants: viable ({n(viable)}) and "
+                       f"inviable ({n(inviable)}); the Phenotype tab gives the strains and conditions.")
+        else:
+            verdict = f"CGD has no viable or inviable annotation for **{gene}** null mutants."
+        head = f"{verdict}\n\n{head}"
     tail = (f"{more} more phenotypes are on the [Phenotype tab]({tab})." if more > 0
             else f"All annotations, with their papers, are on the [Phenotype tab]({tab}).")
     body = "\n".join(lines) + "\n\n" + tail
@@ -2344,6 +2364,55 @@ def _drop_main_go_bullets(text: str) -> str:
         del lines[i + 1:j]
         break
     return "\n".join(lines)
+
+
+DOMAIN_QUESTION_RE = re.compile(r"\bdomains?\b|\binterpro\b|\bpfam\b|\bmotifs?\b|\bprotein famil", re.IGNORECASE)
+
+
+def _with_domain_block(db: Session, response: ChatResponse, question: str) -> ChatResponse:
+    """
+    A question about a gene's protein domains: its InterPro domains from CGD's protein data, linked, with the protein
+    length and its Protein tab, after the answer's opening; the model's claims that CGD lists no domains go.
+    """
+    # (protein names too: "Als3")
+    names = [n for n in LOOSE_GENE_RE.findall(question) if not STRAIN_NAME_RE.fullmatch(n)]
+    if not DOMAIN_QUESTION_RE.search(question) or len(set(n.upper() for n in names)) != 1:
+        return response
+    try:
+        data = chat_tools.protein_domains(db, names[0])
+    except Exception as exc:  # the answer stands without the block
+        logger.warning("chat: no protein domains for %s: %s", names[0], exc)
+        return response
+    if not isinstance(data, dict) or data.get("error"):
+        return response
+    domains = data["domains"]
+    length = f"{data['protein_length']:,} aa; " if data.get("protein_length") else ""
+    if domains:
+        listed = "; ".join(f"[{d['accession']}]({d['link']}) {d['name']}" for d in domains)
+        block = (f"**Protein domains of {data['gene']} (InterPro, {len(domains)}):** {listed}. Protein: {length}"
+                 f"coordinates of each domain are on its [Protein tab]({data['protein_tab']}).")
+    else:
+        block = (f"**Protein domains of {data['gene']}:** no InterPro domains in CGD's protein data. Protein: "
+                 f"{length}see its [Protein tab]({data['protein_tab']}).")
+    kept = []
+    for paragraph in response.reply.split("\n\n"):
+        lines = [line for line in paragraph.split("\n")
+                 if not (re.search(r"domain|interpro|pfam", line, re.IGNORECASE) and MISSING_CLAIM_RE.search(line))]
+        if any(line.strip() for line in lines):
+            kept.append("\n".join(lines))
+    reply = "\n\n".join(kept[:1] + [block] + kept[1:])
+    sources = list(response.sources) + [Source(label=f"{data['gene']} protein domains", link=data["protein_tab"])]
+    return response.model_copy(update={"reply": reply, "sources": sources})
+
+
+def _with_gene_source_labels(response: ChatResponse) -> ChatResponse:
+    """Source labels named after the old name the user typed ("ORF19.6844 GO annotations") use the gene's name."""
+    gene = next((s.label[:-len(" gene summary")] for s in response.sources if s.label.endswith(" gene summary")), None)
+    if not gene:
+        return response
+    sources = [s.model_copy(update={"label": re.sub(r"^ORF19\.\d+(?:\.\d+)?(?= )", gene, s.label,
+                                                    flags=re.IGNORECASE)}) for s in response.sources]
+    return response.model_copy(update={"sources": sources})
 
 
 CURATED_QUESTION_RE = re.compile(r"\bcurated\b", re.IGNORECASE)
