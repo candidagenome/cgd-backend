@@ -1228,6 +1228,48 @@ def _answer_old_name(db: Session, question: str) -> Optional[ChatResponse]:
                         sources=[Source(label=f"{label} gene summary", link=link)])
 
 
+# "How does the CUG codon reassignment affect translation of C. albicans genes?": CGD's help pages on the genetic code
+# (the model added a codon-usage claim no CGD page makes)
+GENETIC_CODE_RE = re.compile(r"\bCUG\b|\bCTG clade\b|\bgenetic code\b|\bcodon reassignment\b|\btranslation table\b|"
+                             r"\bnon-?standard code\b|\balternative yeast nuclear code\b", re.IGNORECASE)
+GENETIC_CODE_HELP = (  # (help page, section, anchor when the index has none)
+    ("/pathogenic-yeast-comparison/species-comparisons", "CUG codon usage", "cug-codon-usage"),
+    ("/help/code-tables", "", None),
+)
+
+
+def _answer_genetic_code(db: Session, question: str) -> Optional[ChatResponse]:
+    """The CUG reassignment and the genetic code tables, in the help pages' own words (no gene named)."""
+    if not GENETIC_CODE_RE.search(question) or GENE_NAME_RE.search(question) or OLD_NAME_RE.search(question):
+        return None
+    sections = chat_tools._help_sections()[0]
+    pages = chat_tools.site_pages()
+    items, sources = [], []
+    for path, name, anchor in GENETIC_CODE_HELP:
+        text = " ".join(sec["text"] for sec in sections
+                        if sec.get("path") == path and (sec.get("section") or "") == name and sec.get("text"))
+        if not text:
+            continue
+        anchor = next((sec.get("anchor") for sec in sections if sec.get("path") == path
+                       and (sec.get("section") or "") == name and sec.get("anchor")), anchor)
+        text = re.sub(r"^Notes:\s*", "", text.strip())
+        body, _, refs = text.partition("References:")
+        quoted = _sentences_upto(body.strip(), 1300)
+        if refs.strip():
+            # "Kawaguchi et al., 1989 Santos and Tuite, 1995" -> "Kawaguchi et al., 1989; Santos and Tuite, 1995"
+            quoted += " References: " + re.sub(r"(\d{4})\s+(?=\S)", r"\1; ", refs.strip()) + "."
+        title = pages.get(path, name or path)
+        link = f"{path}#{anchor}" if anchor else path
+        items.append(f"- **[{name or title}]({link})** ({title}): {quoted}" if name else f"- **[{title}]({link})**: "
+                     f"{quoted}")
+        sources.append(Source(label=f"CGD help: {title}", link=path))
+    if not items:
+        return None
+    reply = "From CGD's help pages on the genetic code of *Candida* species:\n\n" + "\n".join(items)
+    return ChatResponse(reply=reply, model=settings.llm_model, sources=sources,
+                        tools_used=[ToolUse(name="search_help", arguments={"query": "CUG codon genetic code"})])
+
+
 # "What is the difference between the A and B alleles of a C. albicans gene?" (no gene named): CGD's help pages on
 # the diploid genome's two haplotypes (the model picked a gene whose description mentions alleles)
 ALLELE_CONCEPT_RE = re.compile(r"\bA and B alleles?\b|\balleles? A and B\b|\bA\s*/\s*B alleles?\b|\bhaplotypes?\b|"
@@ -1625,7 +1667,7 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     tool_help = _answer_tool_howto(history[-1].content)
     if tool_help:
         return tool_help
-    for server_answer in (_answer_alleles_concept, _answer_old_name):
+    for server_answer in (_answer_alleles_concept, _answer_genetic_code, _answer_old_name):
         try:
             answered = server_answer(db, history[-1].content)
         except Exception as exc:  # the model answers instead

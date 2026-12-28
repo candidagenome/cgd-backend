@@ -686,7 +686,7 @@ def genes_near(db: Session, gene: str, distance_bp: int = 10000, organism: Optio
         browser = re.sub(r"(loc=[^&%]+%3A)\d+\.\.\d+", rf"\g<1>{low}..{high}", browser)
     label = entry.get("gene_name") or name
     table = _gene_table(db, f"Genes within {_bp_label(distance_bp)} of {label}", org, genes,
-                        columns=[("distance", "Distance"), ("coordinates", "Coordinates"), ("strand", "Strand")])
+                        columns=[("distance", "Distance"), ("coordinates", "Coordinates")])  # strand: in the answer
     if table:  # the distance, which the question asks about, next to the gene rather than past the descriptions
         distance = next(c for c in table["columns"] if c["field"] == "distance")
         table["columns"].remove(distance)

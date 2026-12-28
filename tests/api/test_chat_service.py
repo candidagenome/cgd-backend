@@ -2816,3 +2816,22 @@ def test_location_question_opening_is_the_servers(monkeypatch):
 
 def test_bp_label():
     assert [chat_tools._bp_label(n) for n in (650, 1100, 10000, 2345)] == ["650 bp", "1.1 kb", "10 kb", "2.3 kb"]
+
+
+def test_genetic_code_question_quotes_the_help_pages(monkeypatch):
+    sections = [{"path": "/pathogenic-yeast-comparison/species-comparisons", "section": "CUG codon usage",
+                 "text": "Notes: Candida clade yeasts reassigned CUG from leucine to serine. References: Kawaguchi "
+                         "et al., 1989 Santos and Tuite, 1995"},
+                {"path": "/help/code-tables", "section": "", "text": "C. albicans uses translation table 12."}]
+    monkeypatch.setattr(chat_tools, "_help_sections", lambda: (sections, {}))
+    monkeypatch.setattr(chat_tools, "site_pages", lambda: {
+        "/pathogenic-yeast-comparison/species-comparisons": "Species Comparisons by Topic",
+        "/help/code-tables": "Genetic Code Tables"})
+    reply = chat_service._answer_genetic_code(None, "How does the CUG codon reassignment affect translation?").reply
+    assert reply == (
+        "From CGD's help pages on the genetic code of *Candida* species:\n\n"
+        "- **[CUG codon usage](/pathogenic-yeast-comparison/species-comparisons#cug-codon-usage)** (Species "
+        "Comparisons by Topic): Candida clade yeasts reassigned CUG from leucine to serine. References: Kawaguchi et "
+        "al., 1989; Santos and Tuite, 1995.\n"
+        "- **[Genetic Code Tables](/help/code-tables)**: C. albicans uses translation table 12.")
+    assert chat_service._answer_genetic_code(None, "How many CUG codons does ALS3 have?") is None
