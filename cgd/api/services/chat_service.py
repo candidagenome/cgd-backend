@@ -1178,7 +1178,11 @@ def _answer_tool_howto(question: str) -> Optional[ChatResponse]:
     """
     if not HOWTO_QUESTION_RE.search(question):
         return None
-    match = next(((h, t) for pattern, h, t in TOOL_HELP_PAGES if re.search(pattern, question, re.IGNORECASE)), None)
+    matches = [(h, t) for pattern, h, t in TOOL_HELP_PAGES if re.search(pattern, question, re.IGNORECASE)]
+    if re.search(r"\bmotifs?\b|\bpattern", question, re.IGNORECASE):
+        # BLAST's own help: "best used for sequence similarity searching, rather than for motif searching"
+        matches.sort(key=lambda m: m[0] != "/help/patmatch")
+    match = matches[0] if matches else None
     if not match:
         return None
     help_path, tool_path = match
@@ -1218,6 +1222,10 @@ def _answer_tool_howto(question: str) -> Optional[ChatResponse]:
     parts = [f"From CGD's [{tool_title} help page]({help_path}): {lead}", "\n".join(steps),
              f"The [help page]({help_path}) has the full instructions. Open the tool: [{tool_title}]({tool_path})."]
     sources = [Source(label=f"CGD help: {title}", link=help_path), Source(label=tool_title, link=tool_path)]
+    if help_path == "/help/patmatch" and any(h == "/help/blast" for h, _ in matches):
+        parts.append("For sequence similarity rather than an exact motif, use [BLAST](/blast) "
+                     "([BLAST help](/help/blast)); its help notes it is best used for similarity searching, rather "
+                     "than for motif searching.")
     if help_path == "/help/go-term-finder":
         alternative = _workbench_enrichment_line()
         if alternative:
@@ -1456,6 +1464,121 @@ def _with_ortholog_block(db: Session, response: ChatResponse, question: str) -> 
     reply = "\n\n".join(paragraphs[:1] + [block] + paragraphs[1:]) if paragraphs and first in paragraphs[:1] \
         else "\n\n".join([block] + paragraphs)
     return response.model_copy(update={"reply": reply})
+
+
+# "What is the function of gene XYZ123?" for a name CGD does not have (a description search answered "function")
+NAMED_GENE_RE = re.compile(r"\bgene\s+([A-Za-z][A-Za-z0-9_.-]{1,20}\d[A-Za-z0-9_]*)\b|"
+                           r"\b([A-Z][A-Z0-9]{1,5}\d+[A-Z]?)\s+gene\b")
+
+
+def _answer_unknown_gene(db: Session, question: str) -> Optional[ChatResponse]:
+    """A gene named in the question that is in no species of CGD (not a name, alias or systematic name)."""
+    found = NAMED_GENE_RE.search(question)
+    name = (found.group(1) or found.group(2)) if found else None
+    if not name or STRAIN_NAME_RE.fullmatch(name):
+        return None
+    data = chat_tools.get_gene(db, name)
+    if not isinstance(data, dict) or data.get("found") is not False:
+        return None
+    reply = (f"CGD has no gene named **{name}**: it is not a standard name, alias or systematic name of any gene in "
+             f"CGD's species. Check the spelling, or search for it with CGD's [Quick Search](/search?query={name}); "
+             "if it is a name from a paper, the paper's gene list or the organism's systematic name will find the "
+             "gene.")
+    return ChatResponse(reply=reply, model=settings.llm_model,
+                        tools_used=[ToolUse(name="get_gene", arguments={"gene": name})],
+                        sources=[Source(label=f"CGD gene lookup: {name}")])
+
+
+# "I have a sequence from C. parapsilosis with no name. How can CGD help me identify its ortholog in C. albicans?"
+SEQUENCE_ORTHOLOG_RE = re.compile(r"\bsequence\b[^?]*\b(?:ortholog|homolog|counterpart|equivalent)", re.IGNORECASE)
+
+
+def _answer_sequence_ortholog(db: Session, question: str) -> Optional[ChatResponse]:
+    """The route from an unnamed sequence to its ortholog in another species: BLAST, then the gene's Homology tab or
+    the Ortholog Converter (the model invented assembly numbers and species names)."""
+    if not SEQUENCE_ORTHOLOG_RE.search(question) or GENE_NAME_RE.search(question.replace("C. albicans", "")):
+        return None
+    species_re = r"\b(albicans|auris|glabrata|parapsilosis|tropicalis|dubliniensis)\b"
+    species = [w.lower() for w in re.findall(species_re, question, re.IGNORECASE)]
+    source = species[0] if species else None
+    target = next((sp for sp in species[1:] if sp != source), "albicans" if source != "albicans" else None)
+    names = _blast_genome_names()
+    strain = next((n for n in names[0] if source and source in n.lower()), None) if names else None
+    source_label = f"*C. {source}*" if source else "its species"
+    target_label = f"*C. {target}*" if target else "the other species"
+    steps = [
+        f"1. **Find the gene:** BLAST the sequence against {strain or source_label} with [BLAST](/blast) "
+        "([help](/help/blast)): in Step 2, \"Select one or more target genomes\", choose that genome. The best hit "
+        "is the gene your sequence comes from; its name links to its CGD gene page.",
+        f"2. **Find its ortholog:** on that gene's page, the Homology tab lists its orthologs from CGD's ortholog data "
+        f"(CGOB ortholog groups), including the {target_label} gene if there is one. For several genes at once, use "
+        f"the [Ortholog Converter](/ortholog-converter).",
+        f"BLASTing the sequence directly against {target_label} finds its best match there, which is a sequence "
+        "similarity hit, not necessarily the ortholog.",
+    ]
+    parts = [f"CGD can take an unnamed {source_label} sequence to its {target_label} ortholog in two steps:",
+             "\n".join(steps[:2]), steps[2]]
+    if names:
+        parts.append("**Genomes the [BLAST](/blast) tool searches:** " + "; ".join(names[0]) + ".")
+    return ChatResponse(reply="\n\n".join(parts), model=settings.llm_model,
+                        sources=[Source(label="CGD help: BLAST Searches", link="/help/blast"),
+                                 Source(label="Ortholog Converter", link="/ortholog-converter")])
+
+
+# "A paper from 2024 reports ... Does CGD cite it, and what references does CGD list for RIM101?"
+YEAR_PAPERS_RE = re.compile(r"\b((?:19|20)\d{2})\b")
+PAPERS_WORD_RE = re.compile(r"\b(?:papers?|cites?|cited|references?|publications?|articles?|literature)\b",
+                            re.IGNORECASE)
+SUBJECT_RE = re.compile(r"\b(?:in|on|about)\s+([A-Za-z][\w-]*(?:\s+[a-z][\w-]*){0,2})")
+
+
+def _answer_papers_by_year(db: Session, question: str) -> Optional[ChatResponse]:
+    """A gene's papers in CGD from the year the question names, with whether their titles mention its subject."""
+    year = YEAR_PAPERS_RE.search(question)
+    names = [n for n in GENE_NAME_RE.findall(question) if not STRAIN_NAME_RE.fullmatch(n)]
+    if not year or not PAPERS_WORD_RE.search(question) or len(set(names)) != 1:
+        return None
+    gene, year = names[0].upper(), int(year.group(1))
+    data = chat_tools.get_references(db, gene, "albicans", limit=25, year=year)
+    entry = next((v for k, v in data.items() if isinstance(v, dict)), None) \
+        if isinstance(data, dict) and not data.get("error") else None
+    if not entry:
+        return None
+    papers = entry.get("recent_papers") or []
+    count = entry.get("reference_count") or 0
+    tab = entry.get("literature_page") or f"/locus/{gene}?tab=literature"
+    subject_match = SUBJECT_RE.search(question.replace(gene, ""))
+    subject = subject_match.group(1).strip() if subject_match else None
+    subject_words = [w for w in re.findall(r"[A-Za-z]{2,}", subject or "")
+                     if w.lower() not in {"the", "and", "of", "a", "an", "new"}]
+    lines, mentioning = [], []
+    topics_of = chat_tools.reference_topics(db, [p["link"].rsplit("/", 1)[-1] for p in papers if p.get("link")])
+    for p in papers:
+        citation = p.get("citation") or ""
+        title = re.sub(r"^.*?\(\d{4}\)\s*", "", citation).strip()
+        label = chat_tools._short_citation(citation) + (f", PMID {p['pmid']}" if p.get("pmid") else "")
+        topics = topics_of.get((p.get("link") or "").rsplit("/", 1)[-1], [])  # literature topics only
+        if subject_words and any(re.search(rf"\b{re.escape(w)}", title, re.IGNORECASE) for w in subject_words):
+            mentioning.append(label)
+        lines.append(f"- [{label}]({p['link']}) - {title}" + (f"\n  - Topics: {'; '.join(topics)}" if topics else "")
+                     if p.get("link") else f"- {label} - {title}")
+    if papers:
+        opening = (f"CGD links **{len(papers)} paper{'s' if len(papers) != 1 else ''} from {year}** to **[{gene}]"
+                   f"(/locus/{gene})** (of its {count:,} papers):")
+        if subject:
+            opening_tail = (f"Of these, {len(mentioning)} mention{'s' if len(mentioning) == 1 else ''} "
+                            f"\"{subject}\" in the title: {'; '.join(mentioning)}." if mentioning else
+                            f"None of their titles mentions \"{subject}\"; the paper you mean may not be in CGD yet, "
+                            f"or its title may use other words.")
+        else:
+            opening_tail = ""
+        parts = [opening, "\n".join(lines)] + ([opening_tail] if opening_tail else [])
+    else:
+        parts = [f"CGD links no paper from {year} to **[{gene}](/locus/{gene})** (of its {count:,} papers)."]
+    parts.append(f"All {count:,} papers, with their topics, are on {gene}'s [Literature tab]({tab}).")
+    return ChatResponse(reply="\n\n".join(parts), model=settings.llm_model,
+                        tools_used=[ToolUse(name="get_references", arguments={"gene": gene, "year": year})],
+                        sources=[Source(label=f"{gene} references ({count:,} papers)", link=tab)])
 
 
 # "What are the most recent papers curated for NDT80, and what topics do they cover?": CGD's references, written by the
@@ -2131,7 +2254,8 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     tool_help = _answer_tool_howto(history[-1].content)
     if tool_help:
         return _with_blast_genomes(tool_help, history[-1].content)
-    for server_answer in (_answer_alleles_concept, _answer_genetic_code, _answer_old_name, _answer_orthologs,
+    for server_answer in (_answer_unknown_gene, _answer_sequence_ortholog, _answer_papers_by_year,
+                          _answer_alleles_concept, _answer_genetic_code, _answer_old_name, _answer_orthologs,
                           _answer_gene_family, _answer_recent_papers):
         try:
             answered = server_answer(db, history[-1].content)
@@ -2162,6 +2286,7 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     response = _with_paper_status(db, response, history[-1].content)
     response = _with_domain_block(db, response, history[-1].content)
     response = _with_go_evidence_split(db, response, history[-1].content)
+    response = _with_sequence_block(db, response, history[-1].content)
     response = _with_named_gene_block(db, response, history[-1].content)
     response = _with_regulation_both_ways(db, response, history[-1].content)
     response = _with_regulation_targets_line(response, history[-1].content)
@@ -2795,6 +2920,64 @@ def _with_paper_status(db: Session, response: ChatResponse, question: str) -> Ch
 BLAST_GENOMES_RE = re.compile(r"\b(?:strains?|genomes?|organisms?|species|datasets?|databases?)\b[^.?]*\b(?:"
                               r"available|offered|included|supported|can|which|what)\b|\b(?:which|what)\b[^.?]*\b"
                               r"(?:strains?|genomes?|organisms?|species|datasets?|databases?)\b", re.IGNORECASE)
+
+
+def _blast_genome_names() -> Optional[tuple[list[str], list[str]]]:
+    """The BLAST tool's target genomes: (current, earlier assemblies), full names."""
+    try:
+        from cgd.api.services import blast_service
+        organisms = blast_service.get_blast_organisms()
+    except Exception as exc:  # no list
+        logger.warning("chat: no BLAST genome list: %s", exc)
+        return None
+    current, older = [], []
+    for o in organisms:
+        if o.full_name not in current and o.full_name not in older:
+            (older if re.search(r"Assembly (?:19|21)\)", o.full_name) else current).append(o.full_name)
+    return (current, older) if current else None
+
+
+SEQUENCE_REQUEST_RE = re.compile(r"\b(?:give|show|print|send|paste|what is|get|need)\b[^?.]*\b(protein|amino acid|"
+                                 r"coding|genomic|dna|nucleotide)\s+sequence", re.IGNORECASE)
+DOWNLOAD_WORD_RE = re.compile(r"\bdownload", re.IGNORECASE)
+
+
+def _with_sequence_block(db: Session, response: ChatResponse, question: str) -> ChatResponse:
+    """
+    "Give me the protein sequence for SAP2": the sequence itself as FASTA after the answer's opening (the model's
+    copy was stripped, leaving empty code marks), and, when the question asks where to download sequences, the
+    species' download directory.
+    """
+    asked = SEQUENCE_REQUEST_RE.search(question)
+    names = [n for n in GENE_NAME_RE.findall(question) if not STRAIN_NAME_RE.fullmatch(n)]
+    if not asked or len(set(names)) != 1:
+        return response
+    kind = "protein" if asked.group(1).lower() in ("protein", "amino acid") else "genomic"
+    found = chat_tools.gene_sequence(db, names[0], kind)
+    if not found:
+        return response
+    residues = found["residues"]
+    gene = names[0].upper()
+    unit = "aa" if kind == "protein" else "bp"
+    header = f">{gene} {found['systematic_name']} {kind} ({len(residues):,} {unit})"
+    fasta = "\n".join([header] + [residues[i:i + 60] for i in range(0, len(residues), 60)])
+    block = f"**{kind.capitalize()} sequence of {gene}:**\n```\n{fasta}\n```"
+    text = re.sub(r"^[ \t]*`{1,3}[ \t]*$\n?", "", response.reply, flags=re.MULTILINE)  # empty code marks
+    text = re.sub(r"^[ \t]*>[^\n]*$\n?", "", text, flags=re.MULTILINE)  # the model's FASTA header left behind
+    text = re.sub(r"^\**[^\n]{0,60}sequences?\**[^\n]{0,40}(?:available|found) at:\s*$\n?", "", text,
+                  flags=re.MULTILINE | re.IGNORECASE)  # a heading with nothing under it
+    paragraphs = [p for p in re.sub(r"\n{3,}", "\n\n", text).split("\n\n") if p.strip()]
+    extra = []
+    if DOWNLOAD_WORD_RE.search(question):
+        species = next((b for b in BULK_DOWNLOADS if found["organism"] and b[1].split("_")[1] in
+                        found["organism"].lower()), BULK_DOWNLOADS[0])
+        folder = f"/download/sequence/{species[2]}/"
+        extra.append(f"**Sequences of all genes:** ready-made FASTA files (genomic, coding, protein) are in CGD's "
+                     f"sequence download directory, [{species[2]}]({folder}); for a list of genes, use "
+                     "[Batch Download](/batch-download).")
+    at = next((i for i, p in enumerate(paragraphs) if p.startswith("**Main GO")), len(paragraphs))
+    reply = "\n\n".join(paragraphs[:1] + [block] + paragraphs[1:at] + extra + paragraphs[at:])
+    return response.model_copy(update={"reply": reply})
 
 
 def _with_blast_genomes(response: ChatResponse, question: str) -> ChatResponse:

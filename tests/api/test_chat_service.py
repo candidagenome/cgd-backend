@@ -3333,3 +3333,48 @@ def test_regulation_both_ways_is_written_by_the_server(monkeypatch):
     assert ("**Targets of BCR1:** CGD documents 3,418 genes regulated by BCR1. The first 1, in alphabetical order:\n"
             "- [ALS3](/locus/CR_07070C_A) (CR_07070C_A) - activated; evidence: expression") in out
     assert "” (" not in out and out.endswith("CGD's description cites: [Nobile et al. 2005](/reference/A).")
+
+
+def test_unknown_gene_gets_a_plain_answer(monkeypatch):
+    monkeypatch.setattr(chat_tools, "get_gene", lambda db, g, o=None: {"found": False, "message": "No CGD locus."})
+    reply = chat_service._answer_unknown_gene(None, "What is the function of gene XYZ123 in C. albicans?").reply
+    assert reply.startswith("CGD has no gene named **XYZ123**")
+    assert chat_service._answer_unknown_gene(None, "How does CO2 sensing affect hyphal growth?") is None
+
+
+def test_papers_by_year_lists_that_years_papers(monkeypatch):
+    monkeypatch.setattr(chat_tools, "get_references", lambda db, g, o=None, limit=10, year=None: {
+        "Candida albicans SC5314": {"reference_count": 137, "literature_page": "/locus/RIM101?tab=literature",
+                                    "recent_papers": [{"citation": "Soll DR (2024) White-opaque switching. MMBR",
+                                                       "pmid": 3, "link": "/reference/C3", "topics": []}]}})
+    monkeypatch.setattr(chat_tools, "reference_topics", lambda db, ids: {"C3": ["Phenotypic Switching"]})
+    reply = chat_service._answer_papers_by_year(None, "A paper from 2024 reports a new function for RIM101 in pH "
+                                                "sensing. Does CGD cite it?").reply
+    assert reply.startswith("CGD links **1 paper from 2024** to **[RIM101](/locus/RIM101)** (of its 137 papers):")
+    assert "- [Soll et al. 2024, PMID 3](/reference/C3) - White-opaque switching. MMBR\n  - Topics: Phenotypic " \
+        "Switching" in reply
+    assert 'None of their titles mentions "pH sensing"' in reply
+
+
+def test_motif_question_prefers_patmatch(monkeypatch):
+    sections = [{"path": "/help/patmatch", "section": "Description", "text": "PatMatch finds motifs."},
+                {"path": "/help/patmatch", "section": "Using PatMatch", "text": "Enter a pattern."},
+                {"path": "/help/blast", "section": "Using BLAST", "text": "Enter a sequence."}]
+    monkeypatch.setattr(chat_tools, "_help_sections", lambda: (sections, {}))
+    monkeypatch.setattr(chat_tools, "site_pages",
+                        lambda: {"/help/patmatch": "Pattern Matching", "/patmatch": "PatMatch"})
+    reply = chat_service._answer_tool_howto("How do I use BLAST / Pattern Match to find genes with a motif?").reply
+    assert reply.startswith("From CGD's [PatMatch help page](/help/patmatch)")
+    assert "use [BLAST](/blast)" in reply
+
+
+def test_sequence_block_replaces_the_stripped_copy(monkeypatch):
+    from cgd.schemas.chat_schema import ChatResponse
+    monkeypatch.setattr(chat_tools, "gene_sequence", lambda db, g, k="protein", o=None: {
+        "organism": "Candida albicans SC5314", "systematic_name": "CR_07800W_A", "residues": "MFLKN"})
+    reply = "SAP2 is a proteinase.\n`\n`\n>CR_07800W_A protein\n\n**Main GO processes:** x."
+    out = chat_service._with_sequence_block(None, ChatResponse(reply=reply, model="m"),
+                                            "Give me the protein sequence for SAP2 and where to download sequences.")
+    assert out.reply.startswith("SAP2 is a proteinase.\n\n**Protein sequence of SAP2:**\n```\n>SAP2 CR_07800W_A "
+                                "protein (5 aa)\nMFLKN\n```")
+    assert ">CR_07800W_A protein\n" not in out.reply and "/download/sequence/C_albicans_SC5314/" in out.reply

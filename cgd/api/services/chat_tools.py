@@ -714,6 +714,23 @@ def genes_near(db: Session, gene: str, distance_bp: int = 10000, organism: Optio
             "genome_browser": browser, "total": len(genes), "genes": genes, "table": table}
 
 
+def gene_sequence(db: Session, gene: str, kind: str = "protein", organism: Optional[str] = None) -> Optional[dict]:
+    """A gene's current genomic or protein sequence (residues) from the same data as its Sequence tab."""
+    try:
+        details = _as_dict(locus_service.get_locus_sequence_details(db, gene))["results"]
+    except Exception as exc:  # no sequence
+        logger.warning("chat: no sequence for %s: %s", gene, exc)
+        return None
+    org = next((o for o in details if organism and organism.lower() in o.lower()),
+               next((o for o in details if o.startswith("Candida albicans")), next(iter(details), None)))
+    d = details.get(org) or {}
+    seq = next((x for x in d.get("sequences") or [] if x.get("is_current") and x.get("seq_type") == kind
+                and x.get("residues")), None)
+    if not seq:
+        return None
+    return {"organism": org, "systematic_name": d.get("feature_name"), "residues": seq["residues"].rstrip("*")}
+
+
 def _chromosome_name(name: str) -> str:
     """A chromosome as people write it: Ca22chrRA_C_albicans_SC5314 -> chromosome R, Chr1_C_auris -> chromosome 1."""
     short = name.split("_C_")[0]
@@ -902,7 +919,7 @@ def get_phenotypes(db: Session, gene: str, organism: Optional[str] = None) -> di
 
 
 def get_references(db: Session, gene: str, organism: Optional[str] = None, limit: int = 10,
-                   topic: Optional[str] = None) -> dict:
+                   topic: Optional[str] = None, year: Optional[int] = None) -> dict:
     """
     How many papers CGD links to the gene, the literature topics, and the most recent papers (each with its CGD
     literature topics and the other genes it covers); with ``topic``, only the papers CGD tags with that topic.
@@ -919,9 +936,12 @@ def get_references(db: Session, gene: str, organism: Optional[str] = None, limit
                 topics[entry["topic_name"]] += entry.get("count") or 0
         tagged = [r for r in refs if topic and any(t.lower() == topic.lower() for t in r.get("topics") or [])]
         shown = tagged if topic else refs
+        if year:
+            shown = [r for r in shown if r.get("year") == year]
         out[org] = {
             "literature_page": f"/locus/{gene}?tab=literature",
             "reference_count": len(refs),
+            **({"year": year, "year_paper_count": len(shown)} if year else {}),
             "top_topics": dict(topics.most_common(10)),
             "topic_names": sorted(topics),
             **({"topic": topic, "topic_paper_count": len(tagged)} if topic else {}),
