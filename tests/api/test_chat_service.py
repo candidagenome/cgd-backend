@@ -2362,3 +2362,8 @@ class TestDrugAnswersForAGene:
     def test_reflecting_clauses_go(self):
         text = "CAP1 mutants show altered resistance to chemicals, reflecting a broader role in xenobiotic response."
         assert chat_service._drop_conclusions(text) == "CAP1 mutants show altered resistance to chemicals."
+
+
+def test_old_assembly_features_are_not_in_go_lists():
+    assert chat_tools._old_assembly_name("orf19.3524") and chat_tools._old_assembly_name("ORF21.10")
+    assert not chat_tools._old_assembly_name("C2_04930C_A") and not chat_tools._old_assembly_name(None)

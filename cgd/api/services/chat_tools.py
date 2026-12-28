@@ -493,6 +493,12 @@ def find_genes(db: Session, keywords: str, organism: Optional[str] = None, limit
     }), [table])
 
 
+def _old_assembly_name(feature_name: Optional[str]) -> bool:
+    """An Assembly 19/21 feature name (orf19.3524), left out of gene lists as in the description search: such a
+    feature can still carry annotations after being merged into a current gene."""
+    return bool(feature_name) and feature_name.lower().startswith(("orf19.", "orf21."))
+
+
 def genes_with_go_term(db: Session, goid: str, organism: Optional[str] = None, limit: int = 40) -> dict:
     """
     Genes of one species annotated to a GO term or its descendants (default C. albicans): those with the most
@@ -502,7 +508,7 @@ def genes_with_go_term(db: Session, goid: str, organism: Optional[str] = None, l
     if organism_no is None:
         return {"error": f"Unknown organism {organism}."}
     d = _as_dict(go_service.get_go_term_genes(db, goid, organism_no))
-    genes = d.get("genes") or []
+    genes = [g for g in d.get("genes") or [] if not _old_assembly_name(g.get("feature_name"))]
     term_id = d.get("goid") or goid
     papers = _paper_counts(db, [g["feature_no"] for g in genes])
     support = _term_evidence(db, term_id, [g["feature_no"] for g in genes])
@@ -558,8 +564,9 @@ def genes_with_go_term(db: Session, goid: str, organism: Optional[str] = None, l
              f"CGD papers for this term):" if words
              else "Examples, ranked by mutant evidence and CGD papers for this term:")
     # The GO term page's headline count is manually curated genes: give it too when computational ones add more
-    curated = len(_as_dict(go_service.get_go_term_genes(db, term_id, organism_no,
-                                                        include_computational=False)).get("genes") or [])
+    curated_genes = _as_dict(go_service.get_go_term_genes(db, term_id, organism_no,
+                                                          include_computational=False)).get("genes") or []
+    curated = len([g for g in curated_genes if not _old_assembly_name(g.get("feature_name"))])
     curated_note = f", {curated:,} of them manually curated" if curated < len(genes) else ""
     # What the list is made of, in the server's words (the model rewrote "mention hyphal" as "mention hyphal growth"
     # and added "supporting a role"); the answer gives it after the opening's caveat
