@@ -2984,3 +2984,16 @@ def test_about_one_named_gene():
     assert chat_service._about_one_named_gene("How do FKS1 mutations contribute to echinocandin resistance?")
     assert not chat_service._about_one_named_gene("Which genes besides FKS1 confer caspofungin resistance?")
     assert not chat_service._about_one_named_gene("Which gene deletions decrease resistance to fluconazole?")
+
+
+def test_model_answer_after_main_go_moves_up():
+    text = ("ERG11 is the azole target.\n\n**Main GO processes:** [a](/go/GO:0000001).\n\n"
+            "Substitutions are:\n- Y132F\n\nCGD's description cites: [K](/reference/A).")
+    assert chat_service._model_text_before_main_go(text) == (
+        "ERG11 is the azole target.\n\nSubstitutions are:\n- Y132F\n\n**Main GO processes:** [a](/go/GO:0000001)."
+        "\n\nCGD's description cites: [K](/reference/A).")
+
+
+def test_amino_acid_substitutions_are_not_a_sequence_question():
+    assert not chat_service.SEQUENCE_QUESTION_RE.search("Which ERG11 amino acid substitutions cause resistance?")
+    assert chat_service.SEQUENCE_QUESTION_RE.search("How many amino acids is ERG11?")

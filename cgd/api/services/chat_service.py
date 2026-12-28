@@ -142,8 +142,10 @@ LOCATION_QUESTION_RE = re.compile(r"\b(?:chromosomes?|coordinates?|genomic (?:lo
 # Questions about where a protein is in the cell, not where its gene is in the genome
 LOCALIZATION_QUESTION_RE = re.compile(r"\b(?:locali[sz]\w*|subcellular|cellular component|compartment)\b",
                                       re.IGNORECASE)
+# ("amino acid substitutions", "residue changes" are about mutations, not the sequence)
 SEQUENCE_QUESTION_RE = re.compile(r"\b(?:sequences?|fasta|residues|amino acids?|nucleotides?|lengths?|how long|"
-                                  r"size)\b", re.IGNORECASE)
+                                  r"size)\b(?! (?:substitutions?|changes?|mutations?|variants?|alterations?|"
+                                  r"replacements?|polymorphisms?))", re.IGNORECASE)
 # A gene list's opening sentence ("*Candida auris* has 43 genes whose CGD descriptions mention ...")
 OPENING_RESULT_RE = re.compile(r'"opening": "((?:[^"\\]|\\.)*)"')
 # The line a gene list's lookup gives to introduce the example bullets (it says how they were ranked)
@@ -854,7 +856,7 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
             reply = _drop_drug_section(reply)  # the server's drug line replaces the model's version
         if extras or (papers and len(papers) == 1):
             reply = _drop_missing_claims(reply)  # the server adds what the model said CGD lacked
-        reply = _with_gene_facts(reply, extras)
+        reply = _with_gene_facts(_model_text_before_main_go(reply), extras)
         reply = _with_go_block(reply, go_blocks)
         if reply and cites_lines and len(cites_lines) == 1 and not CITES_LINE_RE.search(reply):
             # A one-gene answer that left out the description's citations: CGD's own line
@@ -2213,6 +2215,24 @@ def _tidy_gene_prose(text: str) -> str:
     """
     text = INLINE_CITES_RE.sub(lambda m: f"\n\n{m.group(1)}", text)
     return QUOTE_ELLIPSIS_RE.sub("", text)
+
+
+def _model_text_before_main_go(text: str) -> str:
+    """
+    The model's paragraphs written after the Main GO line (its answer to the question: "Amino-acid substitutions ...
+    are:") go before it, so the server's blocks inserted before Main GO do not push the answer to the bottom. The
+    cites line stays last.
+    """
+    paragraphs = text.split("\n\n")
+    at = next((i for i, p in enumerate(paragraphs) if MAIN_GO_LINE_RE.match(p)), None)
+    if at is None:
+        return text
+    after = paragraphs[at + 1:]
+    moved = [p for p in after if not CITES_START_RE.match(p) and not p.startswith("**")]
+    if not moved:
+        return text
+    kept = [p for p in after if p not in moved]
+    return "\n\n".join(paragraphs[:at] + moved + [paragraphs[at]] + kept)
 
 
 def _with_gene_facts(text: str, lines: Optional[set]) -> str:
