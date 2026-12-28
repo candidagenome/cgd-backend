@@ -2632,6 +2632,32 @@ def test_tool_howto_questions_are_answered_from_the_help_page(enabled, monkeypat
     reply = chat_service.chat(None, ask("How to design CRISPR sgRNA for a specific Candida gene?")).reply
     assert reply.startswith("From CGD's help page for the CRISPR Guide RNA Designer ([About the CRISPR Guide RNA "
                             "Designer](/help/crispr)): The CRISPR Guide RNA Designer designs sgRNAs for Candida.")
-    step = '**[Quick Start](/help/crispr#quick-start):** Enter your target: a gene name or DNA. Click "Design Guides".'
-    assert step in reply
+    assert '- **[Quick Start](/help/crispr#quick-start):** Enter your target: a gene name or DNA. Click "Design ' \
+        'Guides".' in reply
     assert "Warning Flags" not in reply and reply.endswith("Open the tool: [CRISPR Guide RNA Designer](/crispr).")
+
+
+def test_howto_steps_split_at_step_marks_and_run_on_labels():
+    head, steps = chat_service._howto_steps("The query page has options. Step 1: Choose Strain: Pick one. "
+                                            "Step 2: Enter your gene(s): Type them. Step 3: Choose your ontology.")
+    assert head == "The query page has options."
+    assert steps == ["Step 1: Choose Strain: Pick one.", "Step 2: Enter your gene(s): Type them.",
+                     "Step 3: Choose your ontology."]
+    head, steps = chat_service._howto_steps(
+        "Enter your target: Provide a gene name or paste a DNA sequence directly Select organism: Choose the species "
+        "Configure CRISPR system: Select your PAM Click \"Design Guides\": The tool ranks guides")
+    assert head == "" and steps == ["Enter your target: Provide a gene name or paste a DNA sequence directly",
+                                    "Select organism: Choose the species", "Configure CRISPR system: Select your PAM",
+                                    "Click \"Design Guides\": The tool ranks guides"]
+    assert chat_service._howto_steps("Plain prose: one label only.") == ("Plain prose: one label only.", [])
+
+
+def test_howto_lead_starts_where_the_intro_names_the_tool():
+    text = ("The GO project gives a common language. Genes are annotated to granular terms. It is useful to move up "
+            "the GO tree to find parent terms genes share. The GO Term Finder tool allows you to do this. "
+            "It is described in Boyle et al (2004).")
+    assert chat_service._howto_lead(text, "GO Term Finder") == (
+        "It is useful to move up the GO tree to find parent terms genes share. The GO Term Finder tool allows you to "
+        "do this. It is described in Boyle et al (2004).")
+    opening = "This resource allows retrieval of sequences and GO annotations. CGD's Batch Download tool and others."
+    assert chat_service._howto_lead(opening, "Batch Download") == opening

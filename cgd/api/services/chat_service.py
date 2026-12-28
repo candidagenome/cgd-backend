@@ -1057,17 +1057,60 @@ TOOL_HELP_PAGES = (  # (question words, help page, tool page)
     (r"\bwebprimer\b|\bprimer design\b|\bdesign primers?\b", "/help/webprimer", "/webprimer"),
 )
 HOWTO_INTRO_RE = re.compile(r"^(?:description|overview|background|uses & input)", re.IGNORECASE)
-HOWTO_STEPS_RE = re.compile(r"quick start|^using\b|^step\b|query page|building|input|choosing|^\d+\.", re.IGNORECASE)
+HOWTO_STEPS_RE = re.compile(r"quick start|^using\b|^step\b|query page|building|input|choosing|^\d+\.|"
+                            r"dna source|primers\b", re.IGNORECASE)
 
 
 def _sentences_upto(text: str, limit: int) -> str:
     """Whole sentences of a help text up to about ``limit`` characters."""
     out = ""
-    for sentence in re.split(r"(?<!\b[A-Z]\.)(?<=[.!?])\s+", text.strip()):
+    for sentence in SENTENCE_SPLIT_RE.split(text.strip()):
         if out and len(out) + len(sentence) > limit:
             return out + " ..."
         out = f"{out} {sentence}".strip()
     return out
+
+
+SENTENCE_SPLIT_RE = re.compile(r"(?<!\b[A-Z]\.)(?<=[.!?])\s+")
+STEP_MARK_RE = re.compile(r"(?=\bStep \d+[:.]\s)")
+# A short "Label:" heading run on after the previous step ("... a DNA sequence directly Select organism: Choose ...")
+# (a capitalized word, not an acronym like PAM, then up to three more words)
+RUN_ON_LABEL_RE = re.compile(r"\"?[A-Z][a-z][^\s:.]*(?:\s+[^\s:.]+){0,3}:\s")
+
+
+def _howto_steps(text: str) -> tuple[str, list[str]]:
+    """A help section's text as (text before the steps, steps), split at "Step N:" or at run-on "Label:" headings."""
+    parts = [p.strip() for p in STEP_MARK_RE.split(text) if p.strip()]
+    if len(parts) >= 3 or (len(parts) == 2 and parts[0].startswith("Step")):
+        head = "" if parts[0].startswith("Step") else parts.pop(0)
+        return head, parts
+    starts = [m.start() for m in RUN_ON_LABEL_RE.finditer(text)
+              if m.start() == 0 or re.match(r"[A-Za-z0-9)\"']\s", text[m.start() - 2:m.start()])]
+    if starts and starts[0] != 0:
+        starts.insert(0, 0)
+    parts = [text[a:b].strip() for a, b in zip(starts, starts[1:] + [len(text)])]
+    if len(parts) >= 3:
+        return "", parts
+    return text, []
+
+
+# An opening sentence that already says what the tool does ("This resource allows simultaneous retrieval of ...")
+DESCRIBES_TOOL_RE = re.compile(r"\b(?:allows?|lets you|enables?|is a tool|designed to|this (?:resource|tool))\b",
+                               re.IGNORECASE)
+
+
+def _howto_lead(text: str, tool: str) -> str:
+    """
+    What the tool does: the help intro from the first sentence that names the tool (with the sentence before it when
+    that one says "allows you to do this"), else the intro's opening.
+    """
+    sentences = SENTENCE_SPLIT_RE.split(text.strip())
+    i = next((n for n, x in enumerate(sentences) if tool.lower() in x.lower()), None)
+    if i is None or i == 0 or DESCRIBES_TOOL_RE.search(sentences[0]):
+        return _sentences_upto(text, 420)
+    if re.search(r"\b(?:this|these|that|it)\.?$", sentences[i].rstrip(".")) or len(sentences[i]) < 60:
+        i -= 1
+    return _sentences_upto(" ".join(sentences[i:]), 420)
 
 
 def _answer_tool_howto(question: str) -> Optional[ChatResponse]:
@@ -1099,21 +1142,24 @@ def _answer_tool_howto(question: str) -> Optional[ChatResponse]:
     steps, seen, total = [], set(), 0
     for sec in sections:
         name = (sec.get("section") or "").strip()
-        if sec is intro or not HOWTO_STEPS_RE.search(name) or total > 1800:
+        if sec is intro or not HOWTO_STEPS_RE.search(name) or total > 2600:
             continue
-        text = _sentences_upto(sec["text"], 650)
-        if text in seen:
+        head, items = _howto_steps(sec["text"])
+        head = _sentences_upto(head, 300 if items else 650)
+        items = [_sentences_upto(x, 320) for x in items]
+        if (head, tuple(items)) in seen:
             continue
-        seen.add(text)
-        total += len(text)
+        seen.add((head, tuple(items)))
+        total += len(head) + sum(len(x) for x in items)
         link = f"{help_path}#{sec['anchor']}" if sec.get("anchor") else help_path
-        steps.append(f"**[{name}]({link}):** {text}" if name else text)
+        label = f"**[{name}]({link}):**" if name else ""
+        steps.append("\n".join([f"- {label} {head}".rstrip()] + [f"  - {x}" for x in items]))
     if not steps:
         return None
-    lead = _sentences_upto(intro["text"], 420)
+    lead = _howto_lead(intro["text"], tool_title)
     reply = "\n\n".join(
-        [f"From CGD's help page for the {tool_title} ([{title}]({help_path})): {lead}"] + steps
-        + [f"The [help page]({help_path}) has the full instructions. Open the tool: [{tool_title}]({tool_path})."])
+        [f"From CGD's help page for the {tool_title} ([{title}]({help_path})): {lead}", "\n".join(steps),
+         f"The [help page]({help_path}) has the full instructions. Open the tool: [{tool_title}]({tool_path})."])
     return ChatResponse(reply=reply, model=settings.llm_model,
                         tools_used=[ToolUse(name="search_help", arguments={"query": tool_title})],
                         sources=[Source(label=f"CGD help: {title}", link=help_path),
