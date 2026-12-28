@@ -3041,3 +3041,34 @@ def test_citations_with_a_bare_pmid_get_links(monkeypatch):
     assert chat_service._with_pmid_links(None, ChatResponse(reply=reply, model="m")).reply == (
         "CGD's description cites: [Sun et al. 2023, PMID 36723430](/reference/CAL1), "
         "[Liu et al. 1994, PMID 7992058](/reference/CAL2).")
+
+
+def test_main_go_comes_from_the_asked_gene_only(enabled, monkeypatch):
+    def run_tool(db, name, args):
+        if name == "get_go_annotations":
+            link = f"/go/GO:000000{len(args['gene'])}"
+            return json.dumps({"main_go_processes": f"**Main GO processes:** [{args['gene']} term]({link}).",
+                               "biological_process": [{"term": f"{args['gene']} term", "link": link}]}), []
+        return json.dumps({"gene_name": args.get("gene")}), []
+
+    monkeypatch.setattr(chat_tools, "run_tool_with_tables", run_tool)
+    scripted_model(monkeypatch, [{"content": "", "tool_calls": [
+        tool_call("get_go_annotations", {"gene": "CPH1"}), tool_call("get_go_annotations", {"gene": "STE12"}, "c2")]},
+        {"content": "CPH1 is a transcription factor."}])
+    reply = chat_service.chat(None, ask("What does CPH1 do?")).reply
+    assert "**Main GO processes:** [CPH1 term]" in reply and "STE12 term" not in reply
+
+
+def test_gene_labelled_paper_links_and_cannot_confirm_claims_go(monkeypatch):
+    from cgd.schemas.chat_schema import ChatResponse, ToolUse as TU
+    monkeypatch.setattr(chat_service, "_ortholog_lines", lambda db, q: (
+        "CPH1", ["- *S. cerevisiae* S288C: [STE12](/sc/locus/YHR084W) (YHR084W)"], "/locus/CPH1?tab=homology"))
+    reply = ("CPH1 has the ortholog STE12 (YHR084W). Consequently, CGD cannot confirm whether its functions are "
+             "conserved.\n\nCPH1 is a transcription factor.")
+    out = chat_service._with_ortholog_block(None, ChatResponse(reply=reply, model="m", tools_used=[
+        TU(name="get_gene", arguments={"gene": "CPH1"})]), "What is the S. cerevisiae ortholog of CPH1, and is its "
+        "function conserved?").reply
+    assert out.startswith("CPH1 has the ortholog STE12 (YHR084W).\n\n**Orthologs of CPH1 in CGD's data:**")
+    linked = re.sub(r"[ \t]*/?[ \t]*\[([A-Za-z][A-Za-z0-9]{1,5}\d[A-Za-z]?)\]\(/reference/[^)\s]+\)", "",
+                    "STE12 (YHR084W) /[STE12](/reference/CAL0081944).")
+    assert linked == "STE12 (YHR084W)."

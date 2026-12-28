@@ -820,6 +820,11 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
     # cites line, paper list (the model looked up three genes; one gene's GO, cites and papers were added)
     genes_looked_up = {str(t.arguments.get("gene", "")).upper() for t in used
                        if t.name in PER_GENE_TOOLS and t.arguments.get("gene")}
+    asked_genes = {n.upper() for n in GENE_NAME_RE.findall(question) if not STRAIN_NAME_RE.fullmatch(n)}
+    if asked_genes and genes_looked_up & asked_genes:
+        # An ortholog the model also looked up (STE12 for "Is CPH1's function conserved?") does not make it an
+        # answer about several genes
+        genes_looked_up &= asked_genes
     if len(_distinct_genes(genes_looked_up)) > 1:
         main_go, cites_lines, papers = set(), {}, []
         extras = {e for e in extras or set() if not e.startswith(DRUG_BLOCK_START)}
@@ -1792,6 +1797,8 @@ MISSING_CLAIM_RE = re.compile(r"\b(?:does not|doesn't|do not|cannot|can't) (?:\w
                               r"(?:provide|list|include|contain|have|record|"
                               r"show|give|be identified)\b|"
                               r"\b(?:does not|doesn't) have an? (?:[\w-]+ ){0,2}page\b|"
+                              r"\bno (?:CGD )?(?:locus |gene )?page\b|"
+                              r"\bcannot (?:confirm|determine|evaluate|say)\b|\bprovides? no evidence\b|"
                               r"\bno (?:additional|other|further) genes?\b|"
                               r"\bnot (?:available|provided|listed|recorded)\b|\bcannot be (?:identified|determined)\b|"
                               r"\b(?:has|have|contains?|holds?) no (?:[\w-]+ ){0,2}"
@@ -1963,6 +1970,11 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     response = _with_gene_phenotypes(db, response, history[-1].content)
     response = _with_ortholog_block(db, response, history[-1].content)
     reply = re.sub(r"\s*\(\s*link\s*:\s*(?=\[)", " (", response.reply)  # "resistance(link:[Barker ...](...))"
+    # A paper link labelled with a gene name ("STE12 (YHR084W) /[STE12](/reference/CAL0081944)") points to a paper,
+    # not the gene: it goes
+    reply = re.sub(r"[ \t]*/?[ \t]*\[([A-Za-z][A-Za-z0-9]{1,5}\d[A-Za-z]?)\]\(/reference/[^)\s]+\)", "", reply)
+    # "STE12 (no CGD locus page for STE12 in S. cerevisiae)": CGD has S. cerevisiae gene pages
+    reply = re.sub(r"\s*\([^()\n]*\bno (?:CGD )?(?:locus |gene )?page\b[^()\n]*\)", "", reply)
     # "CGD's description of the STE12 homologue cites: <papers>" describes no gene's description
     reply = re.sub(r"CGD['\u2019]s description of (?:the )?[\w.-]+ (?:homologue|homolog|orthologue|ortholog)s? cites:",
                    "Papers:", reply)
@@ -3004,7 +3016,11 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
                     papers.append(block)
             links.update(TOOL_LINK_RE.findall(result))
             references.update(_reference_records(result))
-            main_go.update(json.loads(f'"{x}"') for x in MAIN_GO_RESULT_RE.findall(result))
+            asked_genes = {n.upper() for n in GENE_NAME_RE.findall(question)}
+            if not asked_genes or str(args.get("gene", "")).upper() in asked_genes:
+                # (a lookup of the ortholog the model looked up too, STE12 for CPH1, would give a second Main GO
+                # line, and with two the server shows none)
+                main_go.update(json.loads(f'"{x}"') for x in MAIN_GO_RESULT_RE.findall(result))
             if name == "get_gene":
                 cites_lines.update(_cites_lines(result))
             compare = SPECIES_WORD_RE.search(question)
