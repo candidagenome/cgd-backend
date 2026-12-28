@@ -2565,3 +2565,19 @@ class TestLinkTidies:
                                                    "1986 (PMID 3540192).", model="m")
         assert chat_service._with_pmid_links(None, response).reply == (
             "cites: [Nobile et al. 2012, PMID 22265407](/reference/CAL1) and Anderson et al. 1986 (PMID 3540192).")
+
+
+class TestHelpAnswers:
+    def test_a_cut_off_help_search_is_still_a_source(self):
+        cut = '{"query": "GO Term Finder", "results": [{"page": "x", "text": "long..." [truncated]'
+        assert chat_tools.sources("search_help", {"query": "GO Term Finder"}, cut) == [
+            {"label": "CGD help pages: GO Term Finder", "link": None}]
+
+    def test_escaped_bracket_paths_become_links_and_tools_get_their_page(self, monkeypatch):
+        monkeypatch.setattr(chat_tools, "site_pages", lambda: {
+            "/help/batch-download": "CGD Help: Batch Download", "/batch-download": "Batch Download",
+            "/download": "Download Data"})
+        reply = "Go to the help page Batch Download \\[/help/batch-download\\]. Files are on \\[/download\\]."
+        out = chat_service._clean_reply(reply, set())
+        assert "[CGD Help: Batch Download](/help/batch-download)" in out and "[Download Data](/download)" in out
+        assert out.endswith("Open the tool: [Batch Download](/batch-download).")

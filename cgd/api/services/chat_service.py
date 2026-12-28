@@ -414,6 +414,8 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
     GO lookup's (``main_go``), so its terms are always the same, when the lookups gave one gene's.
     """
     text = THINK_RE.sub("", content or "").strip().translate(PLAIN_CHARACTERS)
+    # Escaped brackets around a path ("\\[/help/batch-download\\]") are plain brackets to the link checks below
+    text = re.sub(r"\\\[(/[^\]\s\\]+)\\\]", r"[\1]", text)
 
     pages = chat_tools.site_pages()
 
@@ -495,6 +497,11 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
                   lambda m: f"[{m.group(1)}](/go/{m.group(1)})" if f"/go/{m.group(1)}" in allowed_links
                   else m.group(1), text)
     text = LINK_ROW_RE.sub("", text).strip()
+    # A help page link for a tool gets the tool page too ("About the CRISPR Guide RNA Designer" -> the designer)
+    for help_path in dict.fromkeys(re.findall(r"\]\((/help/[\w-]+)(?:#[^)\s]*)?\)", text)):
+        tool = "/" + help_path.removeprefix("/help/")
+        if tool in pages and f"]({tool})" not in text:
+            text += f"\n\nOpen the tool: [{pages[tool]}]({tool})."
     # The same link twice in a row ("[CGD et al. 2010](/reference/X) [CGD et al. 2010](/reference/X)")
     text = re.sub(r"(\[([^\]\n]+)\]\(([^)\s]+)\))(?:[ \t]*(?:,|and)?[ \t]*\[\2\]\(\3\))+", r"\1", text)
     # A gene page link labelled with its own address ("[/locus/ACT1?tab=homology](/locus/ACT1?tab=homology)")

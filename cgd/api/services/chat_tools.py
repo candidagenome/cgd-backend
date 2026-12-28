@@ -1752,6 +1752,9 @@ def sources(name: str, arguments: dict, result: str) -> list[dict]:
     try:
         data = json.loads(result)
     except ValueError:  # a result cut at MAX_RESULT_CHARS: its page links are still in the text
+        if name in SEARCH_SOURCES:  # a search is a source whatever its result's length
+            query = arguments.get("query") or arguments.get("keywords") or ""
+            return [{"label": f"{SEARCH_SOURCES[name]}: {query}" if query else SEARCH_SOURCES[name], "link": None}]
         if name not in GENE_SOURCES:
             return []
         label, field = GENE_SOURCES[name]
