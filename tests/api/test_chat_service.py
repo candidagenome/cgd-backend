@@ -2508,3 +2508,13 @@ def test_the_model_narrating_its_empty_searches_goes():
     text = ("CGD's literature search for \u201cWOR1 drug resistance\u201d (including the term \u201cfluconazole\u201d) "
             "returned no results. WOR1 is a regulator.")
     assert chat_service._drop_missing_claims(text) == "WOR1 is a regulator."
+
+
+def test_a_sentence_repeating_the_cites_line_goes():
+    text = ("GLR1 is a glutathione reductase. Its description in CGD cites: [Shirtliff et al. 2009, PMID 1]"
+            "(/reference/CAL1) and [Alarco et al. 1999, PMID 2](/reference/CAL2).\n\n"
+            "CGD's description cites: [Shirtliff et al. 2009, PMID 1](/reference/CAL1), "
+            "[Alarco et al. 1999, PMID 2](/reference/CAL2).")
+    assert chat_service._drop_repeated_cites(text) == (
+        "GLR1 is a glutathione reductase.\n\nCGD's description cites: "
+        "[Shirtliff et al. 2009, PMID 1](/reference/CAL1), [Alarco et al. 1999, PMID 2](/reference/CAL2).")

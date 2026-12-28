@@ -801,7 +801,7 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
         reply = tidied if tidied != reply else _drop_gene_link_lines(_tidy_emphasis(reply))
     else:
         reply = _drop_gene_link_lines(_tidy_emphasis(reply))
-        reply = _drop_main_go_restatement(_drop_conclusions(_tidy_gene_prose(reply)))
+        reply = _drop_repeated_cites(_drop_main_go_restatement(_drop_conclusions(_tidy_gene_prose(reply))))
         if any(e.startswith(DRUG_BLOCK_START) for e in extras or ()):
             reply = _drop_drug_section(reply)  # the server's drug line replaces the model's version
         if extras or (papers and len(papers) == 1):
@@ -1317,6 +1317,33 @@ def _drop_conclusions(text: str) -> str:
             continue
         lines.append(" ".join(kept))
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+# A sentence that is prose leading into paper links only ("Its description in CGD cites: [A](...) and [B](...).")
+CITING_SENTENCE_RE = re.compile(r"(?:(?<=^)|(?<=[.!?] ))[^\[\n.!?]*?"
+                                r"(?:\[[^\]\n]+\]\(/reference/[^)\s]+\)[ ,;]*(?:and )?)+\.?", re.MULTILINE)
+
+
+def _drop_repeated_cites(text: str) -> str:
+    """
+    A model sentence whose paper links all appear on the "CGD's description cites" line ("Its description in CGD
+    cites: [Shirtliff et al. 2009](...) and [Alarco et al. 1999](...).") repeats that line: it goes.
+    """
+    cites = CITES_LINE_RE.search(text)
+    if not cites:
+        return text
+    cited = set(re.findall(r"\]\((/reference/[^)\s]+)\)", cites.group(0)))
+    if not cited:
+        return text
+
+    def drop(m):
+        links = set(re.findall(r"\]\((/reference/[^)\s]+)\)", m.group(0)))
+        repeats = links and links <= cited and not CITES_LINE_RE.match(m.group(0))
+        return "" if repeats else m.group(0)
+
+    head, tail = text[:cites.start()], text[cites.start():]
+    head = re.sub(r"[ \t]+\n", "\n", CITING_SENTENCE_RE.sub(drop, head))
+    return re.sub(r"\n{3,}", "\n\n", (head.rstrip() + "\n\n" + tail) if head.strip() else tail).strip()
 
 
 def _tidy_gene_prose(text: str) -> str:
