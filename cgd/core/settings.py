@@ -71,6 +71,13 @@ class Settings(BaseSettings):
         validation_alias="AI_ANNOTATION_DATA_DIR"
     )
 
+    # Text-mined gene-paper suggestions for the curation Gene Suggestions page
+    # (defaults to <cgd_data_dir>/gene_suggestions; see scripts/reports/gene_fulltext_test.py)
+    gene_suggestion_data_dir: str = Field(
+        default="",
+        validation_alias="GENE_SUGGESTION_DATA_DIR"
+    )
+
     # Back-compat toggle for CGI-style dispatch endpoint
     allow_search_dispatch: bool = True
 

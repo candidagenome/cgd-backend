@@ -14,6 +14,7 @@ from .link_curation_router import router as link_curation_router
 from .gene_registry_curation_router import router as gene_registry_curation_router
 from .paragraph_curation_router import router as paragraph_curation_router
 from .litreview_curation_router import router as litreview_curation_router
+from .gene_suggestion_curation_router import router as gene_suggestion_curation_router
 from .ref_annotation_curation_router import router as ref_annotation_curation_router
 from .db_search_router import router as db_search_router
 from .sequence_curation_router import router as sequence_curation_router
@@ -39,6 +40,7 @@ __all__ = [
     "gene_registry_curation_router",
     "paragraph_curation_router",
     "litreview_curation_router",
+    "gene_suggestion_curation_router",
     "ref_annotation_curation_router",
     "db_search_router",
     "sequence_curation_router",
