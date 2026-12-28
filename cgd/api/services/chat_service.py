@@ -200,7 +200,7 @@ COMPOSITION_START = re.compile(r"(?<=\.) (?=In [\d,]+ of them,|Of these,)")
 # An ORF status sentence in a gene-list bullet ("CAP1 (B9J08_005344) - a Verified ORF. Its protein ...")
 ORF_STATUS_RE = re.compile(r"\b(?:It is )?an? (?:Verified|Uncharacterized|Dubious) ORF\.\s*", re.IGNORECASE)
 # The model's own "Main GO processes" line, however it marks it up
-MAIN_GO_LINE_RE = re.compile(r"^[*_ \t]*Main GO (?:biological )?processes\b.*$", re.IGNORECASE | re.MULTILINE)
+MAIN_GO_LINE_RE = re.compile(r"^[*_ \t]*Main GO (?:biological )?process(?:es)?\b.*$", re.IGNORECASE | re.MULTILINE)
 LABEL_AUTHOR_RE = re.compile(r"([A-Z][\w'-]+)\s+(?:et al|and)\b")
 # Bare citations some models write instead of Markdown links: 【/locus/X】 or [/locus/X]
 # Plain words for lookup names a model sometimes repeats to the user ("use the get_go_annotations tool")
@@ -495,6 +495,14 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
                   lambda m: f"[{m.group(1)}](/go/{m.group(1)})" if f"/go/{m.group(1)}" in allowed_links
                   else m.group(1), text)
     text = LINK_ROW_RE.sub("", text).strip()
+    # The same link twice in a row ("[CGD et al. 2010](/reference/X) [CGD et al. 2010](/reference/X)")
+    text = re.sub(r"(\[([^\]\n]+)\]\(([^)\s]+)\))(?:[ \t]*(?:,|and)?[ \t]*\[\2\]\(\3\))+", r"\1", text)
+    # A gene page link labelled with its own address ("[/locus/ACT1?tab=homology](/locus/ACT1?tab=homology)")
+    text = re.sub(r"\[/locus/([^\]?#\s]+)(?:\?tab=(\w+))?\]\((/locus/[^)\s]+)\)",
+                  lambda m: f"[{m.group(1)} {m.group(2)} tab]({m.group(3)})" if m.group(2)
+                  else f"[{m.group(1)}]({m.group(3)})", text)
+    # A GO term link labelled with its address ("[/go/GO:0006506](/go/GO:0006506)")
+    text = re.sub(r"\[/go/(GO:\d{7})\]\((/go/GO:\d{7})\)", r"[\1](\2)", text)
     text = _page_cites(text)
     # A link followed by a bracketed link to the same page ("[Lin et al. 2013](/reference/X) ([Lin ...](/reference/X))")
     text = re.sub(r"(\[[^\]\n]+\]\(([^)\s]+)\))[ \t]*\(\[[^\]\n]+\]\(\2\)\)", r"\1", text)
@@ -959,11 +967,34 @@ def _cites_lines(result: str) -> dict[str, str]:
     return {gene: f"CGD's description cites: {', '.join(refs)}."}
 
 
+UNLINKED_PMID_CITATION_RE = re.compile(r"(?<!\[)\b([A-Z][\w'-]+ et al\.?,? \d{4}) \(PMID:? ?(\d+)\)")
+
+
+def _with_pmid_links(db: Session, response: ChatResponse) -> ChatResponse:
+    """A citation left unlinked ("Nobile et al. 2012 (PMID 22265407)") gets its CGD reference link by PMID."""
+    found = UNLINKED_PMID_CITATION_RE.findall(response.reply)
+    if not found:
+        return response
+    try:
+        refs = chat_tools.references_by_pmid(db, [int(pmid) for _, pmid in found])
+    except Exception as exc:  # the citation stays as text
+        logger.warning("chat: PMID links failed: %s", exc)
+        return response
+
+    def link(m):
+        ref = refs.get(int(m.group(2)))
+        return f"[{ref[1]}](/reference/{ref[0]})" if ref else m.group(0)
+
+    reply = UNLINKED_PMID_CITATION_RE.sub(link, response.reply)
+    return response.model_copy(update={"reply": reply})
+
+
 def _with_reference_labels(db: Session, response: ChatResponse) -> ChatResponse:
     """
     Paper links the model labelled with a CGD reference ID get the paper's citation from CGD's reference table
     (papers from a site search come without one).
     """
+    response = _with_pmid_links(db, response)
     ids = ID_LABELLED_REF_RE.findall(response.reply) + GENERIC_LABELLED_REF_RE.findall(response.reply)
     if not ids:
         return response

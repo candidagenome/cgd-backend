@@ -2541,3 +2541,27 @@ def test_synteny_questions_get_the_synteny_browser_data(enabled, monkeypatch):
     assert reply.startswith("Of the 2 genes flanking KAR9 in *Candida albicans*")
     assert "- *Candida dubliniensis* (KAR9): 2 of 2 - RAD54, ACT1" in reply
     assert "- *Candida glabrata* (KAR9): 0 of 2" in reply
+
+
+class TestLinkTidies:
+    def test_singular_main_go_line_is_the_models_own(self):
+        line = "**Main GO processes:** [GPI anchor biosynthetic process](/go/GO:0006506)."
+        reply = "GWT1 orthologs.\n\n**Main GO process:** GPI anchor biosynthetic process /go/GO:0006506."
+        out = chat_service._clean_reply(reply, {"/go/GO:0006506"}, main_go={line})
+        assert out.count("Main GO") == 1 and line in out
+
+    def test_a_repeated_link_and_path_labels_are_tidied(self):
+        links = {"/reference/CAL1", "/locus/ACT1?tab=homology", "/go/GO:0006506"}
+        reply = ("CGD's description cites: [CGD et al. 2010](/reference/CAL1) [CGD et al. 2010](/reference/CAL1). "
+                 "See [/locus/ACT1?tab=homology](/locus/ACT1?tab=homology) and [/go/GO:0006506](/go/GO:0006506).")
+        assert chat_service._clean_reply(reply, links) == (
+            "CGD's description cites: [CGD et al. 2010](/reference/CAL1). See [ACT1 homology tab]"
+            "(/locus/ACT1?tab=homology) and [GO:0006506](/go/GO:0006506).")
+
+    def test_unlinked_pmid_citations_get_links_from_the_reference_table(self, monkeypatch):
+        monkeypatch.setattr(chat_tools, "references_by_pmid", lambda db, pmids: {
+            22265407: ("CAL1", "Nobile et al. 2012, PMID 22265407")})
+        response = chat_service.ChatResponse(reply="cites: Nobile et al. 2012 (PMID 22265407) and Anderson et al. "
+                                                   "1986 (PMID 3540192).", model="m")
+        assert chat_service._with_pmid_links(None, response).reply == (
+            "cites: [Nobile et al. 2012, PMID 22265407](/reference/CAL1) and Anderson et al. 1986 (PMID 3540192).")

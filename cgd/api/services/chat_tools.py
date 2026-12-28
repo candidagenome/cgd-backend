@@ -1328,6 +1328,16 @@ def organism_label(db: Session, organism_no: Optional[int]) -> Optional[str]:
     return db.query(Organism.organism_name).filter(Organism.organism_no == organism_no).scalar()
 
 
+def references_by_pmid(db: Session, pmids: list[int]) -> dict[int, tuple[str, str]]:
+    """PubMed ID -> (CGD reference ID, short citation with PMID) for papers in CGD's reference table."""
+    ids = sorted({int(p) for p in pmids if str(p).isdigit()})
+    if not ids:
+        return {}
+    rows = db.query(Reference.pubmed, Reference.dbxref_id, Reference.citation).filter(
+        Reference.pubmed.in_(ids[:900])).all()
+    return {r.pubmed: (r.dbxref_id, f"{_short_citation(r.citation)}, PMID {r.pubmed}") for r in rows}
+
+
 def reference_labels(db: Session, dbxref_ids: list[str]) -> dict[str, str]:
     """CGD reference ID -> its short citation and PMID ("Morio et al. 2010, PMID 23216650")."""
     ids = sorted({i for i in dbxref_ids if i})
