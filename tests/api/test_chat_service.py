@@ -3308,3 +3308,28 @@ def test_duplicate_cites_and_unlinked_inline_main_go_go():
         "UME6 is a TF.\n\nCGD’s description cites: [Lu](/reference/A) and [Bensen](/reference/B).")
     inline = "Bcr1 regulates biofilms. **Main GO processes:** biofilm formation, filamentous growth.\n\nX"
     assert chat_service._drop_duplicate_lines(inline) == "Bcr1 regulates biofilms.\n\nX"
+
+
+def test_regulation_both_ways_is_written_by_the_server(monkeypatch):
+    from cgd.schemas.chat_schema import ChatResponse, GeneTable as GT
+    monkeypatch.setattr(chat_tools, "get_gene", lambda db, g, o=None: {"Candida albicans SC5314": {
+        "systematic_name": "CR_06440C_A", "description": "Transcription factor; regulates biofilm",
+        "description_references": [{"label": "Nobile et al. 2005", "link": "/reference/A"}]}})
+    regulators = GT(title="Transcription factors that regulate BCR1", total=56, columns=[], rows=[
+        {"gene": "EFG1", "systematic_name": "CR_07890W_A", "link": "/locus/CR_07890W_A", "role": "activator",
+         "evidence": "DNA binding", "references": 7}])
+    targets = GT(title="Genes regulated by BCR1", total=3418, columns=[], workbench="/wb", rows=[
+        {"gene": "ALS3", "systematic_name": "CR_07070C_A", "link": "/locus/CR_07070C_A", "role": "activated",
+         "evidence": "expression"}])
+    reply = ("BCR1 ... induced” (\n\nGenes regulated by BCR1\n\nIn *Candida albicans*, CGD documents 56 "
+             "transcription factors that regulate BCR1. Examples (documented regulators with the most papers):\n\n- x")
+    out = chat_service._with_regulation_both_ways(None, ChatResponse(reply=reply, model="m",
+                                                                     tables=[regulators, targets]),
+                                                  "What genes does BCR1 regulate, and what regulates BCR1?").reply
+    assert out.startswith("**[BCR1](/locus/CR_06440C_A)** (CR_06440C_A) - CGD's description: Transcription factor; "
+                          "regulates biofilm\n\n**Regulators of BCR1:** In *Candida albicans*, CGD documents 56 "
+                          "transcription factors that regulate BCR1. Examples (documented regulators with the most "
+                          "papers):\n- [EFG1](/locus/CR_07890W_A) (CR_07890W_A) - activator")
+    assert ("**Targets of BCR1:** CGD documents 3,418 genes regulated by BCR1. The first 1, in alphabetical order:\n"
+            "- [ALS3](/locus/CR_07070C_A) (CR_07070C_A) - activated; evidence: expression") in out
+    assert "” (" not in out and out.endswith("CGD's description cites: [Nobile et al. 2005](/reference/A).")

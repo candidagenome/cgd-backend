@@ -2163,6 +2163,7 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     response = _with_domain_block(db, response, history[-1].content)
     response = _with_go_evidence_split(db, response, history[-1].content)
     response = _with_named_gene_block(db, response, history[-1].content)
+    response = _with_regulation_both_ways(db, response, history[-1].content)
     response = _with_regulation_targets_line(response, history[-1].content)
     response = _with_gene_source_labels(response)
     response = _with_blast_genomes(response, history[-1].content)
@@ -2644,11 +2645,68 @@ TARGETS_QUESTION_RE = re.compile(r"\bwhat (?:genes )?does .{1,20} regulate|\btar
                                  r"regulates|\bregulated by\b", re.IGNORECASE)
 
 
+REGULATORS_QUESTION_RE = re.compile(r"\bwhat regulates\b|\bregulators?\b|\bregulated by\b|\bupstream\b",
+                                    re.IGNORECASE)
+
+
+def _with_regulation_both_ways(db: Session, response: ChatResponse, question: str) -> ChatResponse:
+    """
+    "What genes does BCR1 regulate, and what regulates BCR1?": the whole answer from CGD's regulation data (the
+    model laid it out differently each time and once put the regulator examples under a targets heading): the
+    gene's description, its regulators with examples, its targets with examples, and the description's papers.
+    """
+    regulators = next((t for t in response.tables if t.title.startswith("Transcription factors that regulate ")), None)
+    targets = next((t for t in response.tables if t.title.startswith("Genes regulated by ")), None)
+    if not regulators or not targets or not (TARGETS_QUESTION_RE.search(question)
+                                             and REGULATORS_QUESTION_RE.search(question)):
+        return response
+    gene = targets.title[len("Genes regulated by "):]
+    try:
+        data = chat_tools.get_gene(db, gene)
+    except Exception as exc:  # the model's answer stands
+        logger.warning("chat: no gene for the regulation answer of %s: %s", gene, exc)
+        return response
+    entry = next((v for k, v in data.items() if k.startswith("Candida albicans") and isinstance(v, dict)),
+                 next((v for v in data.values() if isinstance(v, dict)), None)) \
+        if isinstance(data, dict) and not data.get("error") else None
+    if not entry:
+        return response
+    systematic = entry.get("systematic_name") or gene
+    parts = [f"**[{gene}](/locus/{systematic})** ({systematic})"
+             + (f" - CGD's description: {entry['description']}" if entry.get("description") else "")]
+    opening = next((p for p in response.reply.split("\n\n") if p.startswith("In *") and "transcription factors that "
+                    "regulate" in p), None)
+    examples = "\n".join(chat_tools._regulator_bullet(r) for r in regulators.rows[:chat_tools.REGULATION_EXAMPLES])
+    count = (opening.split(" Examples")[0] if opening
+             else f"CGD documents {regulators.total:,} transcription factors that regulate {gene}.")
+    parts.append(f"**Regulators of {gene}:** {count} {chat_tools.REGULATION_EXAMPLES_INTRO}\n{examples}")
+    target_bullets = []
+    for row in targets.rows[:chat_tools.REGULATION_EXAMPLES]:
+        name = row.get("gene") or row.get("systematic_name")
+        link = f"[{name}]({row['link']})" if row.get("link") else name
+        sys_name = f" ({row['systematic_name']})" if row.get("systematic_name") and row["systematic_name"] != name \
+            else ""
+        facts = [row.get("role") or "direction not recorded"] + ([f"evidence: {row['evidence']}"]
+                                                                 if row.get("evidence") else [])
+        target_bullets.append(f"- {link}{sys_name} - {'; '.join(facts)}")
+    parts.append(f"**Targets of {gene}:** CGD documents {targets.total:,} genes regulated by {gene}. The first "
+                 f"{len(target_bullets)}, in alphabetical order:\n" + "\n".join(target_bullets)
+                 + ("\n\nAll of them can be opened in the [Gene List Workbench]"
+                    f"({targets.workbench})." if targets.workbench else ""))
+    parts.append(f"Both lists are in the tables below; {gene}'s [Regulation tab](/locus/{systematic}?tab=regulation) "
+                 "gives each experiment's condition.")
+    refs = entry.get("description_references") or []
+    if refs:
+        parts.append("CGD's description cites: " + ", ".join(f"[{r['label']}]({r['link']})" for r in refs[:2]) + ".")
+    return response.model_copy(update={"reply": "\n\n".join(parts)})
+
+
 def _with_regulation_targets_line(response: ChatResponse, question: str) -> ChatResponse:
     """A regulation answer to a question that also asks what the factor regulates: a line pointing to the targets
     table (the answer was about its regulators only)."""
     table = next((t for t in response.tables if t.title.startswith("Genes regulated by ")), None)
-    if not table or not TARGETS_QUESTION_RE.search(question) or "Genes regulated by" in response.reply:
+    if not table or not TARGETS_QUESTION_RE.search(question) or "Genes regulated by" in response.reply \
+            or "**Targets of " in response.reply:
         return response
     gene = table.title[len("Genes regulated by "):]
     line = (f"**Targets:** CGD documents {table.total:,} genes regulated by {gene}; they are in the \"Genes regulated "
