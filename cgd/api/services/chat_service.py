@@ -800,6 +800,8 @@ def _response(content: Optional[str], fallback: str, used: list[ToolUse], links:
         reply = _drop_main_go_restatement(_drop_conclusions(_tidy_gene_prose(reply)))
         if any(e.startswith(DRUG_BLOCK_START) for e in extras or ()):
             reply = _drop_drug_section(reply)  # the server's drug line replaces the model's version
+        if extras or (papers and len(papers) == 1):
+            reply = _drop_missing_claims(reply)  # the server adds what the model said CGD lacked
         reply = _with_gene_facts(reply, extras)
         reply = _with_go_block(reply, go_blocks)
         if reply and cites_lines and len(cites_lines) == 1 and not CITES_LINE_RE.search(reply):
@@ -1029,6 +1031,28 @@ def _drug_block(db: Session, gene: str, organism: Optional[str] = None) -> Optio
     if others:
         text += f" Other chemicals: {', '.join(others[:10])}{more}."
     return text + " The gene's phenotype tab has the conditions and references."
+
+
+# A model sentence saying CGD lacks something ("CGD does not provide a list of other genes ...")
+MISSING_CLAIM_RE = re.compile(r"\b(?:does not|doesn't|do not|cannot|can't) (?:provide|list|include|contain|have|record|"
+                              r"show|give|be identified)\b|\bno (?:additional|other|further) genes?\b|"
+                              r"\bnot (?:available|provided|listed|recorded)\b|\bcannot be (?:identified|determined)\b",
+                              re.IGNORECASE)
+
+
+def _drop_missing_claims(text: str) -> str:
+    """The model's sentences saying CGD lacks data, in an answer the server adds that data to."""
+    lines = []
+    for line in text.split("\n"):
+        if LIST_ITEM_RE.match(line):
+            lines.append(line)
+            continue
+        parts = re.split(r"(?<!\b[A-Z]\.)(?<=[.!?])\s+", line)
+        kept = [x for x in parts if not MISSING_CLAIM_RE.search(x)]
+        if line.strip() and not "".join(kept).strip():
+            continue
+        lines.append(" ".join(kept))
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
 def _drop_drug_section(text: str) -> str:

@@ -2433,3 +2433,10 @@ def test_a_leaked_calls_json_lines_go():
     reply = ('GRP2 has the topic tag Biofilms【functions.x <|channel|>commentary <|message|>{\n"gene": "GRP2",\n'
              '"organism": "Candida albicans"\n}\n\nCGD links 38 papers.')
     assert chat_service._clean_reply(reply, set()) == "GRP2 has the topic tag Biofilms\n\nCGD links 38 papers."
+
+
+def test_claims_that_cgd_lacks_data_go_when_the_server_adds_it():
+    text = ("GRP2 has 5 papers tagged Biofilms. However, CGD does not provide a list of other genes in these tags, "
+            "so no additional genes can be identified from the current data.\n\nCGD's description cites: A.")
+    expected = "GRP2 has 5 papers tagged Biofilms.\n\nCGD's description cites: A."
+    assert chat_service._drop_missing_claims(text) == expected
