@@ -3286,11 +3286,14 @@ def test_regulation_targets_line_and_doubled_brackets():
     tables = [GT(title="Transcription factors that regulate BCR1", total=56, columns=[], rows=[]),
               GT(title="Genes regulated by BCR1", total=3418, columns=[], rows=[],
                  workbench="/gene-list-workbench?r=B")]
-    response = ChatResponse(reply="In C. albicans, CGD documents 56 regulators.\n\nExamples.", model="m", tables=tables)
+    response = ChatResponse(reply="In C. albicans, CGD documents 56 regulators. Examples:\n\n- EFG1\n- TEC1",
+                            model="m", tables=tables)
     out = chat_service._with_regulation_targets_line(response, "What genes does BCR1 regulate, and what regulates "
                                                      "BCR1?").reply
-    assert ("**Targets:** CGD documents 3,418 genes regulated by BCR1; they are in the \"Genes regulated by BCR1\" "
-            "table below and can be opened in the [Gene List Workbench](/gene-list-workbench?r=B).") in out
+    assert out.startswith("In C. albicans, CGD documents 56 regulators. Examples:\n\n- EFG1\n- TEC1\n\n"
+                          "**Targets:** CGD documents 3,418 genes regulated by BCR1; they are in the \"Genes regulated "
+                          "by BCR1\" table below and can be opened in the [Gene List Workbench]"
+                          "(/gene-list-workbench?r=B).")
     text = "Bcr1 regulates biofilms [Srikantha et al. 2013](/reference/A)), [Nobile et al. 2005](/reference/B))."
     fixed = re.sub(r"(\]\([^)\s]+\))\)+", lambda m: m.group(1) if not chat_service._opened_before(text, m.start())
                    else m.group(0), text)

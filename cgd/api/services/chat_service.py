@@ -2655,7 +2655,9 @@ def _with_regulation_targets_line(response: ChatResponse, question: str) -> Chat
             f"by {gene}\" table below" + (" and can be opened in the [Gene List Workbench]"
                                           f"({table.workbench})" if table.workbench else "") + ".")
     paragraphs = response.reply.split("\n\n")
-    reply = "\n\n".join(paragraphs[:1] + [line] + paragraphs[1:])
+    # After the regulator examples (a list whose heading may end the opening paragraph), not between them
+    at = next((i + 1 for i, p in enumerate(paragraphs) if p.lstrip().startswith(("- ", "* "))), 1)
+    reply = "\n\n".join(paragraphs[:at] + [line] + paragraphs[at:])
     return response.model_copy(update={"reply": reply})
 
 
