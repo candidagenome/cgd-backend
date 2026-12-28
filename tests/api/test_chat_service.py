@@ -2613,3 +2613,25 @@ def test_a_path_in_code_formatting_becomes_a_link(monkeypatch):
                                                            "/batch-download": "Batch Download"})
     out = chat_service._clean_reply("Open the help page - `/help/batch-download`.", set())
     assert "[Batch Download](/help/batch-download)" in out and "`" not in out
+
+
+def test_tool_howto_questions_are_answered_from_the_help_page(enabled, monkeypatch):
+    sections = [{"path": "/help/crispr", "section": "Overview", "anchor": "overview",
+                 "text": "The CRISPR Guide RNA Designer designs sgRNAs for Candida. It ranks guides."},
+                {"path": "/help/crispr", "section": "Quick Start", "anchor": "quick-start",
+                 "text": "Enter your target: a gene name or DNA. Click \"Design Guides\"."},
+                {"path": "/help/crispr", "section": "Warning Flags", "anchor": "flags", "text": "Flags mean ..."}]
+    monkeypatch.setattr(chat_tools, "_help_sections", lambda: (sections, {}))
+    monkeypatch.setattr(chat_tools, "site_pages", lambda: {"/help/crispr": "About the CRISPR Guide RNA Designer",
+                                                           "/crispr": "CRISPR Guide RNA Designer"})
+
+    def no_model(*a, **k):
+        raise AssertionError("the model was called")
+
+    monkeypatch.setattr(chat_service, "_call_model", no_model)
+    reply = chat_service.chat(None, ask("How to design CRISPR sgRNA for a specific Candida gene?")).reply
+    assert reply.startswith("From CGD's help page for the CRISPR Guide RNA Designer ([About the CRISPR Guide RNA "
+                            "Designer](/help/crispr)): The CRISPR Guide RNA Designer designs sgRNAs for Candida.")
+    step = '**[Quick Start](/help/crispr#quick-start):** Enter your target: a gene name or DNA. Click "Design Guides".'
+    assert step in reply
+    assert "Warning Flags" not in reply and reply.endswith("Open the tool: [CRISPR Guide RNA Designer](/crispr).")

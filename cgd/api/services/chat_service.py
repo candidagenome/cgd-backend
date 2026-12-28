@@ -1043,6 +1043,83 @@ TERM_IN_QUESTION_RE = re.compile(r"such as ([\w-]+(?: [\w-]+)?)\)?|[\"\u201c]([^
                                  r"\(([\w-]{3,30})\)", re.IGNORECASE)
 
 
+# "How do I use / how to ... <CGD tool>?": answered from the tool's own help page (the model added buttons, vectors
+# and file formats the help pages do not have)
+HOWTO_QUESTION_RE = re.compile(r"\bhow (?:do|can|should) (?:i|you|we)\b|\bhow to\b|\bsteps? (?:to|for)\b|"
+                               r"\binstructions?\b|\bguide me\b", re.IGNORECASE)
+TOOL_HELP_PAGES = (  # (question words, help page, tool page)
+    (r"\bbatch download\b", "/help/batch-download", "/batch-download"),
+    (r"\bgo term finder\b|\b(?:go|gene ontology) enrichment\b", "/help/go-term-finder", "/go-term-finder"),
+    (r"\bcrispr\b|\bsgrnas?\b|\bguide rnas?\b", "/help/crispr", "/crispr"),
+    (r"\bblast\b", "/help/blast", "/blast"),
+    (r"\bpatmatch\b|\bpattern match", "/help/patmatch", "/patmatch"),
+    (r"\bgene list workbench\b", "/help/gene-list-workbench", "/gene-list-workbench"),
+    (r"\bwebprimer\b|\bprimer design\b|\bdesign primers?\b", "/help/webprimer", "/webprimer"),
+)
+HOWTO_INTRO_RE = re.compile(r"^(?:description|overview|background|uses & input)", re.IGNORECASE)
+HOWTO_STEPS_RE = re.compile(r"quick start|^using\b|^step\b|query page|building|input|choosing|^\d+\.", re.IGNORECASE)
+
+
+def _sentences_upto(text: str, limit: int) -> str:
+    """Whole sentences of a help text up to about ``limit`` characters."""
+    out = ""
+    for sentence in re.split(r"(?<!\b[A-Z]\.)(?<=[.!?])\s+", text.strip()):
+        if out and len(out) + len(sentence) > limit:
+            return out + " ..."
+        out = f"{out} {sentence}".strip()
+    return out
+
+
+def _answer_tool_howto(question: str) -> Optional[ChatResponse]:
+    """
+    "How to batch download ...", "How to use GO Term Finder ...", "How to design CRISPR sgRNA ...": the tool's help
+    page in its own words (what the tool does, then its how-to sections), with links to the help page and the tool.
+    """
+    if not HOWTO_QUESTION_RE.search(question):
+        return None
+    match = next(((h, t) for pattern, h, t in TOOL_HELP_PAGES if re.search(pattern, question, re.IGNORECASE)), None)
+    if not match:
+        return None
+    help_path, tool_path = match
+    sections = []
+    for sec in chat_tools._help_sections()[0]:
+        if sec.get("path") != help_path or not sec.get("text"):
+            continue
+        if sections and (sections[-1].get("section") or "") == (sec.get("section") or ""):
+            # A section stored in pieces ("Using BLAST" three times): one entry
+            sections[-1] = {**sections[-1], "text": f"{sections[-1]['text']} {sec['text']}"}
+        else:
+            sections.append(dict(sec))
+    if not sections:
+        return None
+    pages = chat_tools.site_pages()
+    title = pages.get(help_path, help_path)
+    tool_title = pages.get(tool_path, title)
+    intro = next((x for x in sections if HOWTO_INTRO_RE.match(x.get("section") or "")), None) or sections[0]
+    steps, seen, total = [], set(), 0
+    for sec in sections:
+        name = (sec.get("section") or "").strip()
+        if sec is intro or not HOWTO_STEPS_RE.search(name) or total > 1800:
+            continue
+        text = _sentences_upto(sec["text"], 650)
+        if text in seen:
+            continue
+        seen.add(text)
+        total += len(text)
+        link = f"{help_path}#{sec['anchor']}" if sec.get("anchor") else help_path
+        steps.append(f"**[{name}]({link}):** {text}" if name else text)
+    if not steps:
+        return None
+    lead = _sentences_upto(intro["text"], 420)
+    reply = "\n\n".join(
+        [f"From CGD's help page for the {tool_title} ([{title}]({help_path})): {lead}"] + steps
+        + [f"The [help page]({help_path}) has the full instructions. Open the tool: [{tool_title}]({tool_path})."])
+    return ChatResponse(reply=reply, model=settings.llm_model,
+                        tools_used=[ToolUse(name="search_help", arguments={"query": tool_title})],
+                        sources=[Source(label=f"CGD help: {title}", link=help_path),
+                                 Source(label=tool_title, link=tool_path)])
+
+
 SYNTENY_QUESTION_RE = re.compile(r"\bsynten\w*|\bgene order\b|\bneighbou?ring genes\b|\bflanking genes\b",
                                  re.IGNORECASE)
 
@@ -1284,6 +1361,9 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     synteny = _answer_synteny(db, history[-1].content)
     if synteny:
         return synteny
+    tool_help = _answer_tool_howto(history[-1].content)
+    if tool_help:
+        return tool_help
     try:
         followup = _answer_about_previous_list(db, history)
     except Exception as exc:  # the model answers instead
