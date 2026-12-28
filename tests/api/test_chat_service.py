@@ -3235,3 +3235,16 @@ def test_paralog_question_lists_the_name_family(monkeypatch):
     reply = chat_service._answer_gene_family(Q(), "List the paralogs of ALS3 in C. albicans.").reply
     assert reply.startswith("CGD does not record paralogs.")
     assert "- **ALS:** 1 genes (ALS1)" in reply
+
+
+def test_ortholog_block_drops_heading_fragment_and_repeated_homology_line(monkeypatch):
+    from cgd.schemas.chat_schema import ChatResponse
+    monkeypatch.setattr(chat_service, "_ortholog_lines", lambda db, q: (
+        "TUP1", ["- *S. cerevisiae* S288C: [TUP1](/sc/locus/YCR084C) (YCR084C)"], "/locus/TUP1?tab=homology"))
+    reply = ("Saccharomyces cerevisiae ortholog of *Candida albicans* TUP1\n\n- **Assignment method:** CGOB groups.\n\n"
+             "All of TUP1's orthologs and the method used are shown on its [Homology tab](/locus/TUP1?tab=homology)."
+             "\n\n**Main GO processes:** x.")
+    question = "What is the S. cerevisiae ortholog of TUP1, and how was it assigned?"
+    out = chat_service._with_ortholog_block(None, ChatResponse(reply=reply, model="m"), question).reply
+    assert out.startswith("**Orthologs of TUP1 in CGD's data:**")
+    assert out.count("Homology tab") == 1 and "- **Assignment method:** CGOB groups." in out

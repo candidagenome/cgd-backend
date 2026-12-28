@@ -1445,7 +1445,16 @@ def _with_ortholog_block(db: Session, response: ChatResponse, question: str) -> 
         many = re.compile(r"\b(?:two|multiple|several|2)\s+(?:co-?)?orthologs?\b", re.IGNORECASE)
         text = "\n".join(line for line in text.split("\n") if not many.search(line))
     paragraphs = text.split("\n\n")
-    reply = "\n\n".join(paragraphs[:1] + [block] + paragraphs[1:])
+    # The model's own pointer to the Homology tab repeats the block's line
+    paragraphs = [p for p in paragraphs if not (re.search(r"Homology tab", p) and len(p) < 220
+                                                and not p.lstrip().startswith(("-", "*")))]
+    first = paragraphs[0] if paragraphs else ""
+    if first and not re.search(r"[.!?:)]\s*$", first.strip()) and "\n" not in first and len(first) < 120:
+        # A heading fragment ("Saccharomyces cerevisiae ortholog of Candida albicans TUP1"): the block's own
+        # heading says it, so the fragment goes
+        paragraphs = paragraphs[1:]
+    reply = "\n\n".join(paragraphs[:1] + [block] + paragraphs[1:]) if paragraphs and first in paragraphs[:1] \
+        else "\n\n".join([block] + paragraphs)
     return response.model_copy(update={"reply": reply})
 
 
