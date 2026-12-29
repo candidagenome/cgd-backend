@@ -285,6 +285,7 @@ class Hit:
     match_types: set = field(default_factory=set)
     example: tuple = ("", "")                      # (section, snippet) from the best section
     ambiguous: bool = False
+    alternatives: set = field(default_factory=set)  # other genes the same names matched
 
 
 def paper_species(passages: list[tuple[str, str]]) -> tuple[list[str], str, dict]:
@@ -340,6 +341,7 @@ def match_paper(passages, catalog: Catalog, species: list[str], species_filter: 
                           if catalog.features[f]["species"] == species[0]}
                 if not chosen:
                     continue
+            matched = {f for f, _ in chosen}
             # A name that is one gene's standard name is not also suggested for genes of the same
             # species that only have it as an alias (MDR1 is MDR1, not GYP2; CAT1 is CAT1, not CTN1)
             named = {f for f, match_type in chosen if match_type == "gene_name"}
@@ -354,6 +356,7 @@ def match_paper(passages, catalog: Catalog, species: list[str], species_filter: 
                 hit.forms.add(token)
                 hit.match_types.add(match_type)
                 hit.ambiguous |= ambiguous
+                hit.alternatives |= matched - {feature_no}
                 if not hit.example[0] or rank[section] < rank[hit.example[0]]:
                     hit.example = (section, snippet(passage, m.start(), m.end()))
     return hits, other_species
@@ -409,6 +412,9 @@ def write_review_set(papers: list[dict], catalog: Catalog, threshold: float, rev
                 "forms": sorted(h.forms), "match_types": sorted(h.match_types), "ambiguous": h.ambiguous,
                 "example_section": h.example[0], "example_text": h.example[1],
                 "curated_at_run": f in p["gold"],
+                # other genes the same names matched; the review page hides this gene when one of
+                # them is already linked to the paper (the curator has decided what the name means)
+                "alternatives": sorted(h.alternatives),
             })
         out_papers.append({
             "pmid": p["pmid"], "pmcid": p["pmcid"], "source": p["source"], "year": p["year"],

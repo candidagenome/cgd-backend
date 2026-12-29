@@ -44,6 +44,12 @@ MAX_SHOWN = 25
 PREFIXES = ["Ca", "Cg", "Cd", "Cp", "Ct"]
 
 
+def gene_tokens(txt: str) -> set[str]:
+    """Words that may be gene names; deletion alleles written "efg1Delta" also give "efg1"."""
+    tokens = set(TOKEN_RE.findall(txt))
+    return tokens | {t[:-5] for t in tokens if t.endswith("Delta") and len(t) > 7}
+
+
 def build_variant_map(session) -> dict[str, str]:
     """Every acceptable text token -> canonical CGD name."""
     rows = session.execute(text(f"""
@@ -100,8 +106,7 @@ def main() -> int:
         for r in rows:
             rec = records.get(int(r[pmid_idx]), {})
             txt = f"{rec.get('TI', '')} {rec.get('AB', '')}"
-            hits = sorted({variants[t] for t in set(TOKEN_RE.findall(txt))
-                           if t in variants})
+            hits = sorted({variants[t] for t in gene_tokens(txt) if t in variants})
             n_with += bool(hits)
             shown = ",".join(hits[:MAX_SHOWN]) + (
                 f" (+{len(hits) - MAX_SHOWN} more)" if len(hits) > MAX_SHOWN else "")

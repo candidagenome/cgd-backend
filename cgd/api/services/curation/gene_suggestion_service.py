@@ -235,7 +235,8 @@ class GeneSuggestionService:
     ) -> dict:
         """Papers with the genes that pass the filters, newest first.
 
-        view: 'review' = score >= cut-off and not yet linked in the Lit Guide;
+        view: 'review' = score >= cut-off and not yet linked in the Lit Guide, and no other
+              gene its name matched is linked either (the curator settled what the name means);
               'suggested' = score >= cut-off; 'all' = every match.
         decision: 'any', 'undecided', 'Y', 'N' or '?'.
         """
@@ -264,7 +265,8 @@ class GeneSuggestionService:
             for gene in paper["genes"]:
                 if gene["score"] < cutoff:
                     continue
-                if view == "review" and gene["feature_no"] in paper_linked:
+                same_name_linked = [paper_linked[f] for f in gene.get("alternatives", []) if f in paper_linked]
+                if view == "review" and (gene["feature_no"] in paper_linked or same_name_linked):
                     continue
                 if needle and not title_hit and not (
                     needle in gene["gene_name"].lower() or needle in gene["feature_name"].lower()
@@ -279,6 +281,7 @@ class GeneSuggestionService:
                 genes.append({
                     **gene,
                     "linked": gene["feature_no"] in paper_linked,
+                    "same_name_linked": [g["gene_name"] or g["feature_name"] for g in same_name_linked],
                     "decision": mark["decision"] if mark else None,
                     "decided_by": mark["curator"] if mark else None,
                     "decided_on": mark["date"] if mark else None,
@@ -396,7 +399,8 @@ class GeneSuggestionService:
         sections = list(SECTION_LABELS)
         ws.append(["PMID", "PMCID", "Year", "Title", "Paper species", "Species from", "Gene",
                    "Systematic name", "Gene species", "Score", f"Suggested (score >= {threshold})",
-                   "Linked in Lit Guide", "Decision", "Decided by", "Decided on", "Paper note"]
+                   "Linked in Lit Guide", "Same name as linked gene", "Decision", "Decided by", "Decided on",
+                   "Paper note"]
                   + [SECTION_LABELS[s] for s in sections]
                   + ["Matched as", "Match type", "Ambiguous", "Example section", "Example text"])
         for paper in data["papers"]:
@@ -408,6 +412,8 @@ class GeneSuggestionService:
                            paper["species_source"], gene["gene_name"], gene["feature_name"], gene["species"],
                            gene["score"], "Y" if gene["score"] >= threshold else "",
                            "Y" if gene["feature_no"] in linked.get(paper["pmid"], {}) else "",
+                           ", ".join(linked[paper["pmid"]][f]["gene_name"] or linked[paper["pmid"]][f]["feature_name"]
+                                     for f in gene.get("alternatives", []) if f in linked.get(paper["pmid"], {})),
                            mark.get("decision", ""), mark.get("curator", ""), mark.get("date", ""), note]
                           + [gene["counts"].get(s, 0) for s in sections]
                           + [", ".join(gene["forms"]), ", ".join(gene["match_types"]),
