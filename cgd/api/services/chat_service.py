@@ -459,6 +459,10 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
     text = BARE_CITATION_RE.sub(cite, text)
     text = CITATION_CODE_RE.sub("", text)
     text = TOOL_CALL_LEAK_RE.sub("", text)
+    # Leaked call fragments: lines of braces only ("}{") or "}Waiting for tool responses...{"
+    text = re.sub(r"^[ \t]*[{}\[\]()]*[ \t]*(?:waiting for (?:the )?tool responses?\.*)?[ \t]*[{}\[\]()]*[ \t]*$\n?",
+                  lambda m: m.group(0) if not re.search(r"[{}]|waiting", m.group(0), re.IGNORECASE) else "",
+                  text, flags=re.MULTILINE | re.IGNORECASE)
     text = JSON_LINE_RE.sub("", text)  # the rest of a leaked call's arguments, one key per line
     text = PAREN_PATH_RE.sub(lambda m: f" ([{page_label(m.group(1), m.group(1))}]({m.group(1)}))"
                              if known(m.group(1)) else "", text)

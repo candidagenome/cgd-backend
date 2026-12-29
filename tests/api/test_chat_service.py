@@ -3495,3 +3495,8 @@ def test_essential_genes_come_from_inviable_null_mutants(monkeypatch):
     assert reply.startswith("*Candida albicans* SC5314 has **1,654 genes whose null mutants are inviable**")
     assert "- haploid, large-scale survey: 1,610 genes\n- homozygous diploid, classical genetics: 119 genes" in reply
     assert chat_service._answer_essential_genes(None, "Is ECE1 essential?") is None
+
+
+def test_leaked_brace_and_waiting_lines_are_removed():
+    text = "}{\n}{\n}Waiting for tool responses...{\n}{\n*Candida albicans* has 167 genes."
+    assert chat_service._clean_reply(text, set()) == "*Candida albicans* has 167 genes."
