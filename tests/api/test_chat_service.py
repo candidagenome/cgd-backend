@@ -3425,3 +3425,39 @@ def test_same_gene_question_gets_a_direct_answer(monkeypatch):
         None, ChatResponse(reply="CZF1 and ZCF1 are different genes in C. albicans.\n\n- CZF1 ...", model="m"),
         "Are CZF1 and ZCF1 the same gene?").reply
     assert restated == "**No.** CZF1 (C4_06820C_A) and ZCF1 (C3_02640C_A) are two different genes.\n\n- CZF1 ..."
+
+
+def test_gene_structure_block_lists_exons_and_introns(monkeypatch):
+    from cgd.schemas.chat_schema import ChatResponse
+    parts = [{"feature_type": "Cds", "start_coord": 100, "stop_coord": 109, "relative_start": 1, "relative_stop": 10},
+             {"feature_type": "Intron", "start_coord": 110, "stop_coord": 767, "relative_start": 11,
+              "relative_stop": 668}]
+    record = {"feature_name": "C1_13700W_A", "subfeatures": parts,
+              "jbrowse_info": {"chromosome": "Ca22chr1A_C_albicans_SC5314"}}
+    monkeypatch.setattr(chat_tools.locus_service, "get_locus_sequence_details",
+                        lambda db, g: {"results": {"Candida albicans SC5314": record}})
+    reply = "ACT1 is a Verified ORF. CGD's gene page does not list the exon coordinates.\n\n**Main GO processes:** x."
+    out = chat_service._with_gene_structure(None, ChatResponse(reply=reply, model="m"),
+                                            "Does ACT1 contain an intron, and where are its exon boundaries?").reply
+    assert "**Gene structure of ACT1 (C1_13700W_A):** ACT1 has 1 intron." in out
+    assert "- **Intron 1:** chromosome 1 110-767 (positions 11-668 of the gene; 658 bp)" in out
+    assert "does not list" not in out
+
+
+def test_flanking_sequence_link_uses_the_genes_strand(monkeypatch):
+    monkeypatch.setattr(chat_tools, "get_gene", lambda db, g, o=None: {"Candida albicans SC5314": {
+        "gene_name": "WOR1", "systematic_name": "C1_10150W_A", "location": {"strand": "Crick"}}})
+    reply = chat_service._answer_flanking_sequence(None, "How can I retrieve 1 kb of sequence upstream of WOR1?").reply
+    assert "/seq-tools?type=gene&query=C1_10150W_A&flankr=1000" in reply
+    assert "right flank, which is upstream for a gene on the Crick strand" in reply
+    down = chat_service._answer_flanking_sequence(None, "How do I get 500 bp downstream of WOR1?").reply
+    assert down.startswith("Two ways to get 500 bp downstream") and "flankl=500" in down
+
+
+def test_mtl_question_lists_both_idiomorphs(monkeypatch):
+    monkeypatch.setattr(chat_tools, "get_gene", lambda db, g, o=None: {"Candida albicans SC5314": {
+        "gene_name": g, "systematic_name": f"C5_{g}", "description": f"{g} protein"}})
+    reply = chat_service._answer_mtl_locus(None, "Which genes are at the MTL locus, and how do a and alpha "
+                                                 "differ?").reply
+    assert "**MTLa genes:**\n- [MTLA1](/locus/C5_MTLA1)" in reply and "**MTLalpha genes:**" in reply
+    assert chat_service._answer_mtl_locus(None, "What does MTLA1 do?") is None

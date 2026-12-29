@@ -1466,6 +1466,86 @@ def _with_ortholog_block(db: Session, response: ChatResponse, question: str) -> 
     return response.model_copy(update={"reply": reply})
 
 
+# "Which genes are at the mating-type-like (MTL) locus, and how do the a and alpha alleles differ?"
+MTL_QUESTION_RE = re.compile(r"\bMTL\b|\bmating[- ]type[- ]like\b|\bmating[- ]type locus\b", re.IGNORECASE)
+MTL_GENES = (("a", ("MTLA1", "MTLA2", "PAP1", "OBPA", "PIKA")),
+             ("alpha", ("MTLALPHA1", "MTLALPHA2", "PAPALPHA", "OBPALPHA", "PIKALPHA")))
+
+
+def _answer_mtl_locus(db: Session, question: str) -> Optional[ChatResponse]:
+    """The genes of the MTLa and MTLalpha idiomorphs from CGD's gene records (a description search for "mtl" found
+    genes that only mention it)."""
+    if not MTL_QUESTION_RE.search(question) or re.search(r"\bMTL[A-Z0-9]*\d", question.upper().replace("MTL ", "")):
+        return None
+    parts = []
+    for label, genes in MTL_GENES:
+        lines = []
+        for name in genes:
+            data = chat_tools.get_gene(db, name, "albicans")
+            entry = next((v for k, v in data.items() if isinstance(v, dict)), None) \
+                if isinstance(data, dict) and not data.get("error") and data.get("found") is not False else None
+            if entry and entry.get("systematic_name"):
+                sys_name = entry["systematic_name"]
+                lines.append(f"- [{entry.get('gene_name') or name}](/locus/{sys_name}) ({sys_name}) - "
+                             f"{entry.get('description') or ''}".rstrip(" -"))
+        if lines:
+            parts.append(f"**MTL{label} genes:**\n" + "\n".join(lines))
+    if len(parts) < 2:
+        return None
+    reply = ("The *C. albicans* mating-type-like (MTL) locus is on chromosome 5. SC5314 is a/alpha: its haplotype A "
+             "carries the MTLa idiomorph and haplotype B the MTLalpha idiomorph, so the a genes end in _A and the "
+             "alpha genes in _B.\n\n" + "\n\n".join(parts) + "\n\n**How they differ:** each idiomorph has its own "
+             "mating-type regulators (MTLA1 and MTLA2 in a; MTLALPHA1 and MTLALPHA2 in alpha) and its own, "
+             "non-identical copies of three non-sex genes (PAP, OBP and PIK). CGD's descriptions note that the a1 and "
+             "alpha2 proteins together repress white-opaque switching and mating.")
+    return ChatResponse(reply=reply, model=settings.llm_model,
+                        sources=[Source(label="CGD gene summaries: MTL genes", link="/locus/MTLA1")])
+
+
+# "How can I retrieve 1 kb of sequence upstream of WOR1?" (the model described the old locus-page pull-down)
+FLANK_QUESTION_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*(kb|bp)\b[^?]*\b(upstream|downstream|flanking|promoter)|"
+                               r"\b(upstream|downstream|flanking|promoter)\b[^?]*\bsequence", re.IGNORECASE)
+
+
+def _answer_flanking_sequence(db: Session, question: str) -> Optional[ChatResponse]:
+    """Flanking sequence of a gene: Batch Download (upstream/downstream by gene) and a Gene/Sequence Resources link
+    with the flank on the gene's 5' or 3' side for its strand."""
+    asked = FLANK_QUESTION_RE.search(question)
+    names = [n for n in GENE_NAME_RE.findall(question) if not STRAIN_NAME_RE.fullmatch(n)]
+    if not asked or len(set(names)) != 1:
+        return None
+    size = 1000
+    if asked.group(1):
+        size = int(float(asked.group(1)) * (1000 if asked.group(2).lower() == "kb" else 1))
+    side = (asked.group(3) or asked.group(4) or "upstream").lower()
+    side = "downstream" if side == "downstream" else "upstream"
+    data = chat_tools.get_gene(db, names[0], "albicans")
+    entry = next((v for k, v in data.items() if isinstance(v, dict)), None) \
+        if isinstance(data, dict) and not data.get("error") and data.get("found") is not False else None
+    if not entry or not entry.get("location"):
+        return None
+    gene = entry.get("gene_name") or names[0].upper()
+    strand = entry["location"]["strand"]
+    left = (side == "upstream") == (strand == "Watson")  # 5' of a Watson gene is to its left
+    flank = f"flankl={size}" if left else f"flankr={size}"
+    tool = f"/seq-tools?type=gene&query={entry['systematic_name']}&{flank}"
+    size_label = f"{size / 1000:g} kb" if size >= 1000 else f"{size} bp"
+    reply = (f"Two ways to get {size_label} {side} of **[{gene}](/locus/{entry['systematic_name']})** "
+             f"({entry['systematic_name']}, {entry['location']['strand']} strand):\n\n"
+             f"1. **[Batch Download](/batch-download):** enter {gene}, choose \"Genomic DNA plus flanking sequence\" "
+             f"and set {side} to {size}. Its help: \"Genomic DNA plus flanking sequence - any desired length (in "
+             f"basepairs) of upstream and/or downstream flanking sequence for each feature\" "
+             f"([help](/help/batch-download)).\n"
+             f"2. **[Gene/Sequence Resources]({tool}):** this link opens {gene} with {size} bp on the "
+             f"{'left' if left else 'right'} flank, which is {side} for a gene on the {strand} strand; the tool's left "
+             "and right flanks are on the chromosome, not relative to the gene.\n\n"
+             + (f"Either gives the gene with its flank as FASTA; the {side} region is the first {size:,} bp."
+                if side == "upstream" else "Either gives the gene with its flank as FASTA."))
+    return ChatResponse(reply=reply, model=settings.llm_model,
+                        sources=[Source(label="CGD help: Batch Download", link="/help/batch-download"),
+                                 Source(label="Gene/Sequence Resources", link="/seq-tools")])
+
+
 # "What is the standard name for C1_13700W_A, and what does the "_A" suffix mean?" (the model said a fragment)
 SUFFIX_QUESTION_RE = re.compile(r"[\"'\u201c]?_[AB][\"'\u201d]?\s*(?:suffix|ending|letter)|\b(?:suffix|ending|last "
                                 r"letter)\b[^?]*\b(?:_?[AB]\b|haplotype)", re.IGNORECASE)
@@ -2328,7 +2408,8 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     tool_help = _answer_tool_howto(history[-1].content)
     if tool_help:
         return _with_blast_genomes(tool_help, history[-1].content)
-    for server_answer in (_answer_suffix, _answer_orf_counts, _answer_unknown_gene, _answer_sequence_ortholog,
+    for server_answer in (_answer_mtl_locus, _answer_flanking_sequence, _answer_suffix, _answer_orf_counts,
+                          _answer_unknown_gene, _answer_sequence_ortholog,
                           _answer_papers_by_year,
                           _answer_alleles_concept, _answer_genetic_code, _answer_old_name, _answer_orthologs,
                           _answer_gene_family, _answer_recent_papers):
@@ -2361,6 +2442,7 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     response = _with_paper_status(db, response, history[-1].content)
     response = _with_domain_block(db, response, history[-1].content)
     response = _with_same_gene_answer(db, response, history[-1].content)
+    response = _with_gene_structure(db, response, history[-1].content)
     response = _with_go_evidence_split(db, response, history[-1].content)
     response = _with_sequence_block(db, response, history[-1].content)
     response = _with_named_gene_block(db, response, history[-1].content)
@@ -2959,6 +3041,52 @@ def _with_same_gene_answer(db: Session, response: ChatResponse, question: str) -
             or re.search(r"\b(?:are|is) (?:two )?(?:different|distinct|separate|the same)\b", paragraphs[0])):
         paragraphs = paragraphs[1:]  # the model's own verdict sentence repeats the server's
     return response.model_copy(update={"reply": "\n\n".join([line] + paragraphs)})
+
+
+STRUCTURE_QUESTION_RE = re.compile(r"\bintrons?\b|\bexons?\b|\bgene structure\b|\bsplic", re.IGNORECASE)
+
+
+def _with_gene_structure(db: Session, response: ChatResponse, question: str) -> ChatResponse:
+    """
+    "Does ACT1 contain an intron, and where are its exon boundaries?": the gene's exons and introns from CGD's
+    subfeatures (the model said the boundaries were not in the database); claims that they are missing go.
+    """
+    names = [n for n in GENE_NAME_RE.findall(question) if not STRAIN_NAME_RE.fullmatch(n)]
+    if not STRUCTURE_QUESTION_RE.search(question) or len(set(names)) != 1:
+        return response
+    try:
+        details = chat_tools._as_dict(chat_tools.locus_service.get_locus_sequence_details(db, names[0]))["results"]
+    except Exception as exc:  # the answer stands
+        logger.warning("chat: no gene structure for %s: %s", names[0], exc)
+        return response
+    org = next((o for o in details if o.startswith("Candida albicans")), next(iter(details), None))
+    d = details.get(org) or {}
+    parts = [x for x in d.get("subfeatures") or [] if x.get("feature_type") in ("Cds", "Intron", "Noncoding_exon")]
+    if not parts:
+        return response
+    gene = names[0].upper()
+    chrom = chat_tools._chromosome_name((d.get("jbrowse_info") or {}).get("chromosome") or "")
+    introns = [x for x in parts if x["feature_type"] == "Intron"]
+    exon_no = intron_no = 0
+    lines = []
+    for x in sorted(parts, key=lambda x: x["relative_start"]):
+        length = x["relative_stop"] - x["relative_start"] + 1
+        if x["feature_type"] == "Intron":
+            intron_no += 1
+            kind = f"Intron {intron_no}"
+        else:
+            exon_no += 1
+            kind = f"Exon {exon_no}" + (" (coding)" if x["feature_type"] == "Cds" else "")
+        lines.append(f"- **{kind}:** {chrom} {min(x['start_coord'], x['stop_coord']):,}-"
+                     f"{max(x['start_coord'], x['stop_coord']):,} (positions {x['relative_start']:,}-"
+                     f"{x['relative_stop']:,} of the gene; {length:,} bp)")
+    verdict = (f"{gene} has {len(introns)} intron{'s' if len(introns) != 1 else ''}." if introns
+               else f"{gene} has no intron.")
+    block = (f"**Gene structure of {gene} ({d.get('feature_name')}):** {verdict}\n" + "\n".join(lines)
+             + f"\n\nThe [Sequence tab](/locus/{d.get('feature_name')}?tab=sequence) shows them on the sequence.")
+    paragraphs = [p for p in _drop_missing_claims(response.reply).split("\n\n") if p.strip()]
+    reply = "\n\n".join(paragraphs[:1] + [block] + paragraphs[1:])
+    return response.model_copy(update={"reply": reply})
 
 
 def _with_gene_source_labels(response: ChatResponse) -> ChatResponse:
