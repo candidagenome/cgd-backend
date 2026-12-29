@@ -1000,8 +1000,8 @@ def _with_conservation(db: Session, response: ChatResponse, question: str) -> Ch
 # A paper link labelled only by its CGD reference ID (or path): "[CAL0000158281](/reference/CAL0000158281)"
 ID_LABELLED_REF_RE = re.compile(r"\[(?:/reference/)?(CAL\d+)\]\(/reference/\1\)")
 # ... or by a generic word ("PMID 42141906 - [link](/reference/CAL0000270529)")
-GENERIC_LABELLED_REF_RE = re.compile(r"\[(?:link|here|source|reference|paper|article|CGD)\]\(/reference/(CAL\d+)\)",
-                                     re.IGNORECASE)
+GENERIC_LABELLED_REF_RE = re.compile(r"\[(?:link|here|source|reference|paper|article|CGD|PMID:?\s*\d+)\]"
+                                     r"\(/reference/(CAL\d+)\)", re.IGNORECASE)
 
 
 def _cites_lines(result: str) -> dict[str, str]:

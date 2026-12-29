@@ -3500,3 +3500,12 @@ def test_essential_genes_come_from_inviable_null_mutants(monkeypatch):
 def test_leaked_brace_and_waiting_lines_are_removed():
     text = "}{\n}{\n}Waiting for tool responses...{\n}{\n*Candida albicans* has 167 genes."
     assert chat_service._clean_reply(text, set()) == "*Candida albicans* has 167 genes."
+
+
+def test_bare_pmid_labelled_paper_links_get_citations(monkeypatch):
+    from cgd.schemas.chat_schema import ChatResponse
+    monkeypatch.setattr(chat_tools, "reference_labels", lambda db, ids: {"CAL1": "Day et al. 2019, PMID 30635387"})
+    monkeypatch.setattr(chat_tools, "references_by_pmid", lambda db, p: {})
+    reply = "See: [PMID:30635387](/reference/CAL1) (not yet curated)."
+    out = chat_service._with_reference_labels(None, ChatResponse(reply=reply, model="m")).reply
+    assert out == "See: [Day et al. 2019, PMID 30635387](/reference/CAL1) (not yet curated)."
