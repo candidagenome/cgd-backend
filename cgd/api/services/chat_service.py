@@ -1466,6 +1466,80 @@ def _with_ortholog_block(db: Session, response: ChatResponse, question: str) -> 
     return response.model_copy(update={"reply": reply})
 
 
+# "What is the standard name for C1_13700W_A, and what does the "_A" suffix mean?" (the model said a fragment)
+SUFFIX_QUESTION_RE = re.compile(r"[\"'\u201c]?_[AB][\"'\u201d]?\s*(?:suffix|ending|letter)|\b(?:suffix|ending|last "
+                                r"letter)\b[^?]*\b(?:_?[AB]\b|haplotype)", re.IGNORECASE)
+SYSTEMATIC_A22_RE = re.compile(r"\b(C[1-7R]_\d{5}[WC])_([AB])\b", re.IGNORECASE)
+
+
+def _answer_suffix(db: Session, question: str) -> Optional[ChatResponse]:
+    """What the _A / _B of an Assembly 22 name means (the haplotype), from CGD's Nomenclature page, with the gene."""
+    if not SUFFIX_QUESTION_RE.search(question):
+        return None
+    rule = None
+    for sec in chat_tools._help_sections()[0]:
+        if sec.get("path") == "/nomenclature" and sec.get("text"):
+            for sentence in SENTENCE_SPLIT_RE.split(sec["text"]):
+                if "haplotype" in sentence and re.search(r"systematic name|C4_03570W_A", sentence):
+                    rule = (rule + " " + sentence.strip()) if rule else sentence.strip()
+            if rule:
+                break
+    if not rule:
+        return None
+    parts = []
+    named = SYSTEMATIC_A22_RE.search(question)
+    if named:
+        name = f"{named.group(1).upper()}_{named.group(2).upper()}"
+        other = f"{named.group(1).upper()}_{'B' if named.group(2).upper() == 'A' else 'A'}"
+        data = chat_tools.get_gene(db, name, "albicans")
+        entry = next((v for k, v in data.items() if isinstance(v, dict)), None) \
+            if isinstance(data, dict) and not data.get("error") and data.get("found") is not False else None
+        if entry:
+            gene = entry.get("gene_name")
+            systematic = entry.get("systematic_name") or name
+            shown = f"**[{gene}](/locus/{systematic})**" if gene else f"[{systematic}](/locus/{systematic})"
+            parts.append(f"**{name}** is {shown} in *C. albicans* SC5314; its other allele is {other}.")
+    parts.append(f"**What the _A means:** the letter at the end of an Assembly 22 systematic name is the haplotype "
+                 f"(allele) of the diploid genome, A or B. From CGD's [Gene Nomenclature Guide](/nomenclature): {rule}")
+    return ChatResponse(reply="\n\n".join(parts), model=settings.llm_model,
+                        sources=[Source(label="CGD help: Gene Nomenclature Guide", link="/nomenclature")])
+
+
+# "How many C. albicans ORFs are verified, uncharacterized, or dubious?" (the model said CGD gives no counts)
+ORF_COUNT_QUESTION_RE = re.compile(r"\bhow many\b[^?]*\b(?:orfs?|genes?)\b[^?]*\b(?:verified|uncharacteri[sz]ed|"
+                                   r"dubious)|\b(?:number|count)s? of\b[^?]*\b(?:verified|uncharacteri[sz]ed|dubious)",
+                                   re.IGNORECASE)
+
+
+def _answer_orf_counts(db: Session, question: str) -> Optional[ChatResponse]:
+    """ORF counts by class from the Genome Snapshot's data, for the species asked about (C. albicans by default)."""
+    if not ORF_COUNT_QUESTION_RE.search(question):
+        return None
+    from cgd.api.services import genome_snapshot_service
+    species = SPECIES_WORD_RE.search(question)
+    word = species.group(1).lower() if species else "albicans"
+    organisms = genome_snapshot_service.get_available_organisms(db).organisms
+    abbrevs = [o["organism_abbrev"] if isinstance(o, dict) else o.organism_abbrev for o in organisms]
+    abbrev = next((a for a in abbrevs if word in a.lower()), None)
+    if not abbrev:
+        return None
+    snap = genome_snapshot_service.get_genome_snapshot(db, abbrev)
+    if not getattr(snap, "success", False) or not snap.total_orfs:
+        return None
+    name = f"*{snap.organism_name}* {snap.strain or ''}".strip()
+    haploid = (f" Both haplotypes of the diploid genome are counted ({snap.haploid_orfs:,} ORFs per haploid set)."
+               if snap.haploid_orfs and snap.haploid_orfs != snap.total_orfs else "")
+    link = f"/genome-snapshot/{abbrev}"
+    reply = (f"{name} has **{snap.total_orfs:,} ORFs** in CGD: **{snap.verified_orfs:,} Verified**, "
+             f"**{snap.uncharacterized_orfs:,} Uncharacterized** and **{snap.dubious_orfs:,} Dubious**.{haploid}\n\n"
+             "Verified ORFs have curated GO terms with experimental evidence codes; Uncharacterized ORFs have no "
+             "experimental evidence yet but are likely genes; Dubious ORFs are unlikely to encode a protein "
+             "([ORF classification](/help/sequence)).\n\n"
+             f"These are the counts on CGD's [Genome Snapshot]({link}), which also gives the other feature types.")
+    label = f"Genome Snapshot: {snap.organism_name} {snap.strain or ''}".strip()
+    return ChatResponse(reply=reply, model=settings.llm_model, sources=[Source(label=label, link=link)])
+
+
 # "What is the function of gene XYZ123?" for a name CGD does not have (a description search answered "function")
 NAMED_GENE_RE = re.compile(r"\bgene\s+([A-Za-z][A-Za-z0-9_.-]{1,20}\d[A-Za-z0-9_]*)\b|"
                            r"\b([A-Z][A-Z0-9]{1,5}\d+[A-Z]?)\s+gene\b")
@@ -1481,9 +1555,9 @@ def _answer_unknown_gene(db: Session, question: str) -> Optional[ChatResponse]:
     if not isinstance(data, dict) or data.get("found") is not False:
         return None
     reply = (f"CGD has no gene named **{name}**: it is not a standard name, alias or systematic name of any gene in "
-             f"CGD's species. Check the spelling, or search for it with CGD's [Quick Search](/search/results?query={name}); "
-             "if it is a name from a paper, the paper's gene list or the organism's systematic name will find the "
-             "gene.")
+             f"CGD's species. Check the spelling, or search for it with CGD's "
+             f"[Quick Search](/search/results?query={name}); if it is a name from a paper, the paper's gene list "
+             "or the organism's systematic name will find the gene.")
     return ChatResponse(reply=reply, model=settings.llm_model,
                         tools_used=[ToolUse(name="get_gene", arguments={"gene": name})],
                         sources=[Source(label=f"CGD gene lookup: {name}")])
@@ -2254,7 +2328,8 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     tool_help = _answer_tool_howto(history[-1].content)
     if tool_help:
         return _with_blast_genomes(tool_help, history[-1].content)
-    for server_answer in (_answer_unknown_gene, _answer_sequence_ortholog, _answer_papers_by_year,
+    for server_answer in (_answer_suffix, _answer_orf_counts, _answer_unknown_gene, _answer_sequence_ortholog,
+                          _answer_papers_by_year,
                           _answer_alleles_concept, _answer_genetic_code, _answer_old_name, _answer_orthologs,
                           _answer_gene_family, _answer_recent_papers):
         try:

@@ -3378,3 +3378,32 @@ def test_sequence_block_replaces_the_stripped_copy(monkeypatch):
     assert out.reply.startswith("SAP2 is a proteinase.\n\n**Protein sequence of SAP2:**\n```\n>SAP2 CR_07800W_A "
                                 "protein (5 aa)\nMFLKN\n```")
     assert ">CR_07800W_A protein\n" not in out.reply and "/download/sequence/C_albicans_SC5314/" in out.reply
+
+
+def test_suffix_question_explains_the_haplotype(monkeypatch):
+    monkeypatch.setattr(chat_tools, "_help_sections", lambda: ([{
+        "path": "/nomenclature", "section": "Format", "text": "The new systematic name is based on location and "
+        "haplotype. For example, C4_03570W_A denotes a feature on chromosome 4, Watson strand and haplotype A."}], {}))
+    monkeypatch.setattr(chat_tools, "get_gene", lambda db, g, o=None: {"Candida albicans SC5314": {
+        "gene_name": "ACT1", "systematic_name": "C1_13700W_A"}})
+    reply = chat_service._answer_suffix(None, 'What is the standard name for C1_13700W_A, and what does the "_A" '
+                                              'suffix mean?').reply
+    assert reply.startswith("**C1_13700W_A** is **[ACT1](/locus/C1_13700W_A)** in *C. albicans* SC5314; its other "
+                            "allele is C1_13700W_B.")
+    assert "haplotype A." in reply and "fragment" not in reply
+
+
+def test_orf_counts_come_from_the_genome_snapshot(monkeypatch):
+    from types import SimpleNamespace
+    from cgd.api.services import genome_snapshot_service as g
+    monkeypatch.setattr(g, "get_available_organisms", lambda db: SimpleNamespace(organisms=[
+        {"organism_abbrev": "C_albicans_SC5314"}]))
+    monkeypatch.setattr(g, "get_genome_snapshot", lambda db, a: SimpleNamespace(
+        success=True, organism_name="Candida albicans", strain="SC5314", total_orfs=12433, haploid_orfs=6216,
+        verified_orfs=3605, uncharacterized_orfs=8524, dubious_orfs=304))
+    reply = chat_service._answer_orf_counts(None, "How many C. albicans ORFs are verified, uncharacterized, or "
+                                                  "dubious?").reply
+    assert reply.startswith("*Candida albicans* SC5314 has **12,433 ORFs** in CGD: **3,605 Verified**, **8,524 "
+                            "Uncharacterized** and **304 Dubious**. Both haplotypes of the diploid genome are counted "
+                            "(6,216 ORFs per haploid set).")
+    assert "[Genome Snapshot](/genome-snapshot/C_albicans_SC5314)" in reply
