@@ -2360,6 +2360,7 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     response = _with_ortholog_block(db, response, history[-1].content)
     response = _with_paper_status(db, response, history[-1].content)
     response = _with_domain_block(db, response, history[-1].content)
+    response = _with_same_gene_answer(db, response, history[-1].content)
     response = _with_go_evidence_split(db, response, history[-1].content)
     response = _with_sequence_block(db, response, history[-1].content)
     response = _with_named_gene_block(db, response, history[-1].content)
@@ -2376,6 +2377,7 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
                    reply, flags=re.IGNORECASE)
     # A stub left at a paragraph's end after a cleanup dropped the rest of its sentence ("... responses. Its")
     reply = _drop_trailing_stubs(reply)
+    reply = re.sub(r"\bCG D(?=['\u2019]s\b|\b)", "CGD", reply)  # a stray space the model put in the name
     reply = _drop_duplicate_lines(reply)
     # "BCR1 (systematic name not shown) is ...": a note about the model's own lookup
     reply = re.sub(r"\s*\((?:systematic name|CGDID|CGD ID) (?:not shown|not given|not available|unknown)\)", "", reply)
@@ -2917,6 +2919,44 @@ def _with_regulation_targets_line(response: ChatResponse, question: str) -> Chat
     at = next((i + 1 for i, p in enumerate(paragraphs) if p.lstrip().startswith(("- ", "* "))), 1)
     reply = "\n\n".join(paragraphs[:at] + [line] + paragraphs[at:])
     return response.model_copy(update={"reply": reply})
+
+
+SAME_GENE_RE = re.compile(r"\b(?:same gene|same locus|the same|identical|synonyms?|aliases? of each other)\b",
+                          re.IGNORECASE)
+
+
+def _with_same_gene_answer(db: Session, response: ChatResponse, question: str) -> ChatResponse:
+    """
+    "Are CZF1 and ZCF1 the same gene?": a direct yes or no first, from the two names' systematic names (the model
+    sometimes only described both genes).
+    """
+    names = list(dict.fromkeys(n.upper() for n in GENE_NAME_RE.findall(question) if not STRAIN_NAME_RE.fullmatch(n)))
+    if not SAME_GENE_RE.search(question) or len(names) != 2:
+        return response
+    found = {}
+    for name in names:
+        try:
+            data = chat_tools.get_gene(db, name)
+        except Exception as exc:  # the answer stands
+            logger.warning("chat: no gene for the same-gene answer of %s: %s", name, exc)
+            return response
+        entry = next((v for k, v in data.items() if k.startswith("Candida albicans") and isinstance(v, dict)),
+                     next((v for v in data.values() if isinstance(v, dict)), None)) \
+            if isinstance(data, dict) and not data.get("error") and data.get("found") is not False else None
+        if not entry or not entry.get("systematic_name"):
+            return response
+        found[name] = entry
+    (a, ea), (b, eb) = found.items()
+    sa, sb = ea["systematic_name"], eb["systematic_name"]
+    if sa == sb:
+        line = (f"**Yes.** {a} and {b} name the same gene, {ea.get('gene_name') or sa} ({sa}); "
+                f"{b if (ea.get('gene_name') or '').upper() == a else a} is an alias.")
+    else:
+        line = f"**No.** {a} ({sa}) and {b} ({sb}) are two different genes."
+    paragraphs = response.reply.split("\n\n")
+    if paragraphs and re.match(r"\W*(?:yes|no)\b", paragraphs[0], re.IGNORECASE) and len(paragraphs[0]) < 200:
+        paragraphs = paragraphs[1:]  # the model's own verdict sentence repeats the server's
+    return response.model_copy(update={"reply": "\n\n".join([line] + paragraphs)})
 
 
 def _with_gene_source_labels(response: ChatResponse) -> ChatResponse:

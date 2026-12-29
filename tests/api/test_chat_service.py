@@ -3407,3 +3407,16 @@ def test_orf_counts_come_from_the_genome_snapshot(monkeypatch):
                             "Uncharacterized** and **304 Dubious**. Both haplotypes of the diploid genome are counted "
                             "(6,216 ORFs per haploid set).")
     assert "[Genome Snapshot](/genome-snapshot/C_albicans_SC5314)" in reply
+
+
+def test_same_gene_question_gets_a_direct_answer(monkeypatch):
+    from cgd.schemas.chat_schema import ChatResponse
+    genes = {"CZF1": "C4_06820C_A", "ZCF1": "C3_02640C_A", "ERG16": "C5_00660C_A", "ERG11": "C5_00660C_A"}
+    monkeypatch.setattr(chat_tools, "get_gene", lambda db, g, o=None: {"Candida albicans SC5314": {
+        "systematic_name": genes[g], "gene_name": "ERG11" if g in ("ERG11", "ERG16") else g}})
+    out = chat_service._with_same_gene_answer(None, ChatResponse(reply="No. They differ.\n\nCZF1 is ...", model="m"),
+                                              "Are CZF1 and ZCF1 the same gene?").reply
+    assert out.startswith("**No.** CZF1 (C4_06820C_A) and ZCF1 (C3_02640C_A) are two different genes.\n\nCZF1 is")
+    same = chat_service._with_same_gene_answer(None, ChatResponse(reply="x", model="m"),
+                                               "Are ERG11 and ERG16 the same gene?").reply
+    assert same.startswith("**Yes.** ERG11 and ERG16 name the same gene, ERG11 (C5_00660C_A); ERG16 is an alias.")
