@@ -171,6 +171,8 @@ def load_catalog(session) -> Catalog:
             systematic.setdefault(alias.upper(), canonical)
         elif SYMBOL_RE.match(alias):
             add_symbol(alias, canonical, species, "alias")
+        elif alias.isalpha() and alias.islower():
+            continue    # plain words naming repeat families (alpha, beta, psi, moa): papers use them as words
         else:
             variants[alias].add((canonical, "alias", None))
     logger.info("catalog: %d features, %d name forms, %d systematic names",
