@@ -58,6 +58,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from cgd.db.engine import SessionLocal  # noqa: E402
 from cgd.core.citation import format_citation  # noqa: E402
+from cgd.core.db_text import to_db_text  # noqa: E402
 
 # Configuration
 DB_SCHEMA = os.getenv("DB_SCHEMA", "MULTI")
@@ -656,7 +657,8 @@ class PubMedLoader:
             return ""
         # Remove control characters
         text = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", text)
-        return text.strip()
+        # Rewrite characters the Windows-1252 database would store as "¿" (efg1∆ -> efg1Delta)
+        return to_db_text(text).strip()
 
     def get_author_no(self, author_name: str) -> int | None:
         """Get or create author and return author_no."""
