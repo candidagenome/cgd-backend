@@ -1503,6 +1503,32 @@ def reference_topics(db: Session, dbxref_ids: list[str]) -> dict[str, list[str]]
     return {k: sorted(v) for k, v in out.items()}
 
 
+def genes_with_go_terms_named(db: Session, terms: tuple[str, ...], organism: Optional[str] = None) -> dict:
+    """
+    Genes annotated to any of the GO terms named (exact names), each with the terms it has: for questions a single
+    GO term does not cover (iron acquisition: import, transport, high-affinity permease complex ...).
+    """
+    organism_no = _organism_no(organism)
+    rows = (db.query(Feature.feature_name, Feature.gene_name, Feature.headline, Go.goid, Go.go_term)
+            .join(GoAnnotation, GoAnnotation.feature_no == Feature.feature_no)
+            .join(Go, Go.go_no == GoAnnotation.go_no)
+            .filter(Feature.organism_no == organism_no, func.lower(Go.go_term).in_([t.lower() for t in terms]),
+                    ~func.upper(Feature.feature_name).like("ORF19.%"))
+            .distinct().all())
+    genes: dict = {}
+    found_terms: dict = {}
+    for fn, gn, headline, goid, term in rows:
+        g = genes.setdefault(fn, {"feature_name": fn, "gene": gn, "description": headline or "", "terms": []})
+        if term not in g["terms"]:
+            g["terms"].append(term)
+        found_terms[term] = f"GO:{int(goid):07d}"
+    ranked = sorted(genes.values(), key=lambda g: (-len(g["terms"]), g["gene"] is None, g["gene"] or g["feature_name"]))
+    organism_name = db.query(Organism.organism_name).filter(Organism.organism_no == organism_no).scalar()
+    for g in ranked:
+        g["go_terms"] = "; ".join(g["terms"])
+    return {"organism": organism_name, "genes": ranked, "terms": found_terms}
+
+
 def phenotype_experiment_types(db: Session, observable: str, mutant_type: str = "null",
                                organism: Optional[str] = None) -> list[tuple[str, int]]:
     """For a phenotype (e.g. inviable null mutants), the experiment types recorded and how many genes each covers."""

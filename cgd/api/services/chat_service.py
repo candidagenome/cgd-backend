@@ -1471,6 +1471,44 @@ def _with_ortholog_block(db: Session, response: ChatResponse, question: str) -> 
     return response.model_copy(update={"reply": reply})
 
 
+# "Which genes help C. albicans acquire iron from the host?" (a description search for "iron" found genes only
+# regulated by iron)
+IRON_QUESTION_RE = re.compile(r"\b(?:acquir\w*|acquisition|uptake|import\w*|obtain\w*|scaveng\w*|captur\w*|"
+                              r"transport\w*|assimilat\w*)\b[^?]*\b(?:iron|heme|haem|hemoglobin|siderophores?|"
+                              r"ferritin|transferrin)\b|\b(?:iron|heme|haem|siderophore)\b[^?]*\b(?:acquisition|uptake|"
+                              r"import|transport)\b", re.IGNORECASE)
+IRON_GO_TERMS = ("iron import into cell", "iron ion transmembrane transport", "iron ion transport",
+                 "high-affinity iron permease complex", "iron ion transmembrane transporter activity",
+                 "siderophore transport", "siderophore uptake transmembrane transporter activity",
+                 "heme transport", "heme import into cell", "cellular response to iron ion starvation")
+
+
+def _answer_iron_acquisition(db: Session, question: str) -> Optional[ChatResponse]:
+    """Genes annotated to CGD's iron and heme uptake GO terms, combined, each with its terms."""
+    if not IRON_QUESTION_RE.search(question) or any(not STRAIN_NAME_RE.fullmatch(n)
+                                                    for n in GENE_NAME_RE.findall(question)):
+        return None
+    species = SPECIES_WORD_RE.search(question)
+    data = chat_tools.genes_with_go_terms_named(db, IRON_GO_TERMS, species.group(1).lower() if species else None)
+    genes = data["genes"]
+    if not genes:
+        return None
+    words = (data.get("organism") or "Candida albicans").split()
+    label = f"*{' '.join(words[:2])}*"
+    terms = ", ".join(f"[{t}](/go/{goid})" for t, goid in sorted(data["terms"].items()))
+    examples = [f"- [{g['gene'] or g['feature_name']}](/locus/{g['feature_name']})"
+                + (f" ({g['feature_name']})" if g["gene"] else "") + f" - {g['go_terms']}" for g in genes[:8]]
+    reply = (f"{label} has **{len(genes)} genes** annotated to CGD's GO terms for iron and heme uptake: {terms}.\n\n"
+             "Genes with the most of these terms first:\n" + "\n".join(examples)
+             + "\n\nThe table lists them all with their terms. A broader set, the genes whose CGD descriptions "
+               "mention iron, includes genes that are only regulated by iron.")
+    table = chat_tools._gene_table(db, "Genes annotated to iron and heme uptake GO terms", data.get("organism"),
+                                   genes, [("go_terms", "GO terms")])
+    return ChatResponse(reply=reply, model=settings.llm_model, tables=[GeneTable(**table)] if table else [],
+                        tools_used=[ToolUse(name="genes_with_go_term", arguments={"terms": list(IRON_GO_TERMS)})],
+                        sources=[Source(label="CGD GO annotations: iron and heme uptake terms")])
+
+
 # "Which genes are reported as essential in C. albicans, and how was essentiality tested?" (a description search
 # for "essential" found "nonessential" genes and ECE1's "essential for mucosal infection")
 ESSENTIAL_GENES_RE = re.compile(r"\b(?:which|what|list|how many)\b[^?]*\bgenes?\b[^?]*\b(?:essential|inviable|"
@@ -2479,7 +2517,7 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     tool_help = _answer_tool_howto(history[-1].content)
     if tool_help:
         return _with_blast_genomes(tool_help, history[-1].content)
-    for server_answer in (_answer_essential_genes, _answer_mtl_locus,
+    for server_answer in (_answer_iron_acquisition, _answer_essential_genes, _answer_mtl_locus,
                           _answer_flanking_sequence, _answer_suffix, _answer_orf_counts,
                           _answer_unknown_gene, _answer_sequence_ortholog,
                           _answer_papers_by_year,

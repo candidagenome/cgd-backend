@@ -3509,3 +3509,17 @@ def test_bare_pmid_labelled_paper_links_get_citations(monkeypatch):
     reply = "See: [PMID:30635387](/reference/CAL1) (not yet curated)."
     out = chat_service._with_reference_labels(None, ChatResponse(reply=reply, model="m")).reply
     assert out == "See: [Day et al. 2019, PMID 30635387](/reference/CAL1) (not yet curated)."
+
+
+def test_iron_acquisition_uses_go_terms(monkeypatch):
+    monkeypatch.setattr(chat_tools, "genes_with_go_terms_named", lambda db, terms, org=None: {
+        "organism": "Candida albicans SC5314", "terms": {"iron import into cell": "GO:0033212"},
+        "genes": [{"feature_name": "C1_14130W_A", "gene": "FTR1", "description": "High-affinity iron permease",
+                   "terms": ["iron import into cell"], "go_terms": "iron import into cell"}]})
+    monkeypatch.setattr(chat_tools, "_gene_table", lambda *a, **k: None)
+    question = "Which genes help C. albicans acquire iron from the host?"
+    reply = chat_service._answer_iron_acquisition(None, question).reply
+    assert reply.startswith("*Candida albicans* has **1 genes** annotated to CGD's GO terms for iron and heme uptake: "
+                            "[iron import into cell](/go/GO:0033212).")
+    assert "- [FTR1](/locus/C1_14130W_A) (C1_14130W_A) - iron import into cell" in reply
+    assert chat_service._answer_iron_acquisition(None, "What does FTR1 do in iron uptake?") is None
