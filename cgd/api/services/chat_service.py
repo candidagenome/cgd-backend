@@ -175,7 +175,8 @@ LOCUS_LINK_LINE_RE = re.compile(r"^[ \t]*\[[^\]\n]+\]\(/locus/[^)\s]+\)[ \t]*(?:
 EVIDENCE_QUESTION_RE = re.compile(r"\bevidence codes?\b|\b(?:IMP|IDA|IGI|IPI|IEA|ISS|IEP)\b|"
                                   r"\bsupport(?:s|ing)? (?:the |its )?annotations?\b", re.IGNORECASE)
 # A question about a gene's GO annotations ("GO" in capitals, or spelled out)
-GO_QUESTION_RE = re.compile(r"(?:\bGO\b|(?i:\bgene ontology\b))")
+GO_QUESTION_RE = re.compile(r"(?:\bGO\b|(?i:\bgene ontology\b|\bmolecular functions?\b|\bbiological processe?s?\b|"
+                            r"\bcellular components?\b))")
 # The model's own closing summary of a gene's GO terms
 GO_CLOSER_RE = re.compile(r"^\s*(?:These (?:GO )?(?:terms|annotations)|Together|Taken together|Overall|Thus|"
                           r"In summary)\b", re.IGNORECASE)
@@ -1466,6 +1467,72 @@ def _with_ortholog_block(db: Session, response: ChatResponse, question: str) -> 
     return response.model_copy(update={"reply": reply})
 
 
+# "Which genes are reported as essential in C. albicans, and how was essentiality tested?" (a description search
+# for "essential" found "nonessential" genes and ECE1's "essential for mucosal infection")
+ESSENTIAL_GENES_RE = re.compile(r"\b(?:which|what|list|how many)\b[^?]*\bgenes?\b[^?]*\b(?:essential|inviable|"
+                                r"lethal)\b|\bessential genes\b", re.IGNORECASE)
+
+
+def _answer_essential_genes(db: Session, question: str) -> Optional[ChatResponse]:
+    """Genes with inviable null mutants in CGD's phenotype annotations, by how the mutants were made."""
+    if not ESSENTIAL_GENES_RE.search(question) or any(not STRAIN_NAME_RE.fullmatch(n)
+                                                      for n in GENE_NAME_RE.findall(question)):
+        return None
+    species = SPECIES_WORD_RE.search(question)
+    organism = species.group(1).lower() if species else "albicans"
+    data, tables = chat_tools.run_tool_with_tables(db, "genes_with_phenotype", {
+        "observable": "inviable", "mutant_type": "null", "organism": organism})
+    table = next((t for t in tables if t.get("total")), None)
+    if not table:
+        return None
+    methods = chat_tools.phenotype_experiment_types(db, "inviable", "null", organism)
+    label = table.get("organism") or organism
+    words = label.split()
+    species_label = f"*{' '.join(words[:2])}* {' '.join(words[2:])}".strip()
+    listed = "\n".join(f"- {kind}: {n:,} gene{'s' if n != 1 else ''}" for kind, n in methods)
+    examples = table.get("examples") or []
+    reply = (f"{species_label} has **{table['total']:,} genes whose null mutants are inviable** in CGD's curated "
+             f"phenotype annotations.\n\n**How it was tested** (the experiment type recorded with each annotation; a "
+             f"gene can have more than one):\n{listed}\n\nA large-scale survey of haploid mutants and homozygous "
+             "diploid null mutants made one gene at a time are different tests; each gene's Phenotype tab gives the "
+             "strain, the experiment and the paper."
+             + ("\n\nExamples:\n" + "\n".join(examples) if examples else ""))
+    for t in tables:
+        t.pop("source_title", None)
+    return ChatResponse(reply=reply, model=settings.llm_model, tables=[GeneTable(**t) for t in tables[:MAX_TABLES]],
+                        tools_used=[ToolUse(name="genes_with_phenotype", arguments={"observable": "inviable"})],
+                        sources=[Source(label="CGD curated phenotypes: inviable null mutants")])
+
+
+# "Which transcription factors regulate white-opaque switching?" (the model looked up two genes and showed one)
+TFS_FOR_PROCESS_RE = re.compile(r"\b(?:which|what|list)\b[^?]*\btranscription(?:al)? (?:factors?|regulators?)\b"
+                                r"[^?]*\b(?:regulate|control|involved|required|in|for)\b\s+(.+?)\??$", re.IGNORECASE)
+
+
+def _answer_tfs_for_process(db: Session, question: str) -> Optional[ChatResponse]:
+    """Transcription factors whose CGD description mentions the process, with the table (the TF list answer)."""
+    found = TFS_FOR_PROCESS_RE.search(question.strip())
+    if not found or any(not STRAIN_NAME_RE.fullmatch(n) for n in GENE_NAME_RE.findall(question)):
+        return None
+    words = re.sub(r"\b(?:in|of|the|a|an|candida|albicans|c\.)\b", " ", found.group(1), flags=re.IGNORECASE)
+    words = " ".join(re.findall(r"[A-Za-z][\w-]+", words))
+    if not words:
+        return None
+    species = SPECIES_WORD_RE.search(question)
+    args = {"keywords": words, "transcription_factors": True,
+            **({"organism": species.group(1).lower()} if species else {})}
+    _, tables = chat_tools.run_tool_with_tables(db, "find_genes", args)
+    table = next((t for t in tables if t.get("opening") and t.get("total")), None)
+    if not table:
+        return None
+    for t in tables:
+        t.pop("source_title", None)
+    return ChatResponse(reply=_compose_list_answer(table), model=settings.llm_model,
+                        tables=[GeneTable(**t) for t in tables[:MAX_TABLES]],
+                        tools_used=[ToolUse(name="find_genes", arguments=args)],
+                        sources=[Source(label=f"gene description search: {words} (transcription factors)")])
+
+
 # "Which genes are at the mating-type-like (MTL) locus, and how do the a and alpha alleles differ?"
 MTL_QUESTION_RE = re.compile(r"\bMTL\b|\bmating[- ]type[- ]like\b|\bmating[- ]type locus\b", re.IGNORECASE)
 MTL_GENES = (("a", ("MTLA1", "MTLA2", "PAP1", "OBPA", "PIKA")),
@@ -2408,7 +2475,8 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     tool_help = _answer_tool_howto(history[-1].content)
     if tool_help:
         return _with_blast_genomes(tool_help, history[-1].content)
-    for server_answer in (_answer_mtl_locus, _answer_flanking_sequence, _answer_suffix, _answer_orf_counts,
+    for server_answer in (_answer_essential_genes, _answer_mtl_locus,
+                          _answer_flanking_sequence, _answer_suffix, _answer_orf_counts,
                           _answer_unknown_gene, _answer_sequence_ortholog,
                           _answer_papers_by_year,
                           _answer_alleles_concept, _answer_genetic_code, _answer_old_name, _answer_orthologs,
@@ -2433,6 +2501,10 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
         if cached is not None:
             return cached.model_copy(update={"cached": True})
     response = _with_fallback_list(db, _answer(db, history), history[-1].content)
+    if not response.tables:
+        # A transcription-factor question the model answered without the gene list (it looked up two genes)
+        tfs = _answer_tfs_for_process(db, history[-1].content)
+        response = tfs or response
     response = _with_reference_labels(db, response)
     response = _with_second_list(db, response, history[-1].content)
     response = _with_conservation(db, response, history[-1].content)

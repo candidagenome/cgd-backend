@@ -3461,3 +3461,37 @@ def test_mtl_question_lists_both_idiomorphs(monkeypatch):
                                                  "differ?").reply
     assert "**MTLa genes:**\n- [MTLA1](/locus/C5_MTLA1)" in reply and "**MTLalpha genes:**" in reply
     assert chat_service._answer_mtl_locus(None, "What does MTLA1 do?") is None
+
+
+def test_tf_question_without_a_list_gets_the_tf_list(enabled, monkeypatch):
+    table = {"title": "Transcription factors whose description mentions white-opaque or switching", "rows": [],
+             "total": 7, "workbench": None, "columns": [], "organism": "Candida albicans SC5314",
+             "examples_intro": "Examples:", "examples": ["- [WOR1](/locus/C1_10150W_A)"],
+             "opening": "*Candida albicans* has 7 transcription factors among the 40 genes whose CGD descriptions "
+                        "mention white-opaque or switching."}
+    searched = []
+
+    def run(db, name, args):
+        searched.append((name, args))
+        return "{}", [table] if name == "find_genes" else []
+
+    monkeypatch.setattr(chat_tools, "run_tool_with_tables", run)
+    from cgd.schemas.chat_schema import ChatResponse
+    monkeypatch.setattr(chat_service, "_answer_tfs_for_process", chat_service._answer_tfs_for_process)
+    result = chat_service._answer_tfs_for_process(None, "Which transcription factors regulate white-opaque switching?")
+    assert result.reply.startswith("*Candida albicans* has 7 transcription factors")
+    assert searched[-1] == ("find_genes", {"keywords": "white-opaque switching", "transcription_factors": True})
+    assert isinstance(result, ChatResponse) and result.tables
+
+
+def test_essential_genes_come_from_inviable_null_mutants(monkeypatch):
+    table = {"title": "Genes whose null mutants show inviable", "rows": [], "total": 1654, "workbench": None,
+             "columns": [], "organism": "Candida albicans SC5314", "examples": ["- [CDC28](/locus/X)"]}
+    monkeypatch.setattr(chat_tools, "run_tool_with_tables", lambda db, n, a: ("{}", [table]))
+    monkeypatch.setattr(chat_tools, "phenotype_experiment_types", lambda db, o, m, org: [
+        ("haploid, large-scale survey", 1610), ("homozygous diploid, classical genetics", 119)])
+    reply = chat_service._answer_essential_genes(None, "Which genes are reported as essential in C. albicans, and "
+                                                       "how was essentiality tested?").reply
+    assert reply.startswith("*Candida albicans* SC5314 has **1,654 genes whose null mutants are inviable**")
+    assert "- haploid, large-scale survey: 1,610 genes\n- homozygous diploid, classical genetics: 119 genes" in reply
+    assert chat_service._answer_essential_genes(None, "Is ECE1 essential?") is None

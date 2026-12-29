@@ -1503,6 +1503,20 @@ def reference_topics(db: Session, dbxref_ids: list[str]) -> dict[str, list[str]]
     return {k: sorted(v) for k, v in out.items()}
 
 
+def phenotype_experiment_types(db: Session, observable: str, mutant_type: str = "null",
+                               organism: Optional[str] = None) -> list[tuple[str, int]]:
+    """For a phenotype (e.g. inviable null mutants), the experiment types recorded and how many genes each covers."""
+    organism_no = _organism_no(organism)
+    rows = (db.query(Phenotype.experiment_type, func.count(func.distinct(PhenoAnnotation.feature_no)))
+            .join(PhenoAnnotation, PhenoAnnotation.phenotype_no == Phenotype.phenotype_no)
+            .join(Feature, Feature.feature_no == PhenoAnnotation.feature_no)
+            .filter(Feature.organism_no == organism_no, func.lower(Phenotype.observable) == observable.lower(),
+                    func.lower(Phenotype.mutant_type) == mutant_type.lower())
+            .group_by(Phenotype.experiment_type)
+            .order_by(func.count(func.distinct(PhenoAnnotation.feature_no)).desc()).all())
+    return [(kind or "not recorded", n) for kind, n in rows]
+
+
 def protein_domains(db: Session, gene: str, organism: Optional[str] = None) -> dict:
     """A gene's protein length and InterPro domains (accession and name), from the same protein data as its Protein
     tab and the Gene List Workbench's domain enrichment (C. albicans unless another species is asked)."""
@@ -1789,8 +1803,11 @@ def genes_with_phenotype(db: Session, observable: str, qualifier: Optional[str] 
     organism_name = db.query(Organism.organism_name).filter(Organism.organism_no == organism_no).scalar()
     species = " ".join((organism_name or "").split()[:2])
     shown_observable = f"resistance to {chemical}" if chemical else observable
-    change = (f"{qualifier.lower()} {shown_observable}" if qualifier
-              else f"altered {shown_observable} (decreased, increased, absent or abnormal)")
+    if observable in ("inviable", "viable") and not qualifier:
+        change = f"are {observable}"  # no direction: "null mutants are inviable"
+    else:
+        change = (f"{qualifier.lower()} {shown_observable}" if qualifier
+                  else f"altered {shown_observable} (decreased, increased, absent or abnormal)")
     if not counts:
         return {"organism": organism_name, "gene_count": 0,
                 "message": f"No {species} {mutant_type} mutants with {change} in CGD's phenotype annotations."}
@@ -1805,10 +1822,11 @@ def genes_with_phenotype(db: Session, observable: str, qualifier: Optional[str] 
                                                       f.gene_name is None, f.gene_name or "", f.feature_name))
     total = len(counts)
     mutants = f"{mutant_type} mutant" if total == 1 else f"{mutant_type} mutants"
-    opening = (f"*{species}* has {total:,} genes whose {mutants} show {change} in CGD's curated phenotype "
+    verb = "" if change.startswith("are ") else "show "
+    opening = (f"*{species}* has {total:,} genes whose {mutants} {verb}{change} in CGD's curated phenotype "
                f"annotations.")
     intro = "Examples, those with the most phenotype annotations and CGD papers first:"
-    title = f"Genes whose {mutant_type} mutants show {change}"
+    title = f"Genes whose {mutant_type} mutants {'' if change.startswith('are ') else 'show '}{change}"
     table = _gene_table(db, title, organism_name,
                         [{"feature_name": f.feature_name, "gene": f.gene_name, "description": f.headline or "",
                           "annotations": counts[f.feature_no]} for f in ranked],
