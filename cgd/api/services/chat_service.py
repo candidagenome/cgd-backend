@@ -2954,7 +2954,9 @@ def _with_same_gene_answer(db: Session, response: ChatResponse, question: str) -
     else:
         line = f"**No.** {a} ({sa}) and {b} ({sb}) are two different genes."
     paragraphs = response.reply.split("\n\n")
-    if paragraphs and re.match(r"\W*(?:yes|no)\b", paragraphs[0], re.IGNORECASE) and len(paragraphs[0]) < 200:
+    if paragraphs and len(paragraphs[0]) < 300 and (
+            re.match(r"\W*(?:yes|no)\b", paragraphs[0], re.IGNORECASE)
+            or re.search(r"\b(?:are|is) (?:two )?(?:different|distinct|separate|the same)\b", paragraphs[0])):
         paragraphs = paragraphs[1:]  # the model's own verdict sentence repeats the server's
     return response.model_copy(update={"reply": "\n\n".join([line] + paragraphs)})
 

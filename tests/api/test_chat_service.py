@@ -3420,3 +3420,8 @@ def test_same_gene_question_gets_a_direct_answer(monkeypatch):
     same = chat_service._with_same_gene_answer(None, ChatResponse(reply="x", model="m"),
                                                "Are ERG11 and ERG16 the same gene?").reply
     assert same.startswith("**Yes.** ERG11 and ERG16 name the same gene, ERG11 (C5_00660C_A); ERG16 is an alias.")
+
+    restated = chat_service._with_same_gene_answer(
+        None, ChatResponse(reply="CZF1 and ZCF1 are different genes in C. albicans.\n\n- CZF1 ...", model="m"),
+        "Are CZF1 and ZCF1 the same gene?").reply
+    assert restated == "**No.** CZF1 (C4_06820C_A) and ZCF1 (C3_02640C_A) are two different genes.\n\n- CZF1 ..."
