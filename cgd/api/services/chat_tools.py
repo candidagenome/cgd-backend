@@ -1777,10 +1777,17 @@ _chemical_names: dict = {}
 def chemical_names(db: Session) -> set[str]:
     """The chemicals CGD's phenotype annotations name (fluconazole, caspofungin, ...), lower case; cached."""
     if not _chemical_names or time.time() - _chemical_names["at"] > 3600:
-        names = {v.lower() for (v,) in db.query(ExptProperty.property_value).distinct()
-                 .filter(ExptProperty.property_type.in_(CHEMICAL_PROPERTY_TYPES)).all() if v and len(v) > 2}
-        _chemical_names.update({"names": names, "at": time.time()})
+        values = [v for (v,) in db.query(ExptProperty.property_value).distinct()
+                  .filter(ExptProperty.property_type.in_(CHEMICAL_PROPERTY_TYPES)).all() if v and len(v) > 2]
+        _chemical_names.update({"names": {v.lower() for v in values},
+                                "shown": {v.lower(): v for v in values}, "at": time.time()})
     return _chemical_names["names"]
+
+
+def chemical_label(db: Session, chemical: str) -> str:
+    """A chemical as CGD's annotations write it ("amphotericin B", not the lower-case form used for matching)."""
+    chemical_names(db)
+    return _chemical_names.get("shown", {}).get(chemical.lower(), chemical)
 
 
 def chemical_in(db: Session, text: str) -> Optional[str]:
@@ -1828,7 +1835,7 @@ def genes_with_phenotype(db: Session, observable: str, qualifier: Optional[str] 
     counts = dict(query.group_by(PhenoAnnotation.feature_no).all())
     organism_name = db.query(Organism.organism_name).filter(Organism.organism_no == organism_no).scalar()
     species = " ".join((organism_name or "").split()[:2])
-    shown_observable = f"resistance to {chemical}" if chemical else observable
+    shown_observable = f"resistance to {chemical_label(db, chemical)}" if chemical else observable
     if observable in ("inviable", "viable") and not qualifier:
         change = f"are {observable}"  # no direction: "null mutants are inviable"
     else:

@@ -648,6 +648,11 @@ def _tidy_list_answer(text: str, openings: set[str], intros: Optional[set[str]] 
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
+# Counts the model writes as words ("has six genes")
+NUMBER_WORDS = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
+                "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty")
+
+
 def _apply_opening(text: str, openings: set[str]) -> tuple[str, Optional[str]]:
     """
     The lookup's own opening sentence in place of the model's version of it (a line up to the sentence giving
@@ -660,7 +665,10 @@ def _apply_opening(text: str, openings: set[str]) -> tuple[str, Optional[str]]:
         count = re.search(r"\b(?:has|documents) ([\d,]+) (?:genes|transcription factors)\b", opening)
         if not count:
             continue
-        number = "|".join({re.escape(count.group(1)), count.group(1).replace(",", "")})
+        forms = {re.escape(count.group(1)), count.group(1).replace(",", "")}
+        if count.group(1).isdigit() and int(count.group(1)) < len(NUMBER_WORDS):
+            forms.add(NUMBER_WORDS[int(count.group(1))])
+        number = "|".join(forms)
         # The sentence ends at a period that does not follow an abbreviated genus ("C. albicans")
         # From the start of the paragraph (any line: the model may first write about the gene itself)
         first = re.compile(rf"^[^\n]*?(?<![\d,])(?:{number})(?![\d,])[^\n]*?"
@@ -2573,6 +2581,8 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
                    reply, flags=re.IGNORECASE)
     # A stub left at a paragraph's end after a cleanup dropped the rest of its sentence ("... responses. Its")
     reply = _drop_trailing_stubs(reply)
+    # Two links side by side with only a space between them ("[GO Term Finder](...) [GO Slim Mapper](...)")
+    reply = re.sub(r"(\]\([^)\s]+\)) (?=\[[^\]\n]+\]\(/)", r"\1 and ", reply)
     reply = re.sub(r"\bCG D(?=['\u2019]s\b|\b)", "CGD", reply)  # a stray space the model put in the name
     reply = _drop_duplicate_lines(reply)
     # "BCR1 (systematic name not shown) is ...": a note about the model's own lookup

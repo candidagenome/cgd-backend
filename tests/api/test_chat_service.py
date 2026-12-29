@@ -3523,3 +3523,18 @@ def test_iron_acquisition_uses_go_terms(monkeypatch):
                             "[iron import into cell](/go/GO:0033212).")
     assert "- [FTR1](/locus/C1_14130W_A) (C1_14130W_A) - iron import into cell" in reply
     assert chat_service._answer_iron_acquisition(None, "What does FTR1 do in iron uptake?") is None
+
+
+def test_model_opening_with_a_count_in_words_is_replaced():
+    opening = ("*Candida auris* has 6 genes whose null mutants show increased resistance to amphotericin B in CGD's "
+               "curated phenotype annotations.")
+    text = ("*Candida auris* has six genes whose null mutants show **increased resistance** to amphotericin B in "
+            "CGD's curated phenotype annotations.\n\nX")
+    out, chosen = chat_service._apply_opening(text, {opening})
+    assert chosen == opening and out.startswith(opening + "\n\nX")
+
+
+def test_side_by_side_links_are_joined():
+    text = 'not individually reviewed." [GO Term Finder](/help/go-term-finder) [GO Slim Mapper](/help/go-slim)'
+    assert re.sub(r"(\]\([^)\s]+\)) (?=\[[^\]\n]+\]\(/)", r"\1 and ", text) == (
+        'not individually reviewed." [GO Term Finder](/help/go-term-finder) and [GO Slim Mapper](/help/go-slim)')
