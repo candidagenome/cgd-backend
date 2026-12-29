@@ -405,7 +405,9 @@ def write_review_set(papers: list[dict], catalog: Catalog, threshold: float, rev
     out_papers = []
     for p in papers:
         genes = []
-        for f, h in sorted(p["hits"].items(), key=lambda kv: -kv[1].score):
+        # highest score first; ties by name so runs are reproducible
+        for f, h in sorted(p["hits"].items(), key=lambda kv: (-kv[1].score, catalog.features[kv[0]]["gene"] or "",
+                                                              catalog.features[kv[0]]["name"])):
             feat = catalog.features[f]
             genes.append({
                 "feature_no": f, "gene_name": feat["gene"] or "", "feature_name": feat["name"],
@@ -442,6 +444,8 @@ def main() -> int:
     ap.add_argument("--max-genes", type=int, default=30, help="skip papers curated to more genes")
     ap.add_argument("--rescore", action="store_true", help="reuse the cached full text, fetch nothing")
     ap.add_argument("--review-dir", help="also write suggestions.json here for the Gene Suggestions page")
+    ap.add_argument("--threshold", type=float, default=4,
+                    help="score cut-off for suggested genes (default 4; the best-F1 cut-off is reported)")
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -529,7 +533,10 @@ def main() -> int:
     ] + [(f"Full text, score >= {t}", scored_selector(t)) for t in THRESHOLDS]
     subsets = [("all papers", lambda p: True), ("research papers (no Reviews topic)", lambda p: not p["review"])]
     results = {(name, sub): evaluate(papers, sel, cond) for name, sel in methods for sub, cond in subsets}
-    best_t = max(THRESHOLDS, key=lambda t: results[(f"Full text, score >= {t}", "all papers")][5])
+    # The cut-off for "Suggested" and the review set is fixed (--threshold) so curators see the same
+    # rule from run to run; the best-F1 cut-off is only reported
+    best_f1_t = max(THRESHOLDS, key=lambda t: results[(f"Full text, score >= {t}", "all papers")][5])
+    best_t = args.threshold
 
     # Why gold genes were missed at the best threshold
     reasons = Counter()
@@ -622,7 +629,7 @@ def main() -> int:
                        f"1-{args.max_genes} curated genes)")
         print("wrote", write_review_set(papers, catalog, best_t, Path(args.review_dir), description))
 
-    print(f"\npapers: {len(papers)}  fetch: {attempts}  best threshold: {best_t}")
+    print(f"\npapers: {len(papers)}  fetch: {attempts}  threshold: {best_t}  (best F1 at {best_f1_t})")
     print(f"{'method':48} {'subset':36} {'P':>6} {'R':>6} {'F1':>6} {'pred':>6} {'gold':>6}")
     for sub, _ in subsets:
         for name, _ in methods:
