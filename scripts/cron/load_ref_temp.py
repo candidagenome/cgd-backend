@@ -47,6 +47,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from cgd.db.engine import SessionLocal
 from cgd.core.citation import format_citation  # noqa: E402
+from cgd.core.db_text import to_db_text  # noqa: E402
 
 # Configuration
 DB_SCHEMA = os.getenv("DB_SCHEMA", "MULTI")
@@ -258,7 +259,7 @@ class RefTempLoader:
                 continue
 
             # Create citation
-            citation = create_citation(record)
+            citation = to_db_text(create_citation(record))
             if not citation:
                 logger.warning(f"Could not create citation for {pmid}")
                 self.fail_count += 1
@@ -268,7 +269,8 @@ class RefTempLoader:
             url = get_fulltext_url(pmid)
 
             # Get abstract
-            abstract = record.get("AB", "")
+            # Rewrite characters the Windows-1252 database would store as "¿" (efg1∆ -> efg1Delta)
+            abstract = to_db_text(record.get("AB", ""))
             if len(abstract) > 4000:
                 abstract = abstract[:3950] + "...ABSTRACT TRUNCATED AT 3950 CHARACTERS."
 

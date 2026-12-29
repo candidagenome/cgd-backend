@@ -37,6 +37,7 @@ from cgd.models.models import (
     Url,
 )
 from cgd.core.citation import CITATION_MAX, format_citation
+from cgd.core.db_text import to_db_text
 
 logger = logging.getLogger(__name__)
 
@@ -204,8 +205,8 @@ class ReferenceCurationService:
                     initials = author.find("Initials")
 
                     authors.append({
-                        "last_name": last_name.text if last_name is not None else "",
-                        "first_name": first_name.text if first_name is not None else "",
+                        "last_name": to_db_text(last_name.text) if last_name is not None else "",
+                        "first_name": to_db_text(first_name.text) if first_name is not None else "",
                         "initials": initials.text if initials is not None else "",
                     })
 
@@ -229,16 +230,17 @@ class ReferenceCurationService:
                     doi = id_elem.text
                     break
 
+            # The database is Windows-1252: rewrite characters it would store as "¿"
             return {
-                "title": title,
-                "journal_name": journal_name,
-                "journal_abbrev": journal_abbrev,
+                "title": to_db_text(title),
+                "journal_name": to_db_text(journal_name),
+                "journal_abbrev": to_db_text(journal_abbrev),
                 "year": year,
                 "volume": volume,
                 "issue": issue,
                 "pages": pages,
                 "authors": authors,
-                "abstract": abstract,
+                "abstract": to_db_text(abstract),
                 "doi": doi,
             }
 
@@ -291,6 +293,11 @@ class ReferenceCurationService:
 
         if not year:
             raise ReferenceCurationError("Year is required")
+
+        # The database is Windows-1252: rewrite characters it would store as "¿"
+        title = to_db_text(title)
+        abstract = to_db_text(abstract)
+        authors = [to_db_text(a) for a in authors] if authors else authors
 
         # Same citation format as the PubMed loaders
         citation = (
