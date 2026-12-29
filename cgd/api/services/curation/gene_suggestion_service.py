@@ -197,6 +197,14 @@ class GeneSuggestionService:
                 }
         return refs
 
+    @staticmethod
+    def _same_name_linked(gene: dict, paper_linked: dict[int, dict]) -> list[dict]:
+        """Linked genes of the same species that this gene's name also matched (CYP51: ERG11 linked, CYP5
+        suggested). The same name in another species (MET2 albicans vs glabrata) is a species question
+        for the curator, so it does not count."""
+        return [paper_linked[f] for f in gene.get("alternatives", []) if f in paper_linked
+                and gene["species"] in (paper_linked[f]["organism_name"] or "").lower()]
+
     # ------------------------------------------------------------ API
 
     def list_sets(self) -> list[dict]:
@@ -265,7 +273,7 @@ class GeneSuggestionService:
             for gene in paper["genes"]:
                 if gene["score"] < cutoff:
                     continue
-                same_name_linked = [paper_linked[f] for f in gene.get("alternatives", []) if f in paper_linked]
+                same_name_linked = self._same_name_linked(gene, paper_linked)
                 if view == "review" and (gene["feature_no"] in paper_linked or same_name_linked):
                     continue
                 if needle and not title_hit and not (
@@ -412,8 +420,8 @@ class GeneSuggestionService:
                            paper["species_source"], gene["gene_name"], gene["feature_name"], gene["species"],
                            gene["score"], "Y" if gene["score"] >= threshold else "",
                            "Y" if gene["feature_no"] in linked.get(paper["pmid"], {}) else "",
-                           ", ".join(linked[paper["pmid"]][f]["gene_name"] or linked[paper["pmid"]][f]["feature_name"]
-                                     for f in gene.get("alternatives", []) if f in linked.get(paper["pmid"], {})),
+                           ", ".join(g["gene_name"] or g["feature_name"] for g in self._same_name_linked(
+                               gene, linked.get(paper["pmid"], {}))),
                            mark.get("decision", ""), mark.get("curator", ""), mark.get("date", ""), note]
                           + [gene["counts"].get(s, 0) for s in sections]
                           + [", ".join(gene["forms"]), ", ".join(gene["match_types"]),
