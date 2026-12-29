@@ -10,7 +10,10 @@ byte). The loaders now rewrite such characters first (cgd.core.db_text).
 For every damaged row this script fetches the paper from PubMed (XML, which
 keeps the original characters), lines the stored text up against PubMed's, and
 replaces each run of "¿" with the matching PubMed characters, rewritten so the
-database can hold them (∆ -> Delta, β -> beta). Only the damaged spots change:
+database can hold them (∆ -> Delta, β -> beta). Runs the XML cannot explain are
+then tried against PubMed's MEDLINE text, the format the weekly loader reads:
+it spells some symbols out (µM as "muM"), so text loaded from it lines up with
+it where the XML does not. Only the damaged spots change:
 a spot is patched only where the text on both sides matches PubMed exactly, so
 curator edits, older citation formats and abstracts PubMed revised later are
 left as they are. Spots that cannot be lined up stay as they are and are listed
@@ -23,6 +26,7 @@ name that already exists is merged into the existing author).
 Usage:
     python scripts/fix_reference_charset.py --report fix_charset.tsv            # dry run
     python scripts/fix_reference_charset.py --report fix_charset.tsv --apply
+    python scripts/fix_reference_charset.py --report fix_charset.tsv --tables ref_temp --apply
 """
 from __future__ import annotations
 
@@ -38,6 +42,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 
 import requests
+from Bio import Entrez, Medline
 from dotenv import load_dotenv
 from sqlalchemy import text
 
@@ -60,6 +65,7 @@ NCBI_PARAMS = {"tool": "cgd", "email": os.getenv("NCBI_EMAIL", "admin@candidagen
 if os.getenv("NCBI_API_KEY"):
     NCBI_PARAMS["api_key"] = os.getenv("NCBI_API_KEY")
 MIN_ANCHOR = 3          # matching characters required on each side of a patched spot
+TABLES = ("abstract", "reference", "ref_temp", "author")
 COLUMN_LIMITS = {"abstract": 4000, "title": 400, "citation": 480, "author_name": 40}
 
 
@@ -114,6 +120,32 @@ def fetch_pubmed(pmids: list[int]) -> dict[int, dict]:
         time.sleep(0.35)
         if (i // 200) % 10 == 0:
             logger.info("fetched %d / %d PubMed records", min(i + 200, len(pmids)), len(pmids))
+    return papers
+
+
+def fetch_medline(pmids: list[int]) -> dict[int, dict]:
+    """The same fields as fetch_pubmed, from PubMed's MEDLINE text format."""
+    Entrez.email = NCBI_PARAMS["email"]
+    if NCBI_PARAMS.get("api_key"):
+        Entrez.api_key = NCBI_PARAMS["api_key"]
+    papers = {}
+    for i in range(0, len(pmids), 200):
+        chunk = pmids[i:i + 200]
+        for attempt in range(3):
+            try:
+                handle = Entrez.efetch(db="pubmed", id=",".join(map(str, chunk)), rettype="medline", retmode="text")
+                for rec in Medline.parse(handle):
+                    if rec.get("PMID", "").isdigit():
+                        papers[int(rec["PMID"])] = {
+                            "title": rec.get("TI", ""), "abstract": rec.get("AB", ""), "authors": rec.get("AU", []),
+                            "journal": rec.get("TA", ""), "year": (rec.get("DP") or "")[:4],
+                            "volume": rec.get("VI", ""), "issue": rec.get("IP", ""), "pages": rec.get("PG", ""),
+                        }
+                break
+            except Exception as exc:  # network errors from NCBI: retry
+                logger.warning("MEDLINE efetch %d-%d failed (%s), retrying", i, i + len(chunk), exc)
+                time.sleep(5 * (attempt + 1))
+        time.sleep(0.35)
     return papers
 
 
@@ -180,6 +212,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[1])
     ap.add_argument("--report", required=True, help="TSV of every damaged row and what was done")
     ap.add_argument("--apply", action="store_true", help="write the repairs (default: dry run)")
+    ap.add_argument("--tables", nargs="+", choices=TABLES, default=list(TABLES),
+                    help="tables to repair (default: all)")
     args = ap.parse_args()
 
     with SessionLocal() as session:
@@ -199,7 +233,9 @@ def main() -> int:
             ("ref_temp", "citation", "ref_temp_no"): q(
                 f"SELECT ref_temp_no, pubmed, citation FROM {S}.ref_temp WHERE {DAMAGED.format(col='citation')}"),
         }
-        authors = q(f"""SELECT a.author_no, a.author_name, r.pubmed FROM {S}.author a
+        targets = {key: rows for key, rows in targets.items() if key[0] in args.tables}
+        authors = [] if "author" not in args.tables else q(
+            f"""SELECT a.author_no, a.author_name, r.pubmed FROM {S}.author a
             JOIN {S}.author_editor ae ON ae.author_no = a.author_no
             JOIN {S}.reference r ON r.reference_no = ae.reference_no
             WHERE {DAMAGED.format(col='a.author_name')} AND r.pubmed IS NOT NULL""")
@@ -210,15 +246,30 @@ def main() -> int:
         papers = fetch_pubmed(pmids)
         logger.info("PubMed records: %d of %d", len(papers), len(pmids))
 
-        plan = []    # dicts: table, column, key_col, key, pmid, old, new, status
+        # First pass against the XML; whatever it leaves is tried against the MEDLINE text
+        first = {}
         for (table, column, key_col), rows in targets.items():
             for key, pmid, old in rows:
                 paper = papers.get(int(pmid)) if pmid else None
+                first[(table, column, key)] = patch_damage(old, source_text(paper, column)) if paper else (old, 0, 0)
+        leftover = sorted({int(pmid) for (table, column, _k), rows in targets.items() for key, pmid, old in rows
+                           if pmid and BAD in first[(table, column, key)][0]})
+        medline = fetch_medline(leftover) if leftover else {}
+        logger.info("MEDLINE records for the second pass: %d of %d", len(medline), len(leftover))
+
+        plan = []    # dicts: table, column, key_col, key, pmid, old, new, status
+        for (table, column, key_col), rows in targets.items():
+            for key, pmid, old in rows:
                 row = {"table": table, "column": column, "key_col": key_col, "key": key, "pmid": pmid, "old": old}
-                if not paper:
+                new, patched, total = first[(table, column, key)]
+                record = medline.get(int(pmid)) if pmid else None
+                if record and BAD in new:
+                    new, more, _spots = patch_damage(new, source_text(record, column))
+                    patched += more
+                    total = patched + len(re.findall(f"{BAD}+", new))
+                if not papers.get(int(pmid) if pmid else 0) and not record:
                     plan.append({**row, "new": "", "status": "skip: not in PubMed"})
                     continue
-                new, patched, total = patch_damage(old, source_text(paper, column))
                 if patched == 0:
                     status = "skip: could not line up with PubMed"
                 elif len(new) > COLUMN_LIMITS[column]:
