@@ -1479,6 +1479,125 @@ def _with_ortholog_block(db: Session, response: ChatResponse, question: str) -> 
     return response.model_copy(update={"reply": reply})
 
 
+# "Which C. albicans genes have no ortholog in S. cerevisiae?" (a description search for "ortholog")
+NO_SC_ORTHOLOG_RE = re.compile(r"\b(?:no|without|lack\w*|absent|missing)\b[^?]*\b(?:orthologs?|homologs?|"
+                               r"counterparts?)\b[^?]*\b(?:cerevisiae|budding yeast|SGD)\b|\b(?:not|absent) in "
+                               r"(?:S\. )?cerevisiae\b|\b(?:cerevisiae|budding yeast)\b[^?]*\b(?:no|without|lack\w*)"
+                               r"\b[^?]*\borthologs?\b", re.IGNORECASE)
+
+
+def _answer_no_sc_ortholog(db: Session, question: str) -> Optional[ChatResponse]:
+    """ORFs with no S. cerevisiae ortholog in CGD's ortholog data, with the count and a table."""
+    if not NO_SC_ORTHOLOG_RE.search(question) or any(not STRAIN_NAME_RE.fullmatch(n)
+                                                     for n in GENE_NAME_RE.findall(question)):
+        return None
+    species = SPECIES_WORD_RE.search(question)
+    data = chat_tools.genes_without_sgd_ortholog(db, species.group(1).lower() if species else None)
+    genes = data["genes"]
+    if not genes:
+        return None
+    words = (data.get("organism") or "Candida albicans").split()
+    label = f"*{' '.join(words[:2])}* {' '.join(words[2:])}".strip()
+    allele = " (haplotype A)" if words[1:2] == ["albicans"] else ""
+    examples = [f"- [{g['gene'] or g['feature_name']}](/locus/{g['feature_name']})"
+                + (f" ({g['feature_name']})" if g["gene"] else "")
+                + (f" - {chat_tools._brief(g['description'], chat_tools.EXAMPLE_DESCRIPTION_CHARS)}"
+                   if g["description"] else "") for g in genes[:5]]
+    reply = (f"Of the {data['total_orfs']:,} ORFs of {label}{allele}, **{len(genes):,} have no *S. cerevisiae* "
+             "ortholog** in CGD's ortholog data (CGOB ortholog groups and SGD cross-references). A gene without an "
+             "ortholog may still have a BLAST best hit in *S. cerevisiae*; its Homology tab shows both.\n\n"
+             "Examples, the most-studied first:\n" + "\n".join(examples))
+    table = chat_tools._gene_table(db, f"{' '.join(words[:2])} ORFs with no S. cerevisiae ortholog",
+                                   data.get("organism"), genes)
+    return ChatResponse(reply=reply, model=settings.llm_model, tables=[GeneTable(**table)] if table else [],
+                        tools_used=[ToolUse(name="get_orthologs", arguments={"species": "S. cerevisiae"})],
+                        sources=[Source(label="CGD ortholog data (S. cerevisiae)", link="/download/homology/")])
+
+
+# "Where can I download the GO annotation, phenotype, and GFF files for C. parapsilosis?"
+FILES_QUESTION_RE = re.compile(r"\b(?:download|get|obtain|where)\b[^?]*\b(?:GO annotation|GAF|gene association|"
+                               r"phenotypes?(?: data| files?)?|GFF|GTF|feature files?|annotation files?)\b",
+                               re.IGNORECASE)
+SPECIES_FILES = {  # species word -> (abbrev, GAF file or None, phenotype file, GFF path)
+    "albicans": ("C_albicans_SC5314", "cgd_C_albicans_SC5314.gaf.gz", "C_albicans_SC5314_phenotype_data.tab",
+                 "C_albicans_SC5314/Assembly22/C_albicans_SC5314_A22_current_features.gff"),
+    "auris": ("C_auris_B8441", "cgd_C_auris_B8441.gaf.gz", "C_auris_B8441_phenotype_data.tab",
+              "C_auris_B8441/C_auris_B8441_current_features.gff"),
+    "glabrata": ("C_glabrata_CBS138", "cgd_C_glabrata_CBS138.gaf.gz", "C_glabrata_CBS138_phenotype_data.tab",
+                 "C_glabrata_CBS138/C_glabrata_CBS138_current_features.gff"),
+    "parapsilosis": ("C_parapsilosis_CDC317", "cgd_C_parapsilosis_CDC317.gaf.gz",
+                     "C_parapsilosis_CDC317_phenotype_data.tab",
+                     "C_parapsilosis_CDC317/C_parapsilosis_CDC317_current_features.gff"),
+    "dubliniensis": ("C_dubliniensis_CD36", "cgd_C_dubliniensis_CD36.gaf.gz", "C_dubliniensis_CD36_phenotype_data.tab",
+                     "C_dubliniensis_CD36/C_dubliniensis_CD36_current_features.gff"),
+    "tropicalis": ("C_tropicalis_MYA-3404", None, "C_tropicalis_phenotype_data.tab",
+                   "C_tropicalis_MYA-3404/C_tropicalis_MYA-3404_features.gff"),
+}
+
+
+def _answer_species_files(db: Session, question: str) -> Optional[ChatResponse]:
+    """The species' GO annotation (GAF), phenotype and GFF files in CGD's download directories, linked."""
+    asked = FILES_QUESTION_RE.search(question)
+    species = SPECIES_WORD_RE.search(question) or re.search(r"\b(albicans)\b", question, re.IGNORECASE)
+    if not asked or not species:
+        return None
+    word = species.group(1).lower()
+    abbrev, gaf, pheno, gff = SPECIES_FILES[word]
+    want_go = bool(re.search(r"\bGO\b|GAF|gene association", question, re.IGNORECASE))
+    want_pheno = bool(re.search(r"phenotype", question, re.IGNORECASE))
+    want_gff = bool(re.search(r"GFF|GTF|feature|annotation file", question, re.IGNORECASE))
+    if not (want_go or want_pheno or want_gff):
+        want_go = want_pheno = want_gff = True
+    name = abbrev.replace("_", " ", 1).replace("_", " ")
+    lines = []
+    if want_go:
+        lines.append(f"- **GO annotations (GAF):** [{gaf}](/download/go/{gaf}), in the [GO directory](/download/go/)"
+                     if gaf else "- **GO annotations:** there is no per-species GAF file for this species; the "
+                     "[GO directory](/download/go/) has the combined gene_association.cgd.gz and a GPI file.")
+    if want_pheno:
+        lines.append(f"- **Phenotypes:** [{pheno}](/download/phenotype/{pheno}), in the "
+                     "[phenotype directory](/download/phenotype/)")
+    if want_gff:
+        folder = gff.rsplit("/", 1)[0]
+        lines.append(f"- **GFF (current features):** [{gff.rsplit('/', 1)[1]}](/download/gff/{gff}), in the "
+                     f"[GFF directory](/download/gff/{folder}/), with GTF and archived versions")
+    reply = (f"CGD's download files for *{name.split()[0][0]}. {name.split()[1]}* {' '.join(name.split()[2:])}:"
+             "\n\n" + "\n".join(lines) + "\n\nAll download directories are listed on the "
+             "[Download Data](/download) page.")
+    return ChatResponse(reply=reply, model=settings.llm_model,
+                        sources=[Source(label="CGD download directories", link="/download")])
+
+
+# "How do I cite CGD, and how do I report an error in a gene record?"
+CITE_QUESTION_RE = re.compile(r"\bcit(?:e|ing|ation)\b[^?]*\bCGD\b|\bCGD\b[^?]*\bcit(?:e|ing|ation)\b",
+                              re.IGNORECASE)
+REPORT_QUESTION_RE = re.compile(r"\b(?:report|correct|fix|submit|suggest)\w*\b[^?]*\b(?:error|mistake|problem|"
+                                r"correction|wrong|update)|\bcontact\b[^?]*\bcurators?\b", re.IGNORECASE)
+CGD_CITATION = ("Lew-Smith J, Weng S, Sherlock G. The Candida Genome Database: New Interface and New Tools. "
+                "Genetics. 2026 Dec 2; iyag286. doi:10.1093/genetics/iyag286 (PMID 43121227)")
+
+
+def _answer_cite_and_report(db: Session, question: str) -> Optional[ChatResponse]:
+    """How to cite CGD and how to send corrections, from CGD's How to Cite page, FAQ and contact form."""
+    cite, report = CITE_QUESTION_RE.search(question), REPORT_QUESTION_RE.search(question)
+    if not cite and not report:
+        return None
+    parts = []
+    if cite:
+        parts.append(f"**Citing CGD:** the current reference for CGD is {CGD_CITATION}. Other CGD papers are listed on "
+                     "[CGD Publications](/cgd-publications), and the [How to Cite CGD](/how-to-cite) page gives the "
+                     "format for citing CGD pages. CGD's FAQ adds: \"For references to the data contained within CGD, "
+                     "original references should be cited wherever possible.\"")
+    if report:
+        parts.append("**Reporting an error in a gene record:** use [Send a Message to the CGD Curators](/contact) "
+                     "(linked at the bottom of every page). Name the gene (standard or systematic name) and say what "
+                     "is wrong and, if you can, the paper that supports the correction. CGD's FAQ: \"CGD curators may "
+                     "be contacted via our suggestion form.\"")
+    sources = ([Source(label="How to Cite CGD", link="/how-to-cite")] if cite else []) + \
+        ([Source(label="Contact the CGD curators", link="/contact")] if report else [])
+    return ChatResponse(reply="\n\n".join(parts), model=settings.llm_model, sources=sources)
+
+
 # "Which genes help C. albicans acquire iron from the host?" (a description search for "iron" found genes only
 # regulated by iron)
 IRON_QUESTION_RE = re.compile(r"\b(?:acquir\w*|acquisition|uptake|import\w*|obtain\w*|scaveng\w*|captur\w*|"
@@ -1962,31 +2081,45 @@ def _answer_gene_family(db: Session, question: str) -> Optional[ChatResponse]:
     if not prefixes:
         return None
     organism_no = chat_tools._organism_no("albicans")
-    rows = []
+    F = chat_tools.Feature
+    rows, organisms = [], {}
     for prefix in prefixes:
-        found = (db.query(chat_tools.Feature.feature_name, chat_tools.Feature.gene_name,
-                          chat_tools.Feature.headline)
-                 .filter(chat_tools.Feature.organism_no == organism_no,
-                         chat_tools.func.regexp_like(chat_tools.Feature.gene_name, f"^{prefix}[0-9]+$"),
-                         chat_tools.func.regexp_like(chat_tools.Feature.feature_name,
-                                                     "^C[1-7R]_[0-9]{5}[WC]_A$"))
-                 .all())
+        # The species that has the family: C. albicans when it has it, else the one with most (EPA: C. glabrata)
+        candidates = (db.query(F.organism_no, F.feature_name, F.gene_name, F.headline)
+                      .filter(chat_tools.func.regexp_like(F.gene_name, f"^{prefix}[0-9]+$"), F.feature_type == "ORF",
+                              ~chat_tools.func.upper(F.feature_name).like("ORF19.%"),
+                              ~F.feature_name.like("%\\_B", escape="\\"))
+                      .all())
+        by_org: dict = defaultdict(list)
+        for r in candidates:
+            by_org[r.organism_no].append(r)
+        org = organism_no if by_org.get(organism_no) else max(by_org, key=lambda o: len(by_org[o]), default=None)
+        found = by_org.get(org, []) if org is not None else []
+        if org == organism_no:
+            found = [r for r in found if re.fullmatch(r"C[1-7R]_\d{5}[WC]_A", r.feature_name)]
         found.sort(key=lambda r: int(re.sub(r"\D", "", r.gene_name) or 0))
         found = [r for r in found if r.gene_name.upper() != exclude]
+        if org is not None:
+            organisms[prefix] = org
         rows.append((prefix, found[:MAX_FAMILY_GENES]))
     if not any(found for _, found in rows):
         return None
     lines, table_rows = [], []
+    species_of = {}
     for prefix, found in rows:
         if not found:
-            lines.append(f"- **{prefix}:** no *C. albicans* genes named {prefix} with a number in CGD.")
+            lines.append(f"- **{prefix}:** no genes named {prefix} with a number in CGD's species.")
             continue
+        org_name = chat_tools.organism_label(db, organisms[prefix]) or ""
+        words = org_name.split()
+        species_of[prefix] = f"*{words[0][0]}. {words[1]}*" if len(words) > 1 else org_name
         with_sc = []
         for r in found:
             sc = None
             try:
                 results = chat_tools._as_dict(chat_tools.locus_service.get_locus_by_organism(db, r.feature_name))
-                d = next((v for k, v in results.get("results", {}).items() if k.startswith("Candida albicans")), {})
+                d = next((v for k, v in results.get("results", {}).items() if k.startswith(" ".join(words[:2]))),
+                         {})
                 sgd = d.get("sgd_ortholog") or {}
                 sc = sgd.get("gene_name") or sgd.get("feature_name")
             except Exception as exc:  # the row stays without the ortholog
@@ -1996,12 +2129,13 @@ def _answer_gene_family(db: Session, question: str) -> Optional[ChatResponse]:
             table_rows.append({"feature_name": r.feature_name, "gene": r.gene_name, "description": r.headline or "",
                                "sc_ortholog": sc or "none"})
         named = ", ".join(r.gene_name for r in found)
-        lines.append(f"- **{prefix}:** {len(found)} genes ({named}); "
+        lines.append(f"- **{prefix}** ({species_of[prefix]}): {len(found)} genes ({named}); "
                      + (f"{len(with_sc)} with an *S. cerevisiae* ortholog in CGD's data: {', '.join(with_sc)}."
                         if with_sc else "none has an *S. cerevisiae* ortholog in CGD's data."))
-    organism = chat_tools.organism_label(db, organism_no)
-    table = chat_tools._gene_table(db, f"C. albicans genes named {' or '.join(p for p, f in rows if f)} + a number",
-                                   organism, table_rows, [("sc_ortholog", "S. cerevisiae")])
+    shown_orgs = {organisms[p] for p, f in rows if f}
+    organism = chat_tools.organism_label(db, next(iter(shown_orgs))) if len(shown_orgs) == 1 else None
+    table = chat_tools._gene_table(db, f"Genes named {' or '.join(p for p, f in rows if f)} + a number", organism,
+                                   table_rows, [("sc_ortholog", "S. cerevisiae")])
     if exclude:
         reply = (f"CGD does not record paralogs. Paralogs are genes related by duplication within one genome; "
                  f"orthologs are the corresponding genes in different species, which CGD records (see {exclude}'s "
@@ -2010,10 +2144,10 @@ def _answer_gene_family(db: Session, question: str) -> Optional[ChatResponse]:
                  f"name suggests, but does not prove, common descent; their descriptions are in the table.\n\n"
                  + "\n".join(lines))
     else:
-        reply = ("CGD does not record gene-family expansion. What it has: the *C. albicans* genes named with each "
-                 "family prefix (current assembly) and, from its ortholog data, which of them have an *S. cerevisiae* "
-                 "ortholog. Some genes share a prefix by name only; their descriptions are in the table.\n\n"
-                 + "\n".join(lines))
+        reply = ("CGD does not record gene families or their expansion. What it has: the genes named with each family "
+                 "prefix, in the species that has them (current assembly), and, from its ortholog data, which have an "
+                 "*S. cerevisiae* ortholog. Some genes share a prefix by name only; their descriptions are in the "
+                 "table.\n\n" + "\n".join(lines))
     return ChatResponse(reply=reply, model=settings.llm_model, tables=[GeneTable(**table)] if table else [],
                         tools_used=[ToolUse(name="find_genes", arguments={"keywords": " ".join(prefixes)})],
                         sources=[Source(label="CGD gene names and ortholog data")])
@@ -2525,7 +2659,8 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     tool_help = _answer_tool_howto(history[-1].content)
     if tool_help:
         return _with_blast_genomes(tool_help, history[-1].content)
-    for server_answer in (_answer_iron_acquisition, _answer_essential_genes, _answer_mtl_locus,
+    for server_answer in (_answer_cite_and_report, _answer_species_files, _answer_no_sc_ortholog,
+                          _answer_iron_acquisition, _answer_essential_genes, _answer_mtl_locus,
                           _answer_flanking_sequence, _answer_suffix, _answer_orf_counts,
                           _answer_unknown_gene, _answer_sequence_ortholog,
                           _answer_papers_by_year,

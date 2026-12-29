@@ -26,9 +26,9 @@ from cgd.api.services import (
     genome_version_service, go_service, locus_service, pangenome_service, regulation_service, search_service,
 )
 from cgd.core.settings import settings
-from cgd.models.models import (Alias, ExptExptprop, ExptProperty, FeatLocation, Feature, Go, GoAnnotation, GoPath,
-                               GoQualifier, GoRef, Organism, PhenoAnnotation, Phenotype, RefProperty, Reference,
-                               RefpropFeat)
+from cgd.models.models import (Alias, Dbxref, DbxrefFeat, ExptExptprop, ExptProperty, FeatLocation, Feature, Go,
+                               GoAnnotation, GoPath, GoQualifier, GoRef, Organism, PhenoAnnotation, Phenotype,
+                               RefProperty, Reference, RefpropFeat)
 
 logger = logging.getLogger(__name__)
 
@@ -1501,6 +1501,26 @@ def reference_topics(db: Session, dbxref_ids: list[str]) -> dict[str, list[str]]
         if value and value.strip().lower() != TRIAGE_TOPIC:
             out[ref_id].add(value.strip())
     return {k: sorted(v) for k, v in out.items()}
+
+
+def genes_without_sgd_ortholog(db: Session, organism: Optional[str] = None) -> dict:
+    """ORFs of a species (haplotype A for C. albicans) with no S. cerevisiae ortholog in CGD's ortholog data (no SGD
+    Gene ID cross-reference), most-studied first."""
+    organism_no = _organism_no(organism)
+    orfs = db.query(Feature.feature_no, Feature.feature_name, Feature.gene_name, Feature.headline).filter(
+        Feature.organism_no == organism_no, Feature.feature_type == "ORF",
+        ~func.upper(Feature.feature_name).like("ORF19.%"), ~func.upper(Feature.feature_name).like("ORF21.%"),
+        ~Feature.feature_name.like("%\\_B", escape="\\"))
+    with_sgd = (db.query(DbxrefFeat.feature_no).join(Dbxref, Dbxref.dbxref_no == DbxrefFeat.dbxref_no)
+                .filter(Dbxref.source == "SGD"))
+    total = orfs.count()
+    rows = orfs.filter(~Feature.feature_no.in_(with_sgd)).all()
+    papers = _paper_counts(db, [r.feature_no for r in rows])
+    rows.sort(key=lambda r: (-papers.get(r.feature_no, 0), r.gene_name is None, r.gene_name or r.feature_name))
+    organism_name = db.query(Organism.organism_name).filter(Organism.organism_no == organism_no).scalar()
+    return {"organism": organism_name, "total_orfs": total,
+            "genes": [{"feature_name": r.feature_name, "gene": r.gene_name, "description": r.headline or ""}
+                      for r in rows]}
 
 
 def genes_with_go_terms_named(db: Session, terms: tuple[str, ...], organism: Optional[str] = None) -> dict:

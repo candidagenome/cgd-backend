@@ -3217,6 +3217,7 @@ def test_paralog_question_lists_the_name_family(monkeypatch):
     class Row:
         def __init__(self, gene, fn):
             self.gene_name, self.feature_name, self.headline = gene, fn, "ALS family protein"
+            self.organism_no = 1
 
     class Q:
         def query(self, *a):
@@ -3234,7 +3235,7 @@ def test_paralog_question_lists_the_name_family(monkeypatch):
     monkeypatch.setattr(chat_tools, "_gene_table", lambda *a, **k: None)
     reply = chat_service._answer_gene_family(Q(), "List the paralogs of ALS3 in C. albicans.").reply
     assert reply.startswith("CGD does not record paralogs.")
-    assert "- **ALS:** 1 genes (ALS1)" in reply
+    assert "- **ALS** (*C. albicans*): 1 genes (ALS1)" in reply
 
 
 def test_ortholog_block_drops_heading_fragment_and_repeated_homology_line(monkeypatch):
@@ -3538,3 +3539,29 @@ def test_side_by_side_links_are_joined():
     text = 'not individually reviewed." [GO Term Finder](/help/go-term-finder) [GO Slim Mapper](/help/go-slim)'
     assert re.sub(r"(\]\([^)\s]+\)) (?=\[[^\]\n]+\]\(/)", r"\1 and ", text) == (
         'not individually reviewed." [GO Term Finder](/help/go-term-finder) and [GO Slim Mapper](/help/go-slim)')
+
+
+def test_cite_and_report_answer():
+    reply = chat_service._answer_cite_and_report(None, "How do I cite CGD, and how do I report an error in a gene "
+                                                       "record?").reply
+    assert "Lew-Smith J, Weng S, Sherlock G." in reply and "[How to Cite CGD](/how-to-cite)" in reply
+    assert "[Send a Message to the CGD Curators](/contact)" in reply
+
+
+def test_species_files_answer_links_real_files():
+    reply = chat_service._answer_species_files(None, "Where can I download the GO annotation, phenotype, and GFF "
+                                                     "files for C. parapsilosis?").reply
+    assert "[cgd_C_parapsilosis_CDC317.gaf.gz](/download/go/cgd_C_parapsilosis_CDC317.gaf.gz)" in reply
+    assert "/download/phenotype/C_parapsilosis_CDC317_phenotype_data.tab" in reply
+    assert "/download/gff/C_parapsilosis_CDC317/C_parapsilosis_CDC317_current_features.gff" in reply
+
+
+def test_no_sc_ortholog_answer(monkeypatch):
+    monkeypatch.setattr(chat_tools, "genes_without_sgd_ortholog", lambda db, o=None: {
+        "organism": "Candida albicans SC5314", "total_orfs": 6193,
+        "genes": [{"feature_name": "CR_07070C_A", "gene": "ALS3", "description": "Cell wall adhesin"}]})
+    monkeypatch.setattr(chat_tools, "_gene_table", lambda *a, **k: None)
+    question = "Which C. albicans genes have no ortholog in S. cerevisiae?"
+    reply = chat_service._answer_no_sc_ortholog(None, question).reply
+    assert reply.startswith("Of the 6,193 ORFs of *Candida albicans* SC5314 (haplotype A), **1 have no *S. cerevisiae* "
+                            "ortholog**")
