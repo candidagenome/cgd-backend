@@ -34,3 +34,12 @@ def test_keeps_stored_text_that_differs_elsewhere():
 def test_refuses_spots_it_cannot_explain(old, pubmed):
     repaired, patched, _total = patch_damage(old, pubmed)
     assert patched == 0 and repaired == old
+
+
+def test_medline_text_explains_what_the_xml_cannot():
+    # loaded from MEDLINE text ("muM"); the XML has "µM", so only the MEDLINE text lines up
+    old = "activity at 7.5¿muM for P1 and 25¿muM for Y1."
+    first, patched, _total = patch_damage(old, "activity at 7.5 μM for P1 and 25 μM for Y1.")
+    assert patched == 0
+    second, patched, total = patch_damage(first, "activity at 7.5 muM for P1 and 25 muM for Y1.")
+    assert (second, patched, total) == ("activity at 7.5 muM for P1 and 25 muM for Y1.", 2, 2)
