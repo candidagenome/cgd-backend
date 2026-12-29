@@ -5,6 +5,7 @@ Review sets are written to a temporary directory; the two database lookups
 (current Lit Guide links and reference details) are stubbed.
 """
 import io
+import os
 import json
 from unittest.mock import MagicMock
 
@@ -193,3 +194,31 @@ class TestExport:
 
         papers = wb["Papers"]
         assert [c.value for c in papers[2]][:3] == [111, "PMC111", 2020]
+
+
+class TestSameNameLinked:
+    """A suggestion whose name also matched a gene already linked to the paper (CYP51: ERG11 linked, CYP5
+    suggested) is hidden from review: the curator has already decided what the name means."""
+
+    @pytest.fixture
+    def svc(self, service, tmp_path):
+        path = tmp_path / SET_NAME / "suggestions.json"
+        data = json.loads(path.read_text())
+        data["papers"][1]["genes"][1]["alternatives"] = [10]     # CDR1's name also matched PDR1 (linked)
+        path.write_text(json.dumps(data))
+        os.utime(path, (path.stat().st_atime, path.stat().st_mtime + 5))
+        return service
+
+    def test_hidden_from_review(self, svc):
+        assert _gene_names(svc.get_papers(SET_NAME)) == {"ALS3"}
+
+    def test_flagged_in_other_views(self, svc):
+        cdr1 = next(g for p in svc.get_papers(SET_NAME, view="suggested")["papers"] for g in p["genes"]
+                    if g["gene_name"] == "CDR1")
+        assert cdr1["same_name_linked"] == ["PDR1"]
+
+    def test_exported(self, svc):
+        ws = load_workbook(io.BytesIO(svc.export_workbook(SET_NAME)))["Suggestions"]
+        header = [c.value for c in ws[1]]
+        rows = [dict(zip(header, (c.value for c in row))) for row in ws.iter_rows(min_row=2)]
+        assert next(r for r in rows if r["Gene"] == "CDR1")["Same name as linked gene"] == "PDR1"
