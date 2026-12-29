@@ -222,3 +222,12 @@ class TestSameNameLinked:
         header = [c.value for c in ws[1]]
         rows = [dict(zip(header, (c.value for c in row))) for row in ws.iter_rows(min_row=2)]
         assert next(r for r in rows if r["Gene"] == "CDR1")["Same name as linked gene"] == "PDR1"
+
+    def test_other_species_not_hidden(self, svc, tmp_path):
+        # PDR1 (glabrata, linked) shares a name with an albicans gene: a species question, kept for review
+        path = tmp_path / SET_NAME / "suggestions.json"
+        data = json.loads(path.read_text())
+        data["papers"][1]["genes"][1]["species"] = "albicans"
+        path.write_text(json.dumps(data))
+        os.utime(path, (path.stat().st_atime, path.stat().st_mtime + 10))
+        assert _gene_names(svc.get_papers(SET_NAME)) == {"ALS3", "CDR1"}
