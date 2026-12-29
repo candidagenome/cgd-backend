@@ -84,6 +84,9 @@ TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9α]*(?:[._][A-Za-z0-9α]+)*")
 MTL_ALPHA_RE = re.compile(r"^(MTL|PAP|PIK|OBP)ALPHA(\d*)$")
 MTL_A_RE = re.compile(r"^(MTL|PAP|PIK|OBP)A(\d*)$")
 SYMBOL_RE = re.compile(r"^[A-Za-z]{2,5}\d+[A-Za-z]?$")
+# rDNA spacers: every species has an ITS1/ITS2 feature, and papers that name several species would get
+# one per species. Curators link the main species' feature only, so these go to the paper's main species.
+MAIN_SPECIES_ONLY = {"ITS1", "ITS2"}
 THRESHOLDS = [0.5, 1, 1.5, 2, 3, 4, 5, 6, 8, 10]
 
 
@@ -296,7 +299,7 @@ def paper_species(passages: list[tuple[str, str]]) -> tuple[list[str], str, dict
         if counts[group]:
             top = max(counts[group].values())
             keep = [s for s, n in counts[group].items() if group == "TITLE" or n >= top * 0.5]
-            return sorted(keep), source, counts
+            return sorted(keep, key=lambda s: (-counts[group][s], s)), source, counts   # main species first
     return ["albicans"], "default", counts
 
 
@@ -332,6 +335,18 @@ def match_paper(passages, catalog: Catalog, species: list[str], species_filter: 
             if not chosen:
                 other_species[token] += 1
                 continue
+            if species_filter and token.upper() in MAIN_SPECIES_ONLY:
+                chosen = {(f, match_type) for f, match_type in chosen
+                          if catalog.features[f]["species"] == species[0]}
+                if not chosen:
+                    continue
+            # A name that is one gene's standard name is not also suggested for genes of the same
+            # species that only have it as an alias (MDR1 is MDR1, not GYP2; CAT1 is CAT1, not CTN1)
+            named = {f for f, match_type in chosen if match_type == "gene_name"}
+            if named:
+                named_species = {catalog.features[f]["species"] for f in named}
+                chosen = {(f, match_type) for f, match_type in chosen
+                          if f in named or catalog.features[f]["species"] not in named_species}
             ambiguous = len({f for f, _ in chosen}) > 1
             for feature_no, match_type in chosen:
                 hit = hits.setdefault(feature_no, Hit(feature_no))
