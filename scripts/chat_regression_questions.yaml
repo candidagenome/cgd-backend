@@ -1,0 +1,236 @@
+# Ask CGD regression questions (scripts/chat_regression.py). Built from the questions reviewed on dev in December
+# 2026: each check is a fact CGD's data gives, or a claim an earlier answer got wrong. Server-written answers have
+# strict checks; model-written answers are checked for facts and links, not wording.
+
+# --- Gene names and identifiers ---
+- question: Which gene corresponds to orf19.610, and what is its current Assembly 22 identifier?
+  tags: [names]
+  must: [EFG1, CR_07890W_A, CR_07890W_B]
+  must_not: ["Assembly 22 identifier is CAL"]
+- question: What is the standard name for C1_13700W_A, and what does the "_A" suffix mean?
+  tags: [names]
+  must: [ACT1, C1_13700W_B, haplotype]
+  must_not: [fragment]
+- question: Are CZF1 and ZCF1 the same gene?
+  tags: [names]
+  must: ["**No.**", C4_06820C_A, C3_02640C_A]
+- question: Are ERG11 and ERG16 the same gene?
+  tags: [names]
+  must: ["**Yes.**", C5_00660C_A]
+- question: What is the function of gene XYZ123 in C. albicans?
+  tags: [names]
+  must: ["CGD has no gene named **XYZ123**", "/search/results?query=XYZ123"]
+- question: What are all the aliases for orf19.6844?
+  tags: [names]
+  must: [ICL1, C1_04500W_A]
+- question: What does ERG11 do in Candida albicans, and what are its systematic name and aliases?
+  tags: [names, gene]
+  must: [C5_00660C_A, [lanosterol, demethylase]]
+  must_not: ["**Systematic name:** C5_00660C_A"]
+
+# --- Gene summaries, qualifiers, structure ---
+- question: Is EFG1 a verified or uncharacterized ORF, and what evidence supports that?
+  tags: [gene, qualifier]
+  must: ["**Verified**", "How CGD assigns Verified", "experimental evidence codes"]
+- question: Is C1_00010W_A verified or uncharacterized?
+  tags: [gene, qualifier]
+  must: ["**Dubious**", "How CGD assigns Dubious"]
+- question: How many C. albicans ORFs are verified, uncharacterized, or dubious?
+  tags: [counts]
+  must: ["12,433 ORFs", "3,605 Verified", "8,524 Uncharacterized", "304 Dubious", "/genome-snapshot/C_albicans_SC5314"]
+- question: How many C. auris genes are verified?
+  tags: [counts]
+  must: ["122 Verified", "/genome-snapshot/C_auris_B8441"]
+- question: Does ACT1 contain an intron, and where are its exon boundaries?
+  tags: [gene, structure]
+  must: ["ACT1 has 1 intron", "3,011,269-3,011,926", "658 bp"]
+  must_not: ["not available in the database"]
+- question: What are the chromosomal coordinates, strand, and coding sequence length of HWP1?
+  tags: [gene, location]
+  must: ["762,835-764,739", Watson, "1,905 bp (coding)"]
+- question: Which genes lie within 10 kb of CDR1?
+  tags: [location]
+  must: ["lie within 10 kb", SAP3, DYN1]
+  table: true
+- question: What protein domains are present in Als3, and what is its length in amino acids?
+  tags: [gene, domains]
+  must: ["Protein domains of ALS3 (InterPro", IPR008440, "1,155 aa"]
+  must_not: ["does not list specific InterPro"]
+- question: Give me the protein sequence for C. albicans SAP2 and tell me where I can download the genomic, coding, and protein sequences in CGD.
+  tags: [sequence]
+  must: ["```", ">SAP2 CR_07800W_A protein (398 aa)", "/download/sequence/C_albicans_SC5314/"]
+
+# --- Phenotypes and essentiality ---
+- question: Is ECE1 essential in C. albicans? What phenotype is reported for its deletion mutant?
+  tags: [phenotype]
+  must: ["ECE1 null mutants are viable", "not essential"]
+- question: What phenotypes have been reported for efg1 null mutants, and in which strain backgrounds?
+  tags: [phenotype]
+  must: ["curated phenotype annotations for **EFG1** null mutants", "Strain backgrounds:", SN152]
+  must_not: ["All of these observations are from the SC5314"]
+- question: What phenotypes are associated with deletion of UME6, specifically for filamentation and virulence?
+  tags: [phenotype]
+  must: ["**Filamentation and virulence:**", "**Other phenotypes:**"]
+- question: Which genes are reported as essential in C. albicans, and how was essentiality tested?
+  tags: [phenotype, list]
+  must: ["genes whose null mutants are inviable", "haploid, large-scale survey", "homozygous diploid, classical genetics"]
+  table: true
+- question: Which gene deletions decrease resistance to fluconazole?
+  tags: [phenotype, drug, list]
+  must: ["decreased resistance to fluconazole", CDR1]
+  table: true
+- question: Which genes are linked to amphotericin B resistance in C. auris?
+  tags: [phenotype, drug, list]
+  must: ["amphotericin B", CYR1]
+  table: true
+- question: Which genes are required for the yeast-to-hypha transition?
+  tags: [phenotype, list]
+  must: ["decreased hyphal growth"]
+  table: true
+
+# --- Drugs and gene comparisons ---
+- question: How do FKS1 mutations contribute to echinocandin resistance, and how does this differ in C. glabrata?
+  tags: [drug, comparison]
+  must: ["GSC1 (FKS1)", "In C. glabrata, FKS1"]
+  must_not: ["no comparable", "genes whose null mutants show"]
+- question: Which ERG11 amino acid substitutions are associated with azole resistance?
+  tags: [drug]
+  must: ["Chemicals in CGD's phenotype annotations for ERG11"]
+  must_not: ["**Sequences of ERG11"]
+- question: Which genes in CGD are involved in azole resistance, and what is the mechanism for ERG11, CDR1/CDR2, and MDR1?
+  tags: [drug, list]
+  must: ["The genes you named, in CGD's descriptions", MDR1, CDR2]
+  table: true
+
+# --- GO ---
+- question: What Gene Ontology terms (Molecular Function, Biological Process, Cellular Component) are annotated to CDR1, and which are experimentally supported vs. computationally inferred?
+  tags: [go]
+  must: ["Experimental vs. computational evidence for CDR1", "GO annotations of CDR1"]
+- question: What are the molecular function, biological process, and cellular component annotations for HOG1?
+  tags: [go]
+  must: ["GO annotations of HOG1", "**Component:**", cytoplasm]
+- question: Which genes are annotated to the GO term biofilm formation?
+  tags: [go, list]
+  must: [biofilm formation]
+  table: true
+
+# --- Orthologs, families, synteny ---
+- question: What are the orthologs of C. albicans TAC1 in C. auris, C. glabrata, and C. parapsilosis?
+  tags: [ortholog]
+  must: [ZCF15, CAGL0F07909g, TAC1a, CPAR2_303510]
+  must_not: [HAL9]
+- question: Which Candida species in CGD have an ortholog of HWP1, and which do not?
+  tags: [ortholog]
+  must: ["No ortholog in CGD's data", B9J08_001409]
+- question: 'Compare FKS1 in C. albicans, C. glabrata, and Candida auris: are they 1-to-1 orthologs?'
+  tags: [ortholog]
+  must: ["one ortholog per species", "FKS2"]
+  must_not: [co-ortholog, "two orthologs"]
+- question: What is the S. cerevisiae ortholog or best hit for CPH1, and is its function conserved?
+  tags: [ortholog]
+  must: ["Orthologs of CPH1 in CGD's data", YHR084W, "Main GO processes"]
+  must_not: ["no CGD locus page", "does not have a locus page"]
+- question: What is the Saccharomyces cerevisiae ortholog of C. albicans TUP1, and how was that orthology assigned?
+  tags: [ortholog]
+  must: [YCR084C]
+- question: List the paralogs of ALS3 in C. albicans and explain how they differ from orthologs.
+  tags: [ortholog, family]
+  must: ["CGD does not record paralogs", ALS1, ALS9]
+  table: true
+- question: Which C. albicans gene families, such as ALS or SAP, are expanded relative to S. cerevisiae?
+  tags: [family]
+  must: ["ALS** (*C. albicans*): 8 genes", "SAP** (*C. albicans*)", "FLO1"]
+  must_not: [ERG11, ENO1]
+  table: true
+- question: How do the EPA adhesins of C. glabrata compare with the ALS family of C. albicans?
+  tags: [family]
+  must: ["EPA** (*C. glabrata*): 17 genes", "ALS** (*C. albicans*): 8 genes"]
+  table: true
+- question: Which C. albicans genes have no ortholog in S. cerevisiae?
+  tags: [ortholog, list]
+  must: ["have no S. cerevisiae ortholog", HWP1]
+  must_not: ["descriptions mention ortholog"]
+  table: true
+- question: I have a sequence from C. parapsilosis with no name. How can CGD help me identify its ortholog in C. albicans?
+  tags: [ortholog, howto]
+  must: ["Candida parapsilosis CDC317", "/ortholog-converter", "not necessarily the ortholog"]
+  must_not: ["Assembly 2)", "formerly *C. guilliermondii*"]
+
+# --- Regulation ---
+- question: 'What is known about BCR1 regulation: what genes does it regulate, and what regulates BCR1?'
+  tags: [regulation]
+  must: ["**Regulators of BCR1:**", "**Targets of BCR1:**", EFG1]
+  table: true
+- question: Which transcription factors regulate white-opaque switching?
+  tags: [regulation, list]
+  must: [transcription factors, WOR1]
+  table: true
+
+# --- Papers ---
+- question: What are the most recent papers curated for NDT80, and what topics do they cover?
+  tags: [papers]
+  must: ["most recent curated papers", "Newer, not yet curated", "(preprint)"]
+  must_not: ["Topics: High Priority", "Basic, lit guide"]
+- question: A paper from 2024 reports a new function for RIM101 in pH sensing. Does CGD cite it, and what references does CGD list for RIM101?
+  tags: [papers]
+  must: ["papers from 2024", Vandermeulen, "pH sensing"]
+  must_not: ["Basic, lit guide"]
+- question: What is known about candidalysin and its parent gene, ECE1?
+  tags: [gene, papers]
+  must: [ECE1, Candidalysin]
+  must_not: ["cells. 2022, PMID", "(GO:0001897)"]
+
+# --- Genome, MTL, assemblies ---
+- question: Which genes are at the mating-type-like (MTL) locus, and how do the a and alpha alleles differ?
+  tags: [genome]
+  must: ["**MTLa genes:**", "**MTLalpha genes:**", MTLA1, MTLALPHA2, PIKALPHA]
+- question: What is the difference between the A and B alleles of a C. albicans gene?
+  tags: [genome]
+  must: [haplotype, "/nomenclature"]
+- question: How does the CUG codon reassignment affect translation of C. albicans genes?
+  tags: [genome]
+  must: ["Translation table 12", "/help/code-tables", Kawaguchi]
+  must_not: ["The table below"]
+- question: Which genes help C. albicans acquire iron from the host?
+  tags: [list, go]
+  must: ["iron and heme uptake", FTR1, FTR2]
+  table: true
+
+# --- Tools, downloads, help ---
+- question: How do I download the protein sequences for all C. albicans SC5314 ORFs?
+  tags: [download]
+  must: ["C_albicans_SC5314_A22_current_orf_trans_all.fasta.gz"]
+  must_not: ["Candida_albicans_SC5314_proteins"]
+- question: Where can I download the GO annotation, phenotype, and GFF files for C. parapsilosis?
+  tags: [download]
+  must: [cgd_C_parapsilosis_CDC317.gaf.gz, C_parapsilosis_CDC317_phenotype_data.tab, C_parapsilosis_CDC317_current_features.gff]
+- question: How can I retrieve 1 kb of sequence upstream of WOR1?
+  tags: [download, sequence]
+  must: ["Genomic DNA plus flanking sequence", "flankl=1000"]
+- question: How do I run a BLAST search against several Candida genomes at once, and which strains are available?
+  tags: [howto, tools]
+  must: ["Genomes the [BLAST](/blast) tool searches", "Candida auris B8441"]
+- question: How do I use CGD BLAST / Pattern Match to find genes containing a specific motif, and which species databases can I search?
+  tags: [howto, tools]
+  must: ["PatMatch help page"]
+- question: I have a list of 50 upregulated genes. How do I test them for GO term enrichment?
+  tags: [howto, tools]
+  must: ["GO Term Finder help page", "Step 3", "Gene List Workbench"]
+  must_not: ["fold enrichment"]
+- question: How to design CRISPR sgRNA for a specific Candida gene?
+  tags: [howto, tools]
+  must: ["Design Guides"]
+  must_not: [pV1093, "Design sgRNAs", "Doench"]
+- question: How do I reserve or register a new C. albicans gene name?
+  tags: [help]
+  must: ["/gene-registry"]
+- question: How do I cite CGD, and how do I report an error in a gene record?
+  tags: [help]
+  must: [Lew-Smith, "/how-to-cite", "/contact"]
+  must_not: ["Restriction Analysis"]
+- question: What is the difference between a manually curated GO annotation and a computational one?
+  tags: [help, go]
+  must: [curators, [not individually reviewed, not reviewed]]
+- question: What changed between Assembly 21 and Assembly 22 of the SC5314 genome?
+  tags: [genome]
+  must: [Assembly 21, Assembly 22]

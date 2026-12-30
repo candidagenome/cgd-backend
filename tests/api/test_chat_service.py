@@ -3571,3 +3571,46 @@ def test_italics_inside_bold_are_flattened():
     text = "Of the ORFs, **2,265 have no *S. cerevisiae* ortholog** in CGD; *C. albicans* stays."
     assert re.sub(r"\*\*([^*\n]*?)\*([^*\n]+?)\*([^*\n]*?)\*\*", r"**\1\2\3**", text) == (
         "Of the ORFs, **2,265 have no S. cerevisiae ortholog** in CGD; *C. albicans* stays.")
+
+
+def test_cite_question_is_about_citing_cgd_not_cgd_citing():
+    assert chat_service._answer_cite_and_report(None, "A paper from 2024 reports a new function for RIM101. Does CGD "
+                                                      "cite it?") is None
+    assert chat_service._answer_cite_and_report(None, "How do I cite CGD?") is not None
+
+
+def test_leaked_lookup_call_line_is_removed():
+    text = '}{"query":"BCR1","organism":"albicans","total_results":0}{\n*Candida albicans* has 226 genes.'
+    assert chat_service._clean_reply(text, set()) == "*Candida albicans* has 226 genes."
+
+
+def test_drug_block_fallback_when_the_model_only_searched(monkeypatch):
+    from cgd.schemas.chat_schema import ChatResponse
+    monkeypatch.setattr(chat_service, "_drug_block", lambda db, g, o=None, c=None:
+                        f"{chat_service.DRUG_BLOCK_START} for GSC1 ({g}):** caspofungin: decreased (null).")
+    reply = "GSC1 is a glucan synthase.\n\nCGD's description cites: [K](/reference/A)."
+    out = chat_service._with_drug_block_fallback(None, ChatResponse(reply=reply, model="m"),
+                                                 "How do FKS1 mutations affect echinocandin resistance?").reply
+    assert out == ("GSC1 is a glucan synthase.\n\n**Chemicals in CGD's phenotype annotations for GSC1 (FKS1):** "
+                   "caspofungin: decreased (null).\n\nCGD's description cites: [K](/reference/A).")
+
+
+def test_phenotype_then_description_search_in_one_turn(enabled, monkeypatch):
+    ran = []
+
+    def run(db, name, args):
+        ran.append((name, dict(args)))
+        return "{}", []
+
+    monkeypatch.setattr(chat_tools, "run_tool_with_tables", run)
+    monkeypatch.setattr(chat_tools, "phenotype_terms", lambda *a, **k: None)
+    scripted_model(monkeypatch, [{"content": "", "tool_calls": [
+        tool_call("genes_with_phenotype", {"observable": "switching"}),
+        tool_call("find_genes", {"keywords": "white opaque switching"}, "c2")]}, {"content": "WOR1."}])
+    chat_service.chat(None, ask("Which transcription factors regulate white-opaque switching?"))
+    assert any(name == "find_genes" for name, _ in ran)
+
+
+def test_inline_call_fragments_are_removed():
+    assert chat_service._clean_reply("ERG11 is the azole target. }{ It is induced by azoles.", set()) == (
+        "ERG11 is the azole target. It is induced by azoles.")

@@ -459,6 +459,10 @@ def _clean_reply(content: Optional[str], allowed_links: set[str], gene_links: Op
     text = BARE_CITATION_RE.sub(cite, text)
     text = CITATION_CODE_RE.sub("", text)
     text = TOOL_CALL_LEAK_RE.sub("", text)
+    # Call fragments inside a line ("... resistance. }{ The ..."): the braces go
+    text = re.sub(r"[ \t]*(?:\}\{)+[ \t]*", " ", text)
+    # A leaked lookup call with its arguments ('}{"query":"BCR1","organism":"albicans"}{')
+    text = re.sub(r'^[ \t]*\}?\{"[a-z_]+"\s*:[^\n]*\}\{?[ \t]*$\n?', "", text, flags=re.MULTILINE)
     # Leaked call fragments: lines of braces only ("}{") or "}Waiting for tool responses...{"
     text = re.sub(r"^[ \t]*[{}\[\]()]*[ \t]*(?:waiting for (?:the )?tool responses?\.*)?[ \t]*[{}\[\]()]*[ \t]*$\n?",
                   lambda m: m.group(0) if not re.search(r"[{}]|waiting", m.group(0), re.IGNORECASE) else "",
@@ -1569,7 +1573,9 @@ def _answer_species_files(db: Session, question: str) -> Optional[ChatResponse]:
 
 
 # "How do I cite CGD, and how do I report an error in a gene record?"
-CITE_QUESTION_RE = re.compile(r"\bcit(?:e|ing|ation)\b[^?]*\bCGD\b|\bCGD\b[^?]*\bcit(?:e|ing|ation)\b",
+# (CGD as what is cited: "cite CGD", "citing CGD", "CGD citation"; not "Does CGD cite it?")
+CITE_QUESTION_RE = re.compile(r"\bcit(?:e|ing)\s+(?:the\s+)?CGD\b|\bCGD(?:'s)?\s+(?:citation|reference)\b|"
+                              r"\bhow (?:do|should|can) (?:i|we|you) cite\b(?![^?]*\b(?:paper|gene|data)\b)",
                               re.IGNORECASE)
 REPORT_QUESTION_RE = re.compile(r"\b(?:report|correct|fix|submit|suggest)\w*\b[^?]*\b(?:error|mistake|problem|"
                                 r"correction|wrong|update)|\bcontact\b[^?]*\bcurators?\b", re.IGNORECASE)
@@ -2422,6 +2428,31 @@ DRUG_BLOCK_START = "**Chemicals in CGD's phenotype annotations"
 DRUG_HEADING_RE = re.compile(r"^\W*(?:#+\s*)?(?:\*\*)?(?:drug|antifungal|chemical)s?\b[^.\n]{0,40}$", re.IGNORECASE)
 
 
+def _with_drug_block_fallback(db: Session, response: ChatResponse, question: str) -> ChatResponse:
+    """
+    A drug question about one named gene answered without a gene lookup (the model only searched the site): the
+    gene's chemicals line from its phenotype annotations, before the Main GO and cites lines.
+    """
+    names = [n.upper() for n in GENE_NAME_RE.findall(question) if not STRAIN_NAME_RE.fullmatch(n)]
+    if (not DRUG_QUESTION_RE.search(question) or len(set(names)) != 1 or DRUG_BLOCK_START in response.reply
+            or response.tables):
+        return response
+    compare = SPECIES_WORD_RE.search(question)
+    try:
+        block = _drug_block(db, names[0], None, compare.group(1) if compare else None)
+    except Exception as exc:  # the answer stands without it
+        logger.warning("chat: no fallback drug block for %s: %s", names[0], exc)
+        return response
+    if not block:
+        return response
+    paragraphs = response.reply.split("\n\n")
+    at = next((i for i, p in enumerate(paragraphs) if MAIN_GO_LINE_RE.match(p) or CITES_START_RE.match(p)),
+              len(paragraphs))
+    head = _drop_missing_claims("\n\n".join(paragraphs[:at])).split("\n\n")
+    reply = "\n\n".join(head + [block] + paragraphs[at:])
+    return response.model_copy(update={"reply": reply})
+
+
 def _drug_summary(db: Session, name: str) -> str:
     """A gene's chemicals from its "resistance to chemicals" phenotypes, antifungal drugs first."""
     phenotypes = chat_tools.phenotypes_of_genes(db, [name], "resistance to chemicals").get(name)
@@ -2695,6 +2726,7 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     response = _with_conservation(db, response, history[-1].content)
     response = _with_qualifier_evidence(db, response, history[-1].content)
     response = _with_gene_phenotypes(db, response, history[-1].content)
+    response = _with_drug_block_fallback(db, response, history[-1].content)
     response = _with_ortholog_block(db, response, history[-1].content)
     response = _with_paper_status(db, response, history[-1].content)
     response = _with_domain_block(db, response, history[-1].content)
@@ -2723,7 +2755,8 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     reply = re.sub(r"\bCG D(?=['\u2019]s\b|\b)", "CGD", reply)  # a stray space the model put in the name
     reply = _drop_duplicate_lines(reply)
     # "BCR1 (systematic name not shown) is ...": a note about the model's own lookup
-    reply = re.sub(r"\s*\((?:systematic name|CGDID|CGD ID) (?:not shown|not given|not available|unknown)\)", "", reply)
+    reply = re.sub(r"\s*\((?:systematic name|CGDID|CGD ID) (?:not shown|not given|not available|not listed|unknown)\)",
+                   "", reply)
     # A paper link labelled with a gene name ("STE12 (YHR084W) /[STE12](/reference/CAL0081944)") points to a paper,
     # not the gene: it goes
     reply = re.sub(r"[ \t]*/?[ \t]*\[([A-Za-z][A-Za-z0-9]{1,5}\d[A-Za-z]?)\]\(/reference/[^)\s]+\)", "", reply)
@@ -3200,10 +3233,27 @@ def _with_regulation_both_ways(db: Session, response: ChatResponse, question: st
     model laid it out differently each time and once put the regulator examples under a targets heading): the
     gene's description, its regulators with examples, its targets with examples, and the description's papers.
     """
+    if not (TARGETS_QUESTION_RE.search(question) and REGULATORS_QUESTION_RE.search(question)):
+        return response
     regulators = next((t for t in response.tables if t.title.startswith("Transcription factors that regulate ")), None)
     targets = next((t for t in response.tables if t.title.startswith("Genes regulated by ")), None)
-    if not regulators or not targets or not (TARGETS_QUESTION_RE.search(question)
-                                             and REGULATORS_QUESTION_RE.search(question)):
+    names = [n.upper() for n in GENE_NAME_RE.findall(question) if not STRAIN_NAME_RE.fullmatch(n)]
+    if (not regulators or not targets) and len(set(names)) == 1:
+        # The model answered without the regulation lookup (a description search instead): run it
+        try:
+            _, found = chat_tools.run_tool_with_tables(db, "get_regulation", {"gene": names[0]})
+        except Exception as exc:  # the model's answer stands
+            logger.warning("chat: no regulation lookup for %s: %s", names[0], exc)
+            return response
+        for t in found:
+            t.pop("source_title", None)
+        tables = [GeneTable(**t) for t in found if t]
+        regulators = next((t for t in tables if t.title.startswith("Transcription factors that regulate ")), None)
+        targets = next((t for t in tables if t.title.startswith("Genes regulated by ")), None)
+        if not regulators or not targets:
+            return response
+        response = response.model_copy(update={"tables": [regulators, targets]})
+    if not regulators or not targets:
         return response
     gene = targets.title[len("Genes regulated by "):]
     try:
@@ -4246,11 +4296,11 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
             name = call.get("function", {}).get("name", "")
             args = _parse_arguments(call.get("function", {}).get("arguments"))
             if name == "genes_with_phenotype" and not args.get("chemical"):
-                asked = chat_tools.phenotype_terms(db, question, args.get("organism"))
-                if asked and asked.get("chemical"):
+                terms = chat_tools.phenotype_terms(db, question, args.get("organism"))
+                if terms and terms.get("chemical"):
                     # "decrease resistance to fluconazole": CGD's observable plus the drug as its chemical
-                    args.update({"observable": "resistance to chemicals", "chemical": asked["chemical"],
-                                 "qualifier": args.get("qualifier") or asked["qualifier"]})
+                    args.update({"observable": "resistance to chemicals", "chemical": terms["chemical"],
+                                 "qualifier": args.get("qualifier") or terms["qualifier"]})
             if (isinstance(args.get("gene"), str) and args.get("organism")
                     and ALBICANS_NAME_RE.fullmatch(args["gene"].strip())):
                 args["organism"] = "albicans"  # C1_00010W_A or orf19.610 is C. albicans (the model asked C. auris)
@@ -4302,8 +4352,12 @@ def _answer(db: Session, history: list[ChatMessage]) -> ChatResponse:
                     and not compared_species_call and not any(e.startswith(DRUG_BLOCK_START) for e in extras)):
                 # One drug block per answer (two would both be dropped); the compared species is inside it
                 try:
-                    block = _drug_block(db, str(args["gene"]), args.get("organism"),
-                                        compare.group(1) if compare else None)
+                    # The name the question uses (FKS1), not CGD's that the model looked up (GSC1): the label shows
+                    # both, and the compared species' gene is found by it
+                    named = list(dict.fromkeys(n.upper() for n in GENE_NAME_RE.findall(question)
+                                               if not STRAIN_NAME_RE.fullmatch(n)))
+                    gene = named[0] if len(named) == 1 else str(args["gene"])
+                    block = _drug_block(db, gene, args.get("organism"), compare.group(1) if compare else None)
                 except Exception as exc:  # the answer stands without it
                     logger.warning("chat: no drug block for %s: %s", args["gene"], exc)
                     block = None

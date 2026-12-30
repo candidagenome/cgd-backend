@@ -1832,10 +1832,22 @@ def genes_with_phenotype(db: Session, observable: str, qualifier: Optional[str] 
     mutant_type = (mutant_type or "null").strip().lower()
     if not observable:
         return {"error": "Give an observable, e.g. virulence, hyphal growth or resistance to chemicals."}
-    # "resistance to fluconazole": CGD records the drug as the chemical of "resistance to chemicals"
-    named = re.fullmatch(r"(?:resistance|sensitivity|susceptibility) to (.+)", observable)
-    if named and named.group(1) != "chemicals" and named.group(1) in chemical_names(db):
-        observable, chemical = "resistance to chemicals", chemical or named.group(1)
+    # The model's mutant wording ("deletion", "knockout") is CGD's "null"
+    if mutant_type in ("deletion", "deletions", "knockout", "knock-out", "null mutant", "homozygous null"):
+        mutant_type = "null"
+    # "resistance to fluconazole", "fluconazole resistance", "sensitivity to caspofungin": CGD records the drug as
+    # the chemical of "resistance to chemicals" (sensitivity is decreased resistance)
+    named = (re.fullmatch(r"(?:resistance|sensitivity|susceptibility|tolerance) to (.+)", observable)
+             or re.fullmatch(r"(.+?) (?:resistance|sensitivity|susceptibility|tolerance)", observable))
+    known = named.group(1) in chemical_names(db) if named else False
+    if named and named.group(1) not in ("chemicals", "chemical") and (known or chemical):
+        if known:
+            chemical = chemical or named.group(1)
+        if re.search(r"sensitiv|susceptib", observable) and not qualifier:
+            qualifier = "decreased"
+        observable = "resistance to chemicals"
+    elif chemical and observable not in ("resistance to chemicals",):
+        observable = "resistance to chemicals"
     chemical = (chemical or "").strip().lower() or None
     query = (db.query(PhenoAnnotation.feature_no, func.count(func.distinct(PhenoAnnotation.pheno_annotation_no)))
              .join(Phenotype, Phenotype.phenotype_no == PhenoAnnotation.phenotype_no)
