@@ -1503,7 +1503,7 @@ def _answer_no_sc_ortholog(db: Session, question: str) -> Optional[ChatResponse]
                 + (f" ({g['feature_name']})" if g["gene"] else "")
                 + (f" - {chat_tools._brief(g['description'], chat_tools.EXAMPLE_DESCRIPTION_CHARS)}"
                    if g["description"] else "") for g in genes[:5]]
-    reply = (f"Of the {data['total_orfs']:,} ORFs of {label}{allele}, **{len(genes):,} have no *S. cerevisiae* "
+    reply = (f"Of the {data['total_orfs']:,} ORFs of {label}{allele}, **{len(genes):,} have no S. cerevisiae "
              "ortholog** in CGD's ortholog data (CGOB ortholog groups and SGD cross-references). A gene without an "
              "ortholog may still have a BLAST best hit in *S. cerevisiae*; its Homology tab shows both.\n\n"
              "Examples, the most-studied first:\n" + "\n".join(examples))
@@ -2716,6 +2716,8 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
                    reply, flags=re.IGNORECASE)
     # A stub left at a paragraph's end after a cleanup dropped the rest of its sentence ("... responses. Its")
     reply = _drop_trailing_stubs(reply)
+    # Italics inside bold ("**2,265 have no *S. cerevisiae* ortholog**") show as stray asterisks on the page
+    reply = re.sub(r"\*\*([^*\n]*?)\*([^*\n]+?)\*([^*\n]*?)\*\*", r"**\1\2\3**", reply)
     # Two links side by side with only a space between them ("[GO Term Finder](...) [GO Slim Mapper](...)")
     reply = re.sub(r"(\]\([^)\s]+\)) (?=\[[^\]\n]+\]\(/)", r"\1 and ", reply)
     reply = re.sub(r"\bCG D(?=['\u2019]s\b|\b)", "CGD", reply)  # a stray space the model put in the name

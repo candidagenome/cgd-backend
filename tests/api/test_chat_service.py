@@ -3563,5 +3563,11 @@ def test_no_sc_ortholog_answer(monkeypatch):
     monkeypatch.setattr(chat_tools, "_gene_table", lambda *a, **k: None)
     question = "Which C. albicans genes have no ortholog in S. cerevisiae?"
     reply = chat_service._answer_no_sc_ortholog(None, question).reply
-    assert reply.startswith("Of the 6,193 ORFs of *Candida albicans* SC5314 (haplotype A), **1 have no *S. cerevisiae* "
+    assert reply.startswith("Of the 6,193 ORFs of *Candida albicans* SC5314 (haplotype A), **1 have no S. cerevisiae "
                             "ortholog**")
+
+
+def test_italics_inside_bold_are_flattened():
+    text = "Of the ORFs, **2,265 have no *S. cerevisiae* ortholog** in CGD; *C. albicans* stays."
+    assert re.sub(r"\*\*([^*\n]*?)\*([^*\n]+?)\*([^*\n]*?)\*\*", r"**\1\2\3**", text) == (
+        "Of the ORFs, **2,265 have no S. cerevisiae ortholog** in CGD; *C. albicans* stays.")
