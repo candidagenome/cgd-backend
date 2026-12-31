@@ -1503,6 +1503,30 @@ def reference_topics(db: Session, dbxref_ids: list[str]) -> dict[str, list[str]]
     return {k: sorted(v) for k, v in out.items()}
 
 
+def sgd_gene_summary(identifier: str) -> Optional[dict]:
+    """
+    An S. cerevisiae gene from SGD (live, through CGD's cached SGD proxy): name, systematic name, SGDID, qualifier,
+    SGD's description and phenotype summary, with CGD's /sc/locus page and SGD's own page. None when SGD has no such
+    gene or cannot be reached.
+    """
+    from cgd.api.services import sgd_proxy_service
+    try:
+        data = json.loads(sgd_proxy_service.get_locus_data(identifier))
+    except Exception as exc:  # SGD down or no such gene: the answer goes on without it
+        logger.warning("chat: no SGD summary for %s: %s", identifier, exc)
+        return None
+    if not isinstance(data, dict) or not data.get("format_name"):
+        return None
+    systematic = data["format_name"]
+    return {"gene": data.get("display_name") or systematic, "systematic_name": systematic,
+            "sgdid": data.get("sgdid"), "qualifier": data.get("qualifier"),
+            "description": (data.get("description") or "").strip(),
+            "name_description": data.get("name_description"),
+            "phenotypes": ((data.get("phenotype_overview") or {}).get("paragraph") or "").strip(),
+            "link": f"/sc/locus/{systematic}",
+            "sgd_link": f"https://www.yeastgenome.org/locus/{data.get('sgdid') or systematic}"}
+
+
 def genes_without_sgd_ortholog(db: Session, organism: Optional[str] = None) -> dict:
     """ORFs of a species (haplotype A for C. albicans) with no S. cerevisiae ortholog in CGD's ortholog data (no SGD
     Gene ID cross-reference), most-studied first."""

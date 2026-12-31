@@ -3614,3 +3614,33 @@ def test_phenotype_then_description_search_in_one_turn(enabled, monkeypatch):
 def test_inline_call_fragments_are_removed():
     assert chat_service._clean_reply("ERG11 is the azole target. }{ It is induced by azoles.", set()) == (
         "ERG11 is the azole target. It is induced by azoles.")
+
+
+def test_sc_ortholog_function_answer_puts_cgd_and_sgd_side_by_side(monkeypatch):
+    monkeypatch.setattr(chat_tools, "get_gene", lambda db, g, o=None: {"Candida albicans SC5314": {
+        "gene_name": "CPH1", "systematic_name": "C1_07370C_A", "description": "Transcription factor; mating"}})
+    monkeypatch.setattr(chat_tools, "get_orthologs", lambda db, g, o=None: {"Candida albicans SC5314": {
+        "homology_page": "/locus/CPH1?tab=homology", "orthologs": [
+            {"organism": "Saccharomyces cerevisiae S288C", "id": "STE12/YHR084W", "source": "SGD"}]}})
+    monkeypatch.setattr(chat_tools, "sgd_gene_summary", lambda i: {
+        "gene": "STE12", "systematic_name": "YHR084W", "sgdid": "S000001126", "qualifier": "Verified",
+        "description": "Transcription factor activated by a MAPK cascade", "phenotypes": "Null mutants are sterile",
+        "link": "/sc/locus/YHR084W", "sgd_link": "https://www.yeastgenome.org/locus/S000001126"})
+    reply = chat_service._answer_sc_ortholog_function(None, "What is the S. cerevisiae ortholog of CPH1, and is its "
+                                                            "function conserved?").reply
+    assert reply.startswith("*C. albicans* **[CPH1](/locus/C1_07370C_A)** (C1_07370C_A) - CGD's description: "
+                            "Transcription factor; mating")
+    assert ("**S. cerevisiae ortholog in CGD's data (CGOB): [STE12 (YHR084W)](/sc/locus/YHR084W)**, Verified - SGD's "
+            "description: Transcription factor activated by a MAPK cascade") in reply
+    assert "**SGD's phenotype summary for STE12:** Null mutants are sterile" in reply and "***" not in reply
+
+
+def test_sc_ortholog_function_answer_without_an_ortholog(monkeypatch):
+    monkeypatch.setattr(chat_tools, "get_gene", lambda db, g, o=None: {"Candida albicans SC5314": {
+        "gene_name": "ALS3", "systematic_name": "CR_07070C_A", "description": "Cell wall adhesin"}})
+    monkeypatch.setattr(chat_tools, "get_orthologs", lambda db, g, o=None: {"Candida albicans SC5314": {
+        "homology_page": "/locus/ALS3?tab=homology", "orthologs": []}})
+    monkeypatch.setattr(chat_service, "_best_hits_sgd", lambda db, s: "[SAG1](/sc/locus/SAG1)")
+    reply = chat_service._answer_sc_ortholog_function(None, "What does the S. cerevisiae ortholog of ALS3 do?").reply
+    assert ("**No S. cerevisiae ortholog** for ALS3 in CGD's ortholog data (CGOB). Its BLAST best hit in "
+            "*S. cerevisiae* is [SAG1](/sc/locus/SAG1), a sequence match rather than an ortholog.") in reply

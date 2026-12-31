@@ -127,12 +127,18 @@
   must: ["one ortholog per species", "FKS2"]
   must_not: [co-ortholog, "two orthologs"]
 - question: What is the S. cerevisiae ortholog or best hit for CPH1, and is its function conserved?
-  tags: [ortholog]
-  must: ["Orthologs of CPH1 in CGD's data", YHR084W, "Main GO processes"]
-  must_not: ["no CGD locus page", "does not have a locus page"]
+  tags: [ortholog, sgd]
+  must: ["STE12 (YHR084W)", "SGD's description", "SGD's phenotype summary", "/sc/locus/YHR084W"]
+  must_not: ["no CGD locus page", "does not have a locus page", "***"]
+- question: What does the S. cerevisiae ortholog of ALS3 do?
+  tags: [ortholog, sgd]
+  must: ["No S. cerevisiae ortholog", SAG1]
+- question: What is the role of the budding yeast ortholog of EFG1?
+  tags: [ortholog, sgd]
+  must: ["SOK2 (YMR016C)", "SGD's description"]
 - question: What is the Saccharomyces cerevisiae ortholog of C. albicans TUP1, and how was that orthology assigned?
-  tags: [ortholog]
-  must: [YCR084C]
+  tags: [ortholog, sgd]
+  must: [YCR084C, "SGD: Transcriptional regulator"]
 - question: List the paralogs of ALS3 in C. albicans and explain how they differ from orthologs.
   tags: [ortholog, family]
   must: ["CGD does not record paralogs", ALS1, ALS9]

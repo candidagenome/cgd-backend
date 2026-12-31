@@ -1315,7 +1315,10 @@ def _ortholog_line(db: Session, entry: dict) -> Optional[str]:
     species = f"*{words[0][0]}. {words[1]}* {' '.join(words[2:])}".strip() if len(words) > 1 else org
     if org.startswith("Saccharomyces cerevisiae"):
         link = f"/sc/locus/{systematic}"
-        return f"- {species}: " + (f"[{name}]({link}) ({systematic})" if name else f"[{systematic}]({link})")
+        sgd = chat_tools.sgd_gene_summary(systematic)
+        name = name or (sgd or {}).get("gene") if (sgd or {}).get("gene") != systematic else name
+        shown = f"[{name}]({link}) ({systematic})" if name else f"[{systematic}]({link})"
+        return f"- {species}: {shown}" + (f" - SGD: {sgd['description']}" if sgd and sgd.get("description") else "")
     if entry.get("source") != "CGD":
         return None
     shown = f"[{name}](/locus/{systematic}) ({systematic})" if name else f"[{systematic}](/locus/{systematic})"
@@ -1481,6 +1484,84 @@ def _with_ortholog_block(db: Session, response: ChatResponse, question: str) -> 
     reply = "\n\n".join(paragraphs[:1] + [block] + paragraphs[1:]) if paragraphs and first in paragraphs[:1] \
         else "\n\n".join([block] + paragraphs)
     return response.model_copy(update={"reply": reply})
+
+
+# "What does the S. cerevisiae ortholog of CPH1 do, and is its function conserved?": CGD's description of the Candida
+# gene beside SGD's of its CGOB ortholog (the model judged conservation itself and said CGD had no STE12 page)
+SC_ORTHOLOG_QUESTION_RE = re.compile(r"\b(?:cerevisiae|budding yeast|baker'?s yeast|SGD)\b", re.IGNORECASE)
+SC_FUNCTION_RE = re.compile(r"\b(?:do|does|doing|function\w*|role|conserv\w*|compar\w*|differ\w*|similar\w*|"
+                            r"phenotypes?|what is known|tell me about|counterpart)\b", re.IGNORECASE)
+
+
+def _answer_sc_ortholog_function(db: Session, question: str) -> Optional[ChatResponse]:
+    """The S. cerevisiae ortholog of a named Candida gene (CGD's ortholog data) and what each gene does, side by side:
+    CGD's description of the Candida gene and SGD's description and phenotype summary of the yeast gene."""
+    if not (SC_ORTHOLOG_QUESTION_RE.search(question) and ORTHOLOG_QUESTION_RE.search(question)
+            and SC_FUNCTION_RE.search(question)) or ONE_TO_ONE_RE.search(question):
+        return None
+    names = [n.upper() for n in GENE_NAME_RE.findall(question) if not STRAIN_NAME_RE.fullmatch(n)]
+    if len(set(names)) != 1:
+        return None
+    species = SPECIES_WORD_RE.search(question)
+    organism = species.group(1).lower() if species else "albicans"
+    gene_data = chat_tools.get_gene(db, names[0], organism)
+    gene = next((v for k, v in gene_data.items() if isinstance(v, dict)), None) \
+        if isinstance(gene_data, dict) and not gene_data.get("error") and gene_data.get("found") is not False else None
+    orthologs = chat_tools.get_orthologs(db, names[0], organism)
+    entry = next((v for k, v in orthologs.items() if isinstance(v, dict)), None) \
+        if isinstance(orthologs, dict) and not orthologs.get("error") else None
+    if not gene or entry is None:
+        return None
+    label = gene.get("gene_name") or gene.get("systematic_name") or names[0]
+    systematic = gene.get("systematic_name") or names[0]
+    words = (next(iter(gene_data)) if gene_data else "Candida albicans").split()
+    species_label = f"*{words[0][0]}. {words[1]}*" if len(words) > 1 else ""
+    sc = next((o for o in entry.get("orthologs") or [] if (o.get("organism") or "").startswith("Saccharomyces")), None)
+    homology = entry.get("homology_page") or f"/locus/{systematic}?tab=homology"
+    parts = [f"{species_label} **[{label}](/locus/{systematic})** ({systematic}) - CGD's description: "
+             f"{gene.get('description') or 'none'}"]
+    sources = [Source(label=f"{label} gene summary", link=f"/locus/{systematic}"),
+               Source(label=f"{label} orthologs", link=homology)]
+    if sc:
+        sc_id = (sc.get("id") or "").rpartition("/")[2] or sc.get("id")
+        sgd = chat_tools.sgd_gene_summary(sc_id)
+        if sgd:
+            sc_label = (sgd["gene"] if sgd["gene"] == sgd["systematic_name"]
+                        else f"{sgd['gene']} ({sgd['systematic_name']})")
+            parts.append(f"**S. cerevisiae ortholog in CGD's data (CGOB): [{sc_label}]({sgd['link']})**"
+                         + (f", {sgd['qualifier']}" if sgd.get("qualifier") else "")
+                         + f" - SGD's description: {sgd['description'] or 'none'}")
+            if sgd.get("phenotypes"):
+                parts.append(f"**SGD's phenotype summary for {sgd['gene']}:** {sgd['phenotypes']}")
+            parts.append(f"The two descriptions are each database's own; how far {label}'s function matches "
+                         f"{sgd['gene']}'s is for the papers to say. {sgd['gene']}'s full record is on its "
+                         f"[CGD page]({sgd['link']}) (SGD data) and at [SGD]({sgd['sgd_link']}); {label}'s orthologs "
+                         f"and best hits are on its [Homology tab]({homology}).")
+            sources.append(Source(label=f"SGD: {sgd['gene']}", link=sgd["link"]))
+        else:
+            parts.append(f"**S. cerevisiae ortholog in CGD's data (CGOB):** [{sc_id}](/sc/locus/{sc_id}); SGD's record "
+                         "could not be read just now.")
+    else:
+        hits = _best_hits_sgd(db, systematic)
+        parts.append(f"**No S. cerevisiae ortholog** for {label} in CGD's ortholog data (CGOB)."
+                     + (f" Its BLAST best hit in *S. cerevisiae* is {hits}, a sequence match rather than an ortholog."
+                        if hits else "")
+                     + f" See its [Homology tab]({homology}).")
+    return ChatResponse(reply="\n\n".join(parts), model=settings.llm_model, sources=sources,
+                        tools_used=[ToolUse(name="get_orthologs", arguments={"gene": label})])
+
+
+def _best_hits_sgd(db: Session, systematic: str) -> Optional[str]:
+    """A Candida gene's BLAST best hit(s) in S. cerevisiae from its Homology tab ("SAG1"), linked."""
+    try:
+        results, _ = chat_tools._per_gene(db, chat_tools.locus_service.get_locus_homology_details, systematic, None)
+    except Exception as exc:  # no best hit shown
+        logger.warning("chat: no SGD best hit for %s: %s", systematic, exc)
+        return None
+    entry = next((v for v in (results or {}).values() if isinstance(v, dict)), {}) or {}
+    hits = (((entry.get("best_hits_fungal") or {}).get("by_source") or {}).get("SGD")) or []
+    names = [h.get("display_name") for h in hits if h.get("display_name")]
+    return ", ".join(f"[{n}](/sc/locus/{n})" for n in names[:3]) or None
 
 
 # "Which C. albicans genes have no ortholog in S. cerevisiae?" (a description search for "ortholog")
@@ -2690,7 +2771,8 @@ def chat(db: Session, history: list[ChatMessage]) -> ChatResponse:
     tool_help = _answer_tool_howto(history[-1].content)
     if tool_help:
         return _with_blast_genomes(tool_help, history[-1].content)
-    for server_answer in (_answer_cite_and_report, _answer_species_files, _answer_no_sc_ortholog,
+    for server_answer in (_answer_sc_ortholog_function, _answer_cite_and_report, _answer_species_files,
+                          _answer_no_sc_ortholog,
                           _answer_iron_acquisition, _answer_essential_genes, _answer_mtl_locus,
                           _answer_flanking_sequence, _answer_suffix, _answer_orf_counts,
                           _answer_unknown_gene, _answer_sequence_ortholog,
