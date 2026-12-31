@@ -1503,6 +1503,18 @@ def reference_topics(db: Session, dbxref_ids: list[str]) -> dict[str, list[str]]
     return {k: sorted(v) for k, v in out.items()}
 
 
+# SGD's opening essentiality clause ("SOK2/YMR016C is an essential gene in reference strain S288C;"), which can
+# contradict the deletion phenotypes after it ("null mutants are viable")
+SGD_ESSENTIAL_CLAUSE_RE = re.compile(r"^\s*(?:\S+ is an? )?(?:non-?)?essential gene in (?:the )?reference strain "
+                                     r"S288C\s*[;.,]\s*", re.IGNORECASE)
+
+
+def _sgd_phenotypes(paragraph: str) -> str:
+    """SGD's phenotype summary without its opening essentiality clause."""
+    text = SGD_ESSENTIAL_CLAUSE_RE.sub("", paragraph.strip())
+    return text[:1].upper() + text[1:]
+
+
 def sgd_gene_summary(identifier: str) -> Optional[dict]:
     """
     An S. cerevisiae gene from SGD (live, through CGD's cached SGD proxy): name, systematic name, SGDID, qualifier,
@@ -1522,7 +1534,7 @@ def sgd_gene_summary(identifier: str) -> Optional[dict]:
             "sgdid": data.get("sgdid"), "qualifier": data.get("qualifier"),
             "description": (data.get("description") or "").strip(),
             "name_description": data.get("name_description"),
-            "phenotypes": ((data.get("phenotype_overview") or {}).get("paragraph") or "").strip(),
+            "phenotypes": _sgd_phenotypes((data.get("phenotype_overview") or {}).get("paragraph") or ""),
             "link": f"/sc/locus/{systematic}",
             "sgd_link": f"https://www.yeastgenome.org/locus/{data.get('sgdid') or systematic}"}
 

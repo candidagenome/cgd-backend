@@ -3644,3 +3644,10 @@ def test_sc_ortholog_function_answer_without_an_ortholog(monkeypatch):
     reply = chat_service._answer_sc_ortholog_function(None, "What does the S. cerevisiae ortholog of ALS3 do?").reply
     assert ("**No S. cerevisiae ortholog** for ALS3 in CGD's ortholog data (CGOB). Its BLAST best hit in "
             "*S. cerevisiae* is [SAG1](/sc/locus/SAG1), a sequence match rather than an ortholog.") in reply
+
+
+def test_sgd_phenotype_summary_drops_the_essentiality_clause():
+    sok2 = "SOK2/YMR016C is an essential gene in reference strain S288C; null mutants are viable. Deletion leads to ..."
+    assert chat_tools._sgd_phenotypes(sok2) == "Null mutants are viable. Deletion leads to ..."
+    ste12 = "Non-essential gene in reference strain S288C; conditional mutants are sterile\n"
+    assert chat_tools._sgd_phenotypes(ste12) == "Conditional mutants are sterile"
